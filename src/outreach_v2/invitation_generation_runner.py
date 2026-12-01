@@ -64,7 +64,12 @@ def run_once(db, *, allow_sqlite=False):
     with lock as acquired:
         if not acquired or not invitation_generation.has_due_work(db):
             return None
-        return invitation_generation.tick(db)
+        result=invitation_generation.tick(db)
+        if result is not None:
+            log.info('Invitation generation poll tick finished: worker_run_id=%s status=%s processed_chunks=%d error_present=%s',
+                result.get('worker_run_id'),result.get('status'),result.get('processed_chunks',0),
+                bool(result.get('error')))
+        return result
 
 
 async def poll_loop(db, stop: asyncio.Event, *, interval: int | None = None, allow_sqlite=False):

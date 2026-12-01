@@ -14,6 +14,20 @@ The runner only reads the saved recipient/candidate/template snapshot and produc
 
 Migration 16 (from PR #39) removes only the candidate-level unique constraint on invitations, retaining its lookup index and historical rows so a company can have multiple unsent draft versions. Migration 17 adds nullable `last_heartbeat_at` to `invitation_generation_batches`. Both use the existing schema migration ledger; v16 preserves invitation foreign keys and v17 is additive and safe to rerun. The batch status API now returns item counts, last worker heartbeat, last committed checkpoint, errors, a derived display status, and whether the runner is enabled. Queued work with no fresh heartbeat is shown as `STALLED` after two minutes; `BLOCKED` is presented as `FAILED`. Raw persisted lifecycle states are unchanged.
 
+## Migration preflight and rollback
+
+The code baseline `b800586` records migrations through v15. The local disposable PostgreSQL rehearsal created that schema, inserted an unsent historical invitation, then applied v16 and v17: the history remained intact, the candidate uniqueness constraint was removed, and a second unsent draft could be stored. Live staging credentials were not available to this change, so its migration ledger has **not** been directly queried. Before deployment, use a read-only staging connection to run:
+
+```sql
+SELECT version, name, applied_at
+FROM outreach_v2.schema_migrations
+ORDER BY version;
+```
+
+Proceed only if existing versions 1–15 match the deployed migration history and any existing v16/v17 rows, if present, have the expected names `allow-versioned-unsent-invitation-drafts` and `generation-worker-heartbeat`. If a version number is already used by another migration, or the ledger/schema disagree, stop and reconcile the version plan before starting the Web Service. No backfill is required: the projection/runner state is the already persisted queue and checkpoint data; migration 17 only adds a nullable heartbeat column.
+
+Deploy the combined PR once, with the runner flag set to `true`; startup applies migrations serially before the ASGI lifespan starts polling. Verify the migration ledger and the existing batch ID/status/progress endpoint before waiting for completion. To roll back runner execution, set `OUTREACH_INVITATION_GENERATION_ENABLED=false` and restart/redeploy. Do not delete checkpoints or revert generated drafts. Migration 17 is additive and can remain in place. Migration 16 is intentionally not automatically reversible because new draft versions may have been created; restoring the old uniqueness constraint could fail and would discard supported behavior. If rollback of application code is needed, leave schema v16/v17 in place and restore the old application revision only after confirming it tolerates those additive schema changes. Generated invitation drafts stay unsent and review-gated.
+
 ## Recovery procedure for the existing 223-item batch
 
 This repository change has not contacted or changed staging. After review and explicit deployment authorization:

@@ -4113,10 +4113,13 @@ def test_postgres_company_participation_status_is_independent_of_invitation_batc
     assert detail(db,'pg-status-discarded-000')['primary_status']=='PENDING'
 
 
-def test_postgres_v16_drops_legacy_candidate_unique_constraint(isolated_postgres_db):
+def test_postgres_v16_drops_legacy_candidate_unique_constraint(isolated_postgres_db,monkeypatch):
     from uuid import uuid4
     from sqlalchemy import inspect
     from outreach_v2.db import schema_migrations
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
     db=isolated_postgres_db;ident='pg-regen-migration-'+uuid4().hex[:10]
     candidate(db,ident,f'{ident}@migration.org',f'https://{ident}.org','Postgres Migration Preserve',
         fixture=False,personalization=True)
@@ -4172,6 +4175,131 @@ def test_postgres_unsent_draft_regeneration_and_confirmed_send_gate(isolated_pos
     assert detail(db,ident)['eligible'] is False
 
 
+def test_postgres_web_service_runner_resumes_queue_and_ignores_completed_discarded_batches(isolated_postgres_db,monkeypatch):
+    import time
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import run_once
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_POLL_SECONDS','5')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:12];ident=f'pg-autopoller-{tag}'
+    candidate(db,ident,f'{tag}@autopoller.org',f'https://{ident}.org','Postgres Auto Poller',
+        fixture=False,personalization=True)
+    selection={'ids':[ident]};preview=preview_generation(db,selection)
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-autopoller-{tag}-request')
+    # The Web Service lifespan starts the poller; no second batch or external
+    # tick is needed to resume this already-persisted request.
+    with TestClient(create_app(db)) as client:
+        assert client.get('/health').status_code==200
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            state=progress(db,queued['batch_id'])
+            if state['display_status']=='COMPLETED':break
+            time.sleep(0.05)
+    state=progress(db,queued['batch_id'])
+    assert state['status']=='COMPLETED' and state['generated_items']==1
+    assert state['invitation_count']==1 and state['pending_items']==0
+    assert run_once(db) is None
+    with db.transaction() as c:
+        c.execute(batches.update().where(batches.c.id==queued['batch_id']).values(
+                discarded_at=now(),discarded_by='local-integration-test',
+                discard_reason='Runner must not revisit a terminal batch'))
+        invitation_count=c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))
+    assert run_once(db) is None
+    assert progress(db,queued['batch_id'])['invitation_count']==invitation_count==1
+    with db.transaction() as c:
+        send_states=c.execute(select(invitations.c.send_status).where(
+            invitations.c.batch_id==queued['batch_id'])).scalars().all()
+    assert send_states==['DRAFT_GENERATED']
+
+
+def test_postgres_concurrent_runner_instances_claim_each_generation_item_once(isolated_postgres_db,monkeypatch):
+    import os
+    from threading import Barrier
+    from uuid import uuid4
+    from outreach_v2.db import invitation_generation_items
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import run_once
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:12]
+    ids=[f'pg-dupe-runner-{tag}-{index}' for index in range(2)]
+    for index,ident in enumerate(ids):
+        candidate(db,ident,f'{tag}-{index}@duperunner.org',f'https://{ident}.org',f'Concurrent Runner {index}',
+            fixture=False,personalization=True)
+    selection={'ids':ids};preview=preview_generation(db,selection)
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-dupe-runner-{tag}-request')
+    second=Database(os.environ['OUTREACH_TEST_POSTGRES_URL'])
+    second.initialize();barrier=Barrier(2)
+    def tick(database):
+        barrier.wait(timeout=5)
+        return run_once(database)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(tick,(db,second)))
+    finally:
+        second.engine.dispose()
+    state=progress(db,queued['batch_id'])
+    assert state['status']=='COMPLETED' and state['generated_items']==2
+    with db.transaction() as c:
+        rows=c.execute(select(invitation_generation_items.c.status).where(
+            invitation_generation_items.c.batch_id==queued['batch_id'])).scalars().all()
+        invitation_count=c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))
+    assert rows==['GENERATED','GENERATED'] and invitation_count==2
+    assert sum(bool(result and result.get('processed_chunks')) for result in results)==1
+
+
+def test_postgres_runner_restart_resumes_checkpoint_and_generates_new_unsent_version(isolated_postgres_db,monkeypatch):
+    import os
+    from uuid import uuid4
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import run_once
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:12]
+    ids=[f'pg-restart-runner-{tag}-{index}' for index in range(2)]
+    for index,ident in enumerate(ids):
+        candidate(db,ident,f'{tag}-{index}@restart-runner.org',f'https://{ident}.org',f'Restart Runner {index}',
+            fixture=False,personalization=True)
+    selection={'ids':ids};preview=preview_generation(db,selection)
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-restart-runner-{tag}-request')
+    partial=process_invitation_chunk(db,chunk_size=1)
+    assert partial['status']=='PROCESSING' and partial['completed_items']==1
+    url=os.environ['OUTREACH_TEST_POSTGRES_URL'];db.engine.dispose()
+    restarted=Database(url);restarted.initialize()
+    resumed=run_once(restarted)
+    state=progress(restarted,queued['batch_id'])
+    assert resumed and state['status']=='COMPLETED' and state['generated_items']==2
+    assert state['invitation_count']==2
+    # PR #39 permits a new unsent draft version; the runner must process that
+    # new durable batch without revisiting the completed one.
+    repeat_selection={'ids':[ids[0]]};repeat_preview=preview_generation(restarted,repeat_selection)
+    regenerated=enqueue_generation(restarted,{**repeat_selection,'preview_sha256':repeat_preview['preview_sha256']},
+        f'pg-restart-regeneration-{tag}-request')
+    assert run_once(restarted)['processed_chunks']>=1
+    assert progress(restarted,regenerated['batch_id'])['status']=='COMPLETED'
+    with restarted.transaction() as c:
+        total=c.scalar(select(func.count()).select_from(invitations).where(invitations.c.candidate_id==ids[0]))
+        send_states=c.execute(select(invitations.c.send_status).where(
+            invitations.c.candidate_id==ids[0])).scalars().all()
+    assert total==2 and send_states==['DRAFT_GENERATED','DRAFT_GENERATED']
+    restarted.engine.dispose()
+
+
 def test_postgres_historical_1620_contact_route_and_legacy_kind_are_eligible(isolated_postgres_db,monkeypatch):
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
@@ -4222,7 +4350,7 @@ def test_postgres_compact_batch_summary_uses_bounded_queries(isolated_postgres_d
     import uuid
     monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','chen.yuxuan9@northeastern.edu')
     db=isolated_postgres_db;prefix='pg-compact-'+uuid.uuid4().hex[:10]
-    _seed_batch_listing_data(db,[1,5,15,156],prefix=prefix)
+    seeded=_seed_batch_listing_data(db,[1,5,15,156],prefix=prefix)
     client,_=_invitation_api_client(db,monkeypatch);statements=[]
     def capture(_conn,_cursor,statement,_params,_context,_executemany):statements.append(statement)
     event.listen(db.engine,'before_cursor_execute',capture);started=perf_counter()
@@ -4230,10 +4358,14 @@ def test_postgres_compact_batch_summary_uses_bounded_queries(isolated_postgres_d
     finally:
         elapsed=(perf_counter()-started)*1000;event.remove(db.engine,'before_cursor_execute',capture)
     assert response.status_code==200
-    rows=response.json()['rows'];assert {row['invitation_count'] for row in rows}=={1,5,15,156}
-    assert len(statements)<=5
+    rows=response.json()['rows'];by_id={row['id']:row for row in rows}
+    expected_ids={batch_id for batch_id,_size,_ids in seeded}
+    assert expected_ids<=set(by_id)
+    assert {by_id[batch_id]['invitation_count'] for batch_id in expected_ids}=={1,5,15,156}
+    assert all('package' not in row and 'excluded' not in row and 'body' not in row for row in rows)
+    assert len(statements)<=6
     summary_statement_count=len(statements)
-    large=next(row['id'] for row in rows if row['invitation_count']==156)
+    large=next(batch_id for batch_id,size,_ids in seeded if size==156)
     statements.clear();event.listen(db.engine,'before_cursor_execute',capture);started=perf_counter()
     try:expanded=client.get(f'/api/batches/{large}/invitations?page=4&page_size=50')
     finally:

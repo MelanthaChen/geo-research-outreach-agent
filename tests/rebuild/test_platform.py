@@ -788,7 +788,26 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==16
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==17
+
+
+@pytest.mark.parametrize('column_already_added',[False,True])
+def test_generation_heartbeat_migration_recovers_partial_upgrade_idempotently(tmp_path,column_already_added):
+    path=tmp_path/'generation-v15.db'
+    with sqlite3.connect(path) as c:
+        c.execute('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)')
+        c.executemany('INSERT INTO schema_migrations VALUES(?,?,?)',[(i,f'v{i}','2026-01-01') for i in range(1,17)])
+        c.execute('''CREATE TABLE invitation_generation_batches (
+            batch_id TEXT PRIMARY KEY,status TEXT NOT NULL,selection_snapshot TEXT NOT NULL,
+            excluded_snapshot TEXT NOT NULL,total_items INTEGER NOT NULL,completed_items INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,recovery_attempts INTEGER NOT NULL,next_attempt_at TEXT,
+            lease_token TEXT,lease_until TEXT,error TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)''')
+        if column_already_added:c.execute('ALTER TABLE invitation_generation_batches ADD COLUMN last_heartbeat_at TEXT')
+    migrated=Database('sqlite:///'+str(path));migrated.initialize();migrated.initialize()
+    with migrated.engine.connect() as c:
+        names={row[1] for row in c.exec_driver_sql('pragma table_info(invitation_generation_batches)')}
+        assert 'last_heartbeat_at' in names
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations WHERE version=17').scalar_one()==1
 
 def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_path):
     path=tmp_path/'v6-populated.db'
@@ -803,7 +822,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==16
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==17
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}
@@ -3986,7 +4005,7 @@ def test_compact_batch_api_paginates_1_5_15_156_and_defers_email_content(db,monk
     by_id={row['id']:row for row in payload['rows']}
     assert {row['invitation_count'] for row in by_id.values()}=={1,5,15,156}
     assert all('package' not in row and 'excluded' not in row and 'body' not in row for row in payload['rows'])
-    assert len(statements)<=5
+    assert len(statements)<=6
     print(f'compact batch summary: {len(statements)} SQL statements, {elapsed:.1f} ms, 4 batch rows')
 
     large=next(batch_id for batch_id,size,_ in seeded if size==156)
@@ -4353,3 +4372,112 @@ def test_whole_batch_manual_send_confirms_all_unsent_invitations_without_row_sel
         assert c.scalar(select(func.count()).select_from(events).where(events.c.entity_id==batch['id'],
             events.c.event=='INVITATION_BATCH_MANUALLY_CONFIRMED_SENT'))==1
         assert c.scalar(select(func.count()).select_from(deliveries))==0
+
+
+def test_invitation_generation_poller_dispatches_queued_batch_on_disposable_sqlite(db,monkeypatch):
+    import asyncio
+    from outreach_v2.invitation_generation_runner import poll_loop
+    candidate(db,'poller-startup')
+    selection={'ids':['poller-startup']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'poller-startup-request-key')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    async def exercise():
+        stop=asyncio.Event()
+        task=asyncio.create_task(poll_loop(db,stop,interval=0.02,allow_sqlite=True))
+        for _ in range(100):
+            if invitation_generation_progress(db,queued['batch_id'])['display_status']=='COMPLETED':break
+            await asyncio.sleep(0.02)
+        stop.set();await task
+    asyncio.run(exercise())
+    result=invitation_generation_progress(db,queued['batch_id'])
+    assert result['status']=='COMPLETED' and result['display_status']=='COMPLETED'
+    assert result['generated_items']==1 and result['pending_items']==0
+    assert result['invitation_count']==1 and count(db,batches)==1
+
+
+def test_invitation_generation_worker_startup_hook_is_active_only_when_enabled(db,monkeypatch):
+    from fastapi.testclient import TestClient
+    from outreach_v2 import invitation_generation_runner
+    from outreach_v2.app import create_app
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setattr(db,'postgres',True)
+    started=threading.Event()
+    async def idle_loop(_database,stop,**_kwargs):
+        started.set();await stop.wait()
+    monkeypatch.setattr(invitation_generation_runner,'poll_loop',idle_loop)
+    with TestClient(create_app(db)) as client:
+        assert client.get('/health').status_code==200
+        assert started.wait(1)
+        assert client.app.state.invitation_generation_runner_status=='RUNNING'
+
+
+def test_invitation_generation_inactive_queue_is_reported_stalled(db):
+    from datetime import datetime,timedelta,timezone
+    from outreach_v2.db import invitation_generation_batches
+    candidate(db,'stalled-generation')
+    selection={'ids':['stalled-generation']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'stalled-generation-request-key')
+    stale=(datetime.now(timezone.utc)-timedelta(minutes=4)).isoformat()
+    with db.transaction() as c:
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                created_at=stale,updated_at=stale,last_heartbeat_at=None))
+    result=invitation_generation_progress(db,queued['batch_id'])
+    assert result['status']=='QUEUED' and result['display_status']=='STALLED'
+    assert result['last_heartbeat_at'] is None and result['last_checkpoint_at']==stale
+    assert result['pending_items']==1 and result['generated_items']==0 and result['error'] is None
+
+
+def test_invitation_generation_status_api_exposes_progress_heartbeat_and_dispatch_state(db,monkeypatch):
+    from datetime import datetime,timedelta,timezone
+    from outreach_v2.db import invitation_generation_batches
+    candidate(db,'status-api-generation')
+    selection={'ids':['status-api-generation']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'status-api-generation-request-key')
+    stale=(datetime.now(timezone.utc)-timedelta(minutes=4)).isoformat()
+    with db.transaction() as c:
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                created_at=stale,updated_at=stale,last_heartbeat_at=None))
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','false')
+    client,_headers=_invitation_api_client(db,monkeypatch)
+    status=client.get(f"/api/batches/{queued['batch_id']}/generation")
+    assert status.status_code==200
+    payload=status.json()
+    assert payload['status']=='QUEUED' and payload['display_status']=='STALLED'
+    assert payload['pending_items']==1 and payload['generated_items']==0
+    assert payload['last_heartbeat_at'] is None and payload['last_checkpoint_at']==stale
+    assert payload['runner_enabled'] is False
+    listing=client.get('/api/batches').json()['rows'][0]
+    assert listing['generation_display_status']=='STALLED'
+    assert listing['generation_pending_count']==1 and listing['generation_runner_enabled'] is False
+
+
+def test_invitation_generation_resumes_after_restart_and_duplicate_claims_are_idempotent(db,monkeypatch):
+    candidate(db,'resume-runner-a')
+    candidate(db,'resume-runner-b',email='resume@runner-b.org',website='https://runner-b.org',name='Runner B')
+    selection={'ids':['resume-runner-a','resume-runner-b']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'resume-runner-request-key')
+    partial=process_invitation_chunk(db,chunk_size=1)
+    assert partial['status']=='PROCESSING' and partial['completed_items']==1, partial
+    database_url=str(db.engine.url);db.engine.dispose()
+    restarted=Database(database_url);restarted.initialize()
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    from outreach_v2.invitation_generation_runner import run_once
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(lambda _index:run_once(restarted,allow_sqlite=True),range(2)))
+    state=invitation_generation_progress(restarted,queued['batch_id'])
+    assert state['status']=='COMPLETED' and state['generated_items']==2
+    assert state['pending_items']==0 and state['invitation_count']==2
+    assert count(restarted,batches)==1
+    with restarted.transaction() as c:
+        generated=c.scalar(select(func.count()).select_from(events).where(
+            events.c.entity_id==queued['batch_id'],events.c.event=='INVITATION_BATCH_GENERATED'))
+        invitations_for_batch=c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))
+    assert generated==1 and invitations_for_batch==2
+    assert sum(bool(result and result.get('processed_chunks')) for result in results)<=1

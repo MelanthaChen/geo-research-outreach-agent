@@ -163,7 +163,7 @@ invitation_generation_batches = table('invitation_generation_batches',
     col('excluded_snapshot', Text, nullable=False, default='[]'), col('total_items', Integer, nullable=False),
     col('completed_items', Integer, nullable=False, default=0), col('attempts', Integer, nullable=False, default=0),
     col('recovery_attempts', Integer, nullable=False, default=0),
-    col('next_attempt_at'), col('lease_token'), col('lease_until'), col('error'),
+    col('next_attempt_at'), col('lease_token'), col('lease_until'), col('last_heartbeat_at'), col('error'),
     col('created_at', nullable=False), col('updated_at', nullable=False))
 invitation_generation_items = table('invitation_generation_items', col('id', String, primary_key=True),
     Column('batch_id', String, ForeignKey(f'{SCHEMA}.invitation_generation_batches.batch_id'), nullable=False, index=True),
@@ -222,7 +222,9 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     'invitations': {'manual_sent_at': 'TEXT', 'manual_sent_by': 'TEXT', 'manual_send_note': 'TEXT',
         'manual_send_corrected_at':'TEXT','manual_send_corrected_by':'TEXT',
         'provider_message_id': 'TEXT'}
-}), (16, 'allow-versioned-unsent-invitation-drafts', {})]
+}), (16, 'allow-versioned-unsent-invitation-drafts', {}), (17, 'invitation-generation-heartbeat', {
+    'invitation_generation_batches': {'last_heartbeat_at': 'TEXT'}
+})]
 
 class Database:
     def __init__(self, url=None):

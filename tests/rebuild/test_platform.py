@@ -4220,6 +4220,71 @@ def test_postgres_web_service_runner_resumes_queue_and_ignores_completed_discard
     assert send_states==['DRAFT_GENERATED']
 
 
+def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_postgres_db,monkeypatch,caplog):
+    import asyncio
+    import logging
+    from uuid import uuid4
+    from outreach_v2.db import invitation_generation_items
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import poll_loop,run_once
+
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_CHUNKS_PER_TICK','4')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_CHUNK_SIZE','25')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:10]
+    ids=[f'pg-over-100-{tag}-{index}' for index in range(223)]
+    for index,ident in enumerate(ids):
+        domain=f'over-100-{tag}-{index}.org'
+        candidate(db,ident,f'contact-{index}@{domain}',f'https://{domain}',
+            f'Over 100 Runner {index}',fixture=False,personalization=True)
+    selection={'ids':ids};preview=preview_generation(db,selection)
+    assert preview['valid_recipient_count']==223,preview['excluded'][:3]
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-over-100-{tag}-request')
+
+    # Four 25-item chunks are the intentional per-tick bound. Persisted work
+    # must remain claimable so the in-process poller drains subsequent ticks.
+    with caplog.at_level(logging.INFO,'outreach_v2.invitation_generation_runner'):
+        first=run_once(db)
+        assert first and first['processed_chunks']==4
+        intermediate=progress(db,queued['batch_id'])
+        assert intermediate['status']=='PROCESSING'
+        assert intermediate['generated_items']==100 and intermediate['pending_items']==123
+
+        async def continue_polling():
+            stop=asyncio.Event()
+            task=asyncio.create_task(poll_loop(db,stop,interval=0.01))
+            deadline=asyncio.get_running_loop().time()+30
+            try:
+                while asyncio.get_running_loop().time()<deadline:
+                    state=progress(db,queued['batch_id'])
+                    if state['display_status']=='COMPLETED':return state
+                    await asyncio.sleep(0.02)
+                raise AssertionError('runner did not drain the remaining durable items')
+            finally:
+                stop.set()
+                await asyncio.wait_for(task,timeout=3)
+
+        state=asyncio.run(continue_polling())
+
+    assert state['status']=='COMPLETED' and state['generated_items']==223
+    assert state['pending_items']==0 and state['failed_items']==0 and state['skipped_items']==0
+    assert state['invitation_count']==223
+    with db.transaction() as c:
+        statuses=c.execute(select(invitation_generation_items.c.status).where(
+            invitation_generation_items.c.batch_id==queued['batch_id'])).scalars().all()
+        invitation_candidates=c.execute(select(invitations.c.candidate_id).where(
+            invitations.c.batch_id==queued['batch_id'])).scalars().all()
+    assert statuses.count('GENERATED')==223 and len(statuses)==223
+    assert len(invitation_candidates)==223 and len(set(invitation_candidates))==223
+    assert run_once(db) is None
+    assert 'processed_chunks=4' in caplog.text
+    assert 'processed_chunks=1' in caplog.text
+
+
 def test_postgres_concurrent_runner_instances_claim_each_generation_item_once(isolated_postgres_db,monkeypatch):
     import os
     from threading import Barrier

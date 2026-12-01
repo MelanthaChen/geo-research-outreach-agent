@@ -1,0 +1,84 @@
+"""Web-service hosted poller for durable invitation draft generation."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import threading
+from contextlib import contextmanager
+
+from starlette.concurrency import run_in_threadpool
+
+log = logging.getLogger(__name__)
+_local_locks_guard=threading.Lock()
+_local_locks={}
+
+
+@contextmanager
+def _sqlite_test_lock(db):
+    key=str(db.engine.url)
+    with _local_locks_guard:
+        lock=_local_locks.setdefault(key,threading.Lock())
+    acquired=lock.acquire(blocking=False)
+    try:yield acquired
+    finally:
+        if acquired:lock.release()
+
+
+def enabled() -> bool:
+    return os.environ.get('OUTREACH_INVITATION_GENERATION_ENABLED', 'false').strip().casefold() in {
+        '1', 'true', 'yes', 'on'
+    }
+
+
+def interval_seconds() -> int:
+    try:
+        interval = int(os.environ.get('OUTREACH_INVITATION_GENERATION_POLL_SECONDS', '15'))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Invitation generation polling interval must be an integer') from exc
+    if not 5 <= interval <= 60:
+        raise ValueError('Invitation generation polling interval must be between 5 and 60 seconds')
+    return interval
+
+
+def available(db) -> bool:
+    if not db.postgres or not enabled():
+        return False
+    try:
+        interval_seconds()
+    except ValueError:
+        return False
+    return True
+
+
+def run_once(db, *, allow_sqlite=False):
+    """Claim and process durable work using the same PostgreSQL lock as API ticks."""
+    if not enabled() or (not db.postgres and not allow_sqlite):
+        return None
+    from . import invitation_generation
+
+    if not invitation_generation.has_due_work(db):
+        return None
+    lock = db.worker_lock() if db.postgres else (_sqlite_test_lock(db) if allow_sqlite else None)
+    if lock is None:return None
+    with lock as acquired:
+        if not acquired or not invitation_generation.has_due_work(db):
+            return None
+        return invitation_generation.tick(db)
+
+
+async def poll_loop(db, stop: asyncio.Event, *, interval: int | None = None, allow_sqlite=False):
+    """Poll persisted work; process restarts resume from committed item checkpoints."""
+    delay = interval if interval is not None else interval_seconds()
+    while not stop.is_set():
+        try:
+            await run_in_threadpool(run_once, db, allow_sqlite=allow_sqlite)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Do not log SQL parameters, recipient data, or credentials.
+            log.exception('Invitation generation poll failed; persisted batch remains recoverable')
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass

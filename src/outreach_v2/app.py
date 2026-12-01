@@ -1,6 +1,7 @@
 from __future__ import annotations
-import hmac,json,os,uuid,hashlib,secrets,re,csv,io
+import asyncio,hmac,json,os,uuid,hashlib,secrets,re,csv,io
 from collections import Counter
+from contextlib import asynccontextmanager
 import unicodedata
 from urllib.parse import urlparse
 from datetime import datetime,timedelta,timezone
@@ -282,8 +283,33 @@ def _capture_final_fill_manifest(db):
     return payload
 
 def create_app(database=None):
-    app=FastAPI(title='GEO Research Outreach',docs_url=None,redoc_url=None,openapi_url=None)
-    db=database or Database();app.state.db=db
+    db=database or Database()
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.invitation_generation_runner_status='DISABLED'
+        app.state.invitation_generation_runner_task=None
+        from .invitation_generation_runner import enabled,interval_seconds,poll_loop
+        if enabled() and not db.postgres:
+            app.state.invitation_generation_runner_status='UNAVAILABLE_DATABASE_LOCKING'
+        elif enabled():
+            try:interval=interval_seconds()
+            except ValueError:app.state.invitation_generation_runner_status='INVALID_CONFIGURATION'
+            else:
+                stop=asyncio.Event();app.state.invitation_generation_runner_stop=stop
+                app.state.invitation_generation_runner_task=asyncio.create_task(
+                    poll_loop(db,stop,interval=interval))
+                app.state.invitation_generation_runner_status='RUNNING'
+        try:yield
+        finally:
+            stop=getattr(app.state,'invitation_generation_runner_stop',None)
+            task=app.state.invitation_generation_runner_task
+            if stop is not None:stop.set()
+            if task is not None:
+                task.cancel()
+                try:await task
+                except asyncio.CancelledError:pass
+    app=FastAPI(title='GEO Research Outreach',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+    app.state.db=db
     secure=os.environ.get('OUTREACH_COOKIE_SECURE','true').lower()!='false'
     @app.middleware('http')
     async def protect(request,call_next):
@@ -406,7 +432,9 @@ def create_app(database=None):
                 invitation_generation_batches.c.status.label('generation_status'),
                 invitation_generation_batches.c.completed_items.label('generation_completed'),
                 invitation_generation_batches.c.total_items.label('generation_total'),
-                invitation_generation_batches.c.error.label('generation_error')).select_from(
+                invitation_generation_batches.c.error.label('generation_error'),
+                invitation_generation_batches.c.last_heartbeat_at.label('generation_last_heartbeat_at'),
+                invitation_generation_batches.c.updated_at.label('generation_checkpoint_at')).select_from(
                     batches.outerjoin(invitation_generation_batches,
                         invitation_generation_batches.c.batch_id==batches.c.id))
             if discarded_only:query=query.where(batches.c.discarded_at.is_not(None))
@@ -420,8 +448,14 @@ def create_app(database=None):
             ids=[item['id'] for item in rows]
             state_counts={ident:Counter() for ident in ids}
             send_blocked_counts={ident:0 for ident in ids}
+            generation_item_counts={ident:Counter() for ident in ids}
             authorized_senders=_verified_invitation_senders()
             if ids:
+                for item_count in c.execute(select(invitation_generation_items.c.batch_id,
+                        invitation_generation_items.c.status,func.count().label('item_count')).where(
+                        invitation_generation_items.c.batch_id.in_(ids)).group_by(
+                            invitation_generation_items.c.batch_id,invitation_generation_items.c.status)).all():
+                    generation_item_counts[item_count.batch_id][item_count.status]=int(item_count.item_count)
                 for row in c.execute(select(invitations.c.batch_id,invitations.c.sender_email,
                         service.invitation_state_expression().label('state')).select_from(
                         invitations.join(batches,invitations.c.batch_id==batches.c.id))
@@ -431,6 +465,8 @@ def create_app(database=None):
                         if row.state in {'INVITATION_DRAFT','INVITATION_PENDING_REVIEW','INVITATION_EXPORTED'} and (
                                 not row.sender_email or row.sender_email.strip().casefold() not in authorized_senders):
                             send_blocked_counts[row.batch_id]+=1
+            from .invitation_generation import generation_display_status
+            from .invitation_generation_runner import available as generation_runner_available
             for item in rows:
                 counts=state_counts[item['id']]
                 item['invitation_counts']={key:int(counts[key]) for key in service.INVITATION_STATES if counts.get(key,0)}
@@ -444,6 +480,17 @@ def create_app(database=None):
                 item['unsent_count']=sum(item['invitation_counts'].get(key,0) for key in
                     ('INVITATION_DRAFT','INVITATION_PENDING_REVIEW','INVITATION_EXPORTED'))
                 item['generation_active']=item.get('generation_status') in {'QUEUED','PROCESSING','RETRY_PENDING','FINALIZING'}
+                item['generation_display_status']=generation_display_status({
+                    'status':item.get('generation_status'),
+                    'last_heartbeat_at':item.get('generation_last_heartbeat_at'),
+                    'updated_at':item.get('generation_checkpoint_at'),
+                    'created_at':item.get('created_at')}) if item.get('generation_status') else 'COMPLETED'
+                item['generation_runner_enabled']=generation_runner_available(db)
+                item['generation_pending_count']=generation_item_counts[item['id']].get('PENDING',0)
+                item['generation_processing_count']=generation_item_counts[item['id']].get('PROCESSING',0)
+                item['generation_generated_count']=generation_item_counts[item['id']].get('GENERATED',0)
+                item['generation_failed_count']=generation_item_counts[item['id']].get('FAILED',0)
+                item['generation_skipped_count']=generation_item_counts[item['id']].get('SKIPPED',0)
                 item['manual_send_blocked_count']=send_blocked_counts[item['id']]
                 item['mark_sent_available']=item['pilot_review_status']=='APPROVED' and not item['discarded_at'] and item['unsent_count']>0 and item['manual_send_blocked_count']==0
                 item['partial_send_available']=item['pilot_review_status']=='APPROVED' and not item['discarded_at'] and item['unsent_count']>item['manual_send_blocked_count']
@@ -454,7 +501,8 @@ def create_app(database=None):
     def batch_generation_status(ident:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
         from .invitation_generation import progress
-        return progress(db,ident)
+        from .invitation_generation_runner import available as generation_runner_available
+        return progress(db,ident)|{'runner_enabled':generation_runner_available(db)}
     @app.post('/api/batches/{ident}/resume-generation')
     async def resume_invitation_generation(ident:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')

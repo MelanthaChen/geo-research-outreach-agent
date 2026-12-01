@@ -20,6 +20,8 @@ from outreach_agent.google_forms_integration import prefilled_form_url
 MAX_ITEMS = 1000
 DEFAULT_CHUNK_SIZE = 25
 MAX_BATCH_ATTEMPTS = 8
+HEARTBEAT_STALE_AFTER = timedelta(minutes=2)
+ACTIVE_STATUSES = ('QUEUED', 'PROCESSING', 'RETRY_PENDING', 'FINALIZING')
 
 
 def worker_limits():
@@ -147,7 +149,7 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
     stamp = now()
     finalization=None
     with db.transaction(serialized=True) as c:
-        eligibility = [invitation_generation_batches.c.status.in_(['QUEUED', 'PROCESSING', 'RETRY_PENDING','FINALIZING']),
+        eligibility = [invitation_generation_batches.c.status.in_(ACTIVE_STATUSES),
             invitation_generation_batches.c.recovery_attempts < MAX_BATCH_ATTEMPTS,
             or_(invitation_generation_batches.c.next_attempt_at.is_(None), invitation_generation_batches.c.next_attempt_at <= stamp),
             or_(invitation_generation_batches.c.lease_until.is_(None), invitation_generation_batches.c.lease_until < stamp)]
@@ -182,8 +184,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                 recipient, reasons = service.eligible_recipient(c, row, frozen.get('recipient_choice'), lookup=lookup)
                 if recipient != item['recipient'] or reasons:
                     reason = '; '.join(reasons) or 'Authorized recipient changed after review'
-                elif item['recipient'].strip().casefold() in lookup['existing_invited_recipients']:
-                    reason = 'Recipient already has an invitation; duplicate generation is blocked'
+                elif item['recipient'].strip().casefold() in lookup['confirmed_sent_recipients']:
+                    reason = 'Recipient already has a confirmed sent invitation; duplicate generation is blocked'
             if reason:
                 item_updates.append({'_item_id':item['id'],'_status':'SKIPPED',
                     '_invitation_id':None,'_error':reason})
@@ -198,8 +200,6 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             item_updates.append({'_item_id':item['id'],'_status':'GENERATED',
                 '_invitation_id':invitation['id'],'_error':None})
             generated.append(invitation)
-            lookup['candidate_ids_with_invitations'].add(row['id'])
-            lookup['existing_invited_recipients'].add(item['recipient'].strip().casefold())
         # Keep all chunk writes in the existing transaction, but send rows to
         # the database as executemany batches instead of one round trip per
         # invitation and per item. A database error still rolls back the whole
@@ -316,11 +316,99 @@ def progress(db, batch_id):
         if not batch:raise LookupError('Invitation batch not found')
         if not gen:
             return {'batch_id':batch_id,'status':'COMPLETED','completed_items':0,'total_items':0,
-                    'invitation_count':c.scalar(select(func.count()).select_from(invitations).where(invitations.c.batch_id==batch_id))}
+                    'completed_count':0,'pending_items':0,'processing_items':0,'generated_items':0,
+                    'failed_items':0,'skipped_items':0,'invitation_count':c.scalar(select(func.count()).select_from(invitations).where(invitations.c.batch_id==batch_id)),
+                    'display_status':'COMPLETED','last_heartbeat_at':None,'last_checkpoint_at':None,'error':None}
         count=c.scalar(select(func.count()).select_from(invitations).where(invitations.c.batch_id==batch_id))
+        state_counts={row['item_status']:int(row['item_count']) for row in c.execute(
+            select(invitation_generation_items.c.status.label('item_status'),
+                func.count().label('item_count')).where(
+                invitation_generation_items.c.batch_id==batch_id).group_by(
+                    invitation_generation_items.c.status)).mappings()}
+        completed={'GENERATED','SKIPPED','FAILED'}
+        heartbeat=gen.get('last_heartbeat_at')
+        checkpoint=gen.get('updated_at')
+        display_status=generation_display_status(dict(gen))
         return {'batch_id':batch_id,'status':gen['status'],'completed_items':gen['completed_items'],
+                'completed_count':sum(state_counts.get(key,0) for key in completed),
+                'pending_items':state_counts.get('PENDING',0),'processing_items':state_counts.get('PROCESSING',0),
+                'generated_items':state_counts.get('GENERATED',0),'failed_items':state_counts.get('FAILED',0),
+                'skipped_items':state_counts.get('SKIPPED',0),
                 'total_items':gen['total_items'],'invitation_count':count,'error':gen['error'],
+                'display_status':display_status,'last_heartbeat_at':heartbeat,'last_checkpoint_at':checkpoint,
                 'review_status':batch['pilot_review_status'],'download_available':batch['pilot_review_status']=='APPROVED'}
+
+
+def generation_display_status(gen):
+    """Expose a stable user-facing state without rewriting persisted lifecycle status."""
+    status=gen.get('status')
+    if status in {'COMPLETED','COMPLETED_WITH_EXCLUSIONS'}:return 'COMPLETED'
+    if status in {'BLOCKED','FAILED'}:return 'FAILED'
+    if status not in ACTIVE_STATUSES:return status or 'UNKNOWN'
+    heartbeat=gen.get('last_heartbeat_at')
+    touched=heartbeat or gen.get('updated_at') or gen.get('created_at')
+    try:
+        touched_at=datetime.fromisoformat(str(touched).replace('Z','+00:00'))
+        if touched_at.tzinfo is None:touched_at=touched_at.replace(tzinfo=timezone.utc)
+        fresh=(datetime.now(timezone.utc)-touched_at)<=HEARTBEAT_STALE_AFTER
+    except (TypeError,ValueError):
+        fresh=False
+    if heartbeat and fresh:return 'RUNNING'
+    if status=='QUEUED' and fresh:return 'QUEUED'
+    return 'STALLED'
+
+
+def has_due_work(db):
+    """Return whether a durable generation snapshot is ready for a worker tick."""
+    stamp=now()
+    with db.transaction() as c:
+        return c.execute(select(invitation_generation_batches.c.batch_id).where(
+            invitation_generation_batches.c.status.in_(ACTIVE_STATUSES),
+            invitation_generation_batches.c.recovery_attempts<MAX_BATCH_ATTEMPTS,
+            or_(invitation_generation_batches.c.next_attempt_at.is_(None),
+                invitation_generation_batches.c.next_attempt_at<=stamp),
+            or_(invitation_generation_batches.c.lease_until.is_(None),
+                invitation_generation_batches.c.lease_until<stamp)).limit(1)).first() is not None
+
+
+def _record_heartbeat(db):
+    stamp=now()
+    with db.transaction() as c:
+        gen=c.execute(select(invitation_generation_batches.c.batch_id).where(
+            invitation_generation_batches.c.status.in_(ACTIVE_STATUSES),
+            invitation_generation_batches.c.recovery_attempts<MAX_BATCH_ATTEMPTS,
+            or_(invitation_generation_batches.c.next_attempt_at.is_(None),
+                invitation_generation_batches.c.next_attempt_at<=stamp),
+            or_(invitation_generation_batches.c.lease_until.is_(None),
+                invitation_generation_batches.c.lease_until<stamp)).order_by(
+                    invitation_generation_batches.c.created_at).limit(1)).first()
+        if gen:
+            c.execute(invitation_generation_batches.update().where(
+                invitation_generation_batches.c.batch_id==gen.batch_id).values(last_heartbeat_at=stamp))
+
+
+def _record_tick_failure(db, error):
+    stamp=now()
+    with db.transaction() as c:
+        gen=c.execute(select(invitation_generation_batches).where(
+            invitation_generation_batches.c.status.in_(ACTIVE_STATUSES),
+            invitation_generation_batches.c.recovery_attempts<MAX_BATCH_ATTEMPTS,
+            or_(invitation_generation_batches.c.next_attempt_at.is_(None),
+                invitation_generation_batches.c.next_attempt_at<=stamp),
+            or_(invitation_generation_batches.c.lease_until.is_(None),
+                invitation_generation_batches.c.lease_until<stamp)).order_by(
+                    invitation_generation_batches.c.created_at).limit(1)).mappings().first()
+        if not gen:return
+        attempts=gen['recovery_attempts']+1
+        blocked=attempts>=MAX_BATCH_ATTEMPTS
+        retry=None if blocked else (datetime.now(timezone.utc)+timedelta(seconds=60)).isoformat()
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==gen['batch_id']).values(
+                status='BLOCKED' if blocked else 'RETRY_PENDING',error=error,
+                recovery_attempts=attempts,next_attempt_at=retry,lease_token=None,
+                lease_until=None,updated_at=stamp))
+        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=gen['batch_id'],
+            event='INVITATION_BATCH_WORKER_ERROR',detail=dump({'error':error,'attempts':attempts}),created_at=stamp))
 
 
 def resume(db,batch_id):
@@ -351,11 +439,15 @@ def tick(db):
         c.execute(worker_runs.insert().values(id=run_id,started_at=now(),status='RUNNING',detail='{}'))
     error=None
     try:
+        _record_heartbeat(db)
         max_batches,chunk_size=worker_limits()
         results=process_pending(db,max_batches=max_batches,chunk_size=chunk_size)
-    except Exception:
+    except Exception as exc:
         results=[]
-        error='Invitation generation worker failed; durable batch state remains available for recovery'
+        error=(str(exc)[:300] if isinstance(exc,(ValueError,TypeError)) else
+               'Invitation generation worker failed; durable batch state remains available for recovery')
+        try:_record_tick_failure(db,error)
+        except Exception:pass
     needs_attention=bool(error) or any(item.get('status') in {'RETRY_PENDING','BLOCKED'} for item in results)
     result={'worker_run_id':run_id,'status':'ATTENTION_REQUIRED' if needs_attention else 'COMPLETED',
             'processed_chunks':len(results),'invitation_generation':results,

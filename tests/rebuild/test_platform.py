@@ -405,8 +405,8 @@ def test_company_participation_status_uses_consent_and_send_evidence_not_batch_l
             'accepted':'ACCEPTED','rejected':'REJECTED','no-contact':'PENDING'}
     assert by_id['participation-accepted']['contact_readiness']=='MISSING_OR_UNAUTHORIZED'
     assert by_id['participation-rejected']['contact_readiness']=='MISSING_OR_UNAUTHORIZED'
-    assert by_id['participation-draft']['eligible'] is False
-    assert by_id['participation-discarded']['eligible'] is False
+    assert by_id['participation-draft']['eligible'] is True
+    assert by_id['participation-discarded']['eligible'] is True
     assert not ({'lifecycle_status','status_label','send_status'} & set(by_id['participation-discarded']['invitation']))
     assert list_candidates(db,{'primary_status':'REJECTED'})['total']==1
     assert list_candidates(db,{'primary_status':'ACCEPTED'})['total']==1
@@ -788,7 +788,26 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==15
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==17
+
+
+@pytest.mark.parametrize('column_already_added',[False,True])
+def test_generation_heartbeat_migration_recovers_partial_upgrade_idempotently(tmp_path,column_already_added):
+    path=tmp_path/'generation-v15.db'
+    with sqlite3.connect(path) as c:
+        c.execute('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)')
+        c.executemany('INSERT INTO schema_migrations VALUES(?,?,?)',[(i,f'v{i}','2026-01-01') for i in range(1,17)])
+        c.execute('''CREATE TABLE invitation_generation_batches (
+            batch_id TEXT PRIMARY KEY,status TEXT NOT NULL,selection_snapshot TEXT NOT NULL,
+            excluded_snapshot TEXT NOT NULL,total_items INTEGER NOT NULL,completed_items INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,recovery_attempts INTEGER NOT NULL,next_attempt_at TEXT,
+            lease_token TEXT,lease_until TEXT,error TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)''')
+        if column_already_added:c.execute('ALTER TABLE invitation_generation_batches ADD COLUMN last_heartbeat_at TEXT')
+    migrated=Database('sqlite:///'+str(path));migrated.initialize();migrated.initialize()
+    with migrated.engine.connect() as c:
+        names={row[1] for row in c.exec_driver_sql('pragma table_info(invitation_generation_batches)')}
+        assert 'last_heartbeat_at' in names
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations WHERE version=17').scalar_one()==1
 
 def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_path):
     path=tmp_path/'v6-populated.db'
@@ -803,7 +822,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==15
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==17
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}
@@ -3595,7 +3614,133 @@ def test_contact_readiness_is_independent_of_existing_exported_or_discarded_invi
     assert row['primary_status']=='PENDING'
     assert row['contact_readiness']=='READY'
     assert row['invitation_record_exists'] is True
-    assert row['eligible'] is False  # anti-duplicate generation gate remains separate
+    assert row['eligible'] is True  # an unsent archived draft does not block regeneration
+
+
+@pytest.mark.parametrize('legacy_state', [
+    'DRAFT_GENERATED','PENDING_REVIEW','EXPORTED','DISCARDED','SENT','READY_TO_SEND'])
+def test_historical_unsent_invitation_states_allow_a_new_versioned_draft(db,legacy_state):
+    ident='regen-'+legacy_state.lower().replace('_','-')
+    candidate(db,ident,email=f'{legacy_state.lower()}@regen.org',website=f'https://{ident}.org',
+        name=f'Regeneration {legacy_state}')
+    first=invite(db,[ident],f'regen-first-{legacy_state.lower()}-request')
+    first_inv=next(row for row in invitation_rows(db) if row['batch_id']==first['id'])
+    with db.transaction() as c:
+        c.execute(invitations.update().where(invitations.c.id==first_inv['id']).values(send_status=legacy_state))
+        if legacy_state=='PENDING_REVIEW':
+            c.execute(batches.update().where(batches.c.id==first['id']).values(pilot_review_status='PENDING_REVIEW'))
+        elif legacy_state=='EXPORTED':
+            # Legacy text values alone are not valid download or send evidence.
+            c.execute(batches.update().where(batches.c.id==first['id']).values(
+                send_status='EXPORTED',exported_at=now()))
+        elif legacy_state=='DISCARDED':
+            c.execute(batches.update().where(batches.c.id==first['id']).values(
+                discarded_at=now(),discarded_by='unit-test-admin'))
+    selection={'ids':[ident]}
+    preview=preview_generation(db,selection)
+    assert preview['valid_recipient_count']==1 and preview['excluded_count']==0
+    projected=next(row for row in list_candidates(db,{'q':ident})['rows'] if row['id']==ident)
+    assert projected['eligible'] is True
+    assert projected['invitation_readiness']=='READY'
+    second=generate(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'regen-second-{legacy_state.lower()}-request')
+    assert second['id']!=first['id']
+    assert second['pilot_review_status']=='PENDING_REVIEW'
+    assert len([row for row in invitation_rows(db) if row['candidate_id']==ident])==2
+    replay=generate(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'regen-second-{legacy_state.lower()}-request')
+    assert replay['id']==second['id']
+    assert len([row for row in invitation_rows(db) if row['candidate_id']==ident])==2
+
+
+def test_confirmed_manual_and_provider_sends_block_candidate_and_recipient_reuse(db):
+    candidate(db,'regen-manual-sent','manual@confirmed-send.org','https://manual-send.org','Manual Sent')
+    candidate(db,'regen-provider-sent','provider@confirmed-send.org','https://provider-send.org','Provider Sent')
+    candidate(db,'regen-same-recipient','manual@confirmed-send.org','https://other-company.org','Other Company')
+    manual=invite(db,['regen-manual-sent'],'regen-manual-send-first-request')
+    provider=invite(db,['regen-provider-sent'],'regen-provider-send-first-request')
+    with db.transaction() as c:
+        manual_inv=c.execute(select(invitations).where(invitations.c.batch_id==manual['id'])).mappings().one()
+        provider_inv=c.execute(select(invitations).where(invitations.c.batch_id==provider['id'])).mappings().one()
+        c.execute(invitations.update().where(invitations.c.id==manual_inv['id']).values(
+            send_status='MANUALLY_CONFIRMED_SENT',manual_sent_at=now(),manual_sent_by='admin@example.org'))
+        c.execute(invitations.update().where(invitations.c.id==provider_inv['id']).values(
+            send_status='PROVIDER_CONFIRMED_SENT',provider_message_id='provider-message-123'))
+    for ident,expected_reason in (
+        ('regen-manual-sent','confirmed invitation was already sent'),
+        ('regen-provider-sent','confirmed invitation was already sent'),
+        ('regen-same-recipient','confirmed sent invitation')):
+        preview=preview_generation(db,{'ids':[ident]})
+        assert preview['valid_recipient_count']==0
+        assert any(expected_reason in reason.lower() for reason in preview['excluded'][0]['reasons'])
+        from outreach_v2.service import detail
+        assert detail(db,ident)['eligible'] is False
+
+
+def test_send_confirmed_after_preview_invalidates_generation_without_duplicate(db):
+    candidate(db,'regen-send-race','race@confirmed-send.org','https://race.org','Send Race')
+    selection={'ids':['regen-send-race']}
+    preview=preview_generation(db,selection)
+    first=invite(db,['regen-send-race'],'regen-send-race-initial-request')
+    # A later review can still create a new draft while there is no send evidence.
+    selection_preview=preview_generation(db,selection)
+    sent=next(row for row in invitation_rows(db) if row['batch_id']==first['id'])
+    with db.transaction(serialized=True) as c:
+        c.execute(invitations.update().where(invitations.c.id==sent['id']).values(
+            send_status='MANUALLY_CONFIRMED_SENT',manual_sent_at=now(),manual_sent_by='admin@example.org'))
+    with pytest.raises(ValueError,match='eligibility changed after review'):
+        generate(db,{**selection,'preview_sha256':selection_preview['preview_sha256']},
+            'regen-send-race-after-confirmed-send')
+    assert len([row for row in invitation_rows(db) if row['candidate_id']=='regen-send-race'])==1
+    assert preview['valid_recipient_count']==1
+
+
+def test_v16_migration_removes_legacy_candidate_unique_constraint_and_preserves_invitation(db):
+    ident='regen-migration-preserve'
+    candidate(db,ident,email='preserve@regen.org',website='https://regen-preserve.org',name='Migration Preserve')
+    original=invite(db,[ident],'regen-migration-original-request')
+    original_inv=next(row for row in invitation_rows(db) if row['batch_id']==original['id'])
+    column_names=[column.name for column in invitations.c]
+    quoted=', '.join(f'"{name}"' for name in column_names)
+    with db.engine.connect() as c:
+        c.exec_driver_sql('PRAGMA foreign_keys=OFF');c.commit()
+        c.exec_driver_sql('PRAGMA legacy_alter_table=ON');c.commit()
+        with c.begin():
+            c.exec_driver_sql('''CREATE TABLE invitations_legacy_unique (
+                id VARCHAR NOT NULL PRIMARY KEY,
+                candidate_id VARCHAR NOT NULL UNIQUE REFERENCES candidates(id),
+                batch_id VARCHAR NOT NULL REFERENCES batches(id),
+                reference VARCHAR NOT NULL UNIQUE, recipient VARCHAR NOT NULL,
+                website TEXT NOT NULL, company_name TEXT NOT NULL, subject TEXT, body TEXT,
+                form_url TEXT, template_version TEXT, questionnaire_id TEXT, personalization TEXT,
+                generated_at TEXT, exported_at TEXT, send_status TEXT, consent_status TEXT,
+                authority TEXT, researcher_name TEXT, university_affiliation TEXT, reply_to TEXT,
+                sender_email TEXT, sender_name TEXT, manual_sent_at TEXT, manual_sent_by TEXT,
+                manual_send_note TEXT, manual_send_corrected_at TEXT, manual_send_corrected_by TEXT,
+                provider_message_id TEXT)''')
+            c.exec_driver_sql(f'INSERT INTO invitations_legacy_unique ({quoted}) SELECT {quoted} FROM invitations')
+            c.exec_driver_sql('DROP TABLE invitations')
+            c.exec_driver_sql('ALTER TABLE invitations_legacy_unique RENAME TO invitations')
+            c.exec_driver_sql('DELETE FROM schema_migrations WHERE version=16')
+        c.exec_driver_sql('PRAGMA legacy_alter_table=OFF');c.commit()
+        c.exec_driver_sql('PRAGMA foreign_keys=ON');c.commit()
+    db.initialize()
+    with db.engine.connect() as c:
+        assert c.exec_driver_sql('SELECT id FROM invitations').scalar_one()==original_inv['id']
+        assert c.exec_driver_sql('PRAGMA foreign_key_check').all()==[]
+        indexes=c.exec_driver_sql("PRAGMA index_list('invitations')").all()
+        assert any(row[1]=='ix_invitations_candidate_id' and row[2]==0 for row in indexes)
+        assert all(not (row[2] and any(col[2]=='candidate_id' for col in c.exec_driver_sql(
+            f'PRAGMA index_info("{row[1]}")'))) for row in indexes)
+    preview=preview_generation(db,{'ids':[ident]})
+    second=generate(db,{'ids':[ident],'preview_sha256':preview['preview_sha256']},'regen-migration-second-request')
+    assert second['id']!=original['id']
+    assert len([row for row in invitation_rows(db) if row['candidate_id']==ident])==2
+
+
+def invitation_rows(db):
+    with db.transaction() as c:
+        return [dict(row) for row in c.execute(select(invitations)).mappings()]
 
 
 def test_dashboard_contact_readiness_uses_shared_gate_not_verified_status(db):
@@ -3860,7 +4005,7 @@ def test_compact_batch_api_paginates_1_5_15_156_and_defers_email_content(db,monk
     by_id={row['id']:row for row in payload['rows']}
     assert {row['invitation_count'] for row in by_id.values()}=={1,5,15,156}
     assert all('package' not in row and 'excluded' not in row and 'body' not in row for row in payload['rows'])
-    assert len(statements)<=5
+    assert len(statements)<=6
     print(f'compact batch summary: {len(statements)} SQL statements, {elapsed:.1f} ms, 4 batch rows')
 
     large=next(batch_id for batch_id,size,_ in seeded if size==156)
@@ -3968,6 +4113,193 @@ def test_postgres_company_participation_status_is_independent_of_invitation_batc
     assert detail(db,'pg-status-discarded-000')['primary_status']=='PENDING'
 
 
+def test_postgres_v16_drops_legacy_candidate_unique_constraint(isolated_postgres_db,monkeypatch):
+    from uuid import uuid4
+    from sqlalchemy import inspect
+    from outreach_v2.db import schema_migrations
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;ident='pg-regen-migration-'+uuid4().hex[:10]
+    candidate(db,ident,f'{ident}@migration.org',f'https://{ident}.org','Postgres Migration Preserve',
+        fixture=False,personalization=True)
+    original=invite(db,[ident],f'pg-regen-migration-first-{uuid4().hex[:10]}-key')
+    with db.engine.begin() as c:
+        c.exec_driver_sql('ALTER TABLE outreach_v2.invitations ADD CONSTRAINT invitations_legacy_candidate_unique UNIQUE (candidate_id)')
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==16))
+    db.initialize()
+    constraints=inspect(db.engine).get_unique_constraints('invitations',schema='outreach_v2')
+    assert not any(item.get('column_names')==['candidate_id'] for item in constraints)
+    indexes=inspect(db.engine).get_indexes('invitations',schema='outreach_v2')
+    assert any(item.get('column_names')==['candidate_id'] and not item.get('unique') for item in indexes)
+    with db.transaction() as c:
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.candidate_id==ident,invitations.c.batch_id==original['id']))==1
+    preview=preview_generation(db,{'ids':[ident]})
+    second=generate(db,{'ids':[ident],'preview_sha256':preview['preview_sha256']},
+        f'pg-regen-migration-second-{uuid4().hex[:10]}-key')
+    assert second['id']!=original['id']
+    assert len([row for row in invitation_rows(db) if row['candidate_id']==ident])==2
+
+
+def test_postgres_unsent_draft_regeneration_and_confirmed_send_gate(isolated_postgres_db,monkeypatch):
+    from uuid import uuid4
+    from outreach_v2.service import detail
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;token=uuid4().hex[:12];ident='pg-regen-'+token
+    email=f'regen-{token}@postgres-regen.org';site=f'https://{ident}.org'
+    candidate(db,ident,email,site,'Postgres Regeneration',fixture=False,personalization=True)
+    first=invite(db,[ident],f'pg-regen-first-{token}-request')
+    first_inv=next(row for row in invitation_rows(db) if row['batch_id']==first['id'])
+    with db.transaction() as c:
+        c.execute(invitations.update().where(invitations.c.id==first_inv['id']).values(send_status='SENT'))
+        c.execute(batches.update().where(batches.c.id==first['id']).values(
+            send_status='EXPORTED',first_downloaded_at=now(),download_count=1))
+    preview=preview_generation(db,{'ids':[ident]})
+    assert preview['valid_recipient_count']==1 and preview['excluded_count']==0
+    assert detail(db,ident)['eligible'] is True
+    second=generate(db,{'ids':[ident],'preview_sha256':preview['preview_sha256']},
+        f'pg-regen-second-{token}-request')
+    assert second['id']!=first['id']
+    assert len([row for row in invitation_rows(db) if row['candidate_id']==ident])==2
+    second_inv=next(row for row in invitation_rows(db) if row['batch_id']==second['id'])
+    with db.transaction() as c:
+        c.execute(invitations.update().where(invitations.c.id==second_inv['id']).values(
+            send_status='MANUALLY_CONFIRMED_SENT',manual_sent_at=now(),manual_sent_by='pg-admin@example.org'))
+    blocked=preview_generation(db,{'ids':[ident]})
+    assert blocked['valid_recipient_count']==0
+    assert any('confirmed invitation was already sent' in reason.lower()
+        for reason in blocked['excluded'][0]['reasons'])
+    assert detail(db,ident)['eligible'] is False
+
+
+def test_postgres_web_service_runner_resumes_queue_and_ignores_completed_discarded_batches(isolated_postgres_db,monkeypatch):
+    import time
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import run_once
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_POLL_SECONDS','5')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:12];ident=f'pg-autopoller-{tag}'
+    candidate(db,ident,f'{tag}@autopoller.org',f'https://{ident}.org','Postgres Auto Poller',
+        fixture=False,personalization=True)
+    selection={'ids':[ident]};preview=preview_generation(db,selection)
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-autopoller-{tag}-request')
+    # The Web Service lifespan starts the poller; no second batch or external
+    # tick is needed to resume this already-persisted request.
+    with TestClient(create_app(db)) as client:
+        assert client.get('/health').status_code==200
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            state=progress(db,queued['batch_id'])
+            if state['display_status']=='COMPLETED':break
+            time.sleep(0.05)
+    state=progress(db,queued['batch_id'])
+    assert state['status']=='COMPLETED' and state['generated_items']==1
+    assert state['invitation_count']==1 and state['pending_items']==0
+    assert run_once(db) is None
+    with db.transaction() as c:
+        c.execute(batches.update().where(batches.c.id==queued['batch_id']).values(
+                discarded_at=now(),discarded_by='local-integration-test',
+                discard_reason='Runner must not revisit a terminal batch'))
+        invitation_count=c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))
+    assert run_once(db) is None
+    assert progress(db,queued['batch_id'])['invitation_count']==invitation_count==1
+    with db.transaction() as c:
+        send_states=c.execute(select(invitations.c.send_status).where(
+            invitations.c.batch_id==queued['batch_id'])).scalars().all()
+    assert send_states==['DRAFT_GENERATED']
+
+
+def test_postgres_concurrent_runner_instances_claim_each_generation_item_once(isolated_postgres_db,monkeypatch):
+    import os
+    from threading import Barrier
+    from uuid import uuid4
+    from outreach_v2.db import invitation_generation_items
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import run_once
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:12]
+    ids=[f'pg-dupe-runner-{tag}-{index}' for index in range(2)]
+    for index,ident in enumerate(ids):
+        candidate(db,ident,f'{tag}-{index}@duperunner.org',f'https://{ident}.org',f'Concurrent Runner {index}',
+            fixture=False,personalization=True)
+    selection={'ids':ids};preview=preview_generation(db,selection)
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-dupe-runner-{tag}-request')
+    second=Database(os.environ['OUTREACH_TEST_POSTGRES_URL'])
+    second.initialize();barrier=Barrier(2)
+    def tick(database):
+        barrier.wait(timeout=5)
+        return run_once(database)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(tick,(db,second)))
+    finally:
+        second.engine.dispose()
+    state=progress(db,queued['batch_id'])
+    assert state['status']=='COMPLETED' and state['generated_items']==2
+    with db.transaction() as c:
+        rows=c.execute(select(invitation_generation_items.c.status).where(
+            invitation_generation_items.c.batch_id==queued['batch_id'])).scalars().all()
+        invitation_count=c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))
+    assert rows==['GENERATED','GENERATED'] and invitation_count==2
+    assert sum(bool(result and result.get('processed_chunks')) for result in results)==1
+
+
+def test_postgres_runner_restart_resumes_checkpoint_and_generates_new_unsent_version(isolated_postgres_db,monkeypatch):
+    import os
+    from uuid import uuid4
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import run_once
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:12]
+    ids=[f'pg-restart-runner-{tag}-{index}' for index in range(2)]
+    for index,ident in enumerate(ids):
+        candidate(db,ident,f'{tag}-{index}@restart-runner.org',f'https://{ident}.org',f'Restart Runner {index}',
+            fixture=False,personalization=True)
+    selection={'ids':ids};preview=preview_generation(db,selection)
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-restart-runner-{tag}-request')
+    partial=process_invitation_chunk(db,chunk_size=1)
+    assert partial['status']=='PROCESSING' and partial['completed_items']==1
+    url=os.environ['OUTREACH_TEST_POSTGRES_URL'];db.engine.dispose()
+    restarted=Database(url);restarted.initialize()
+    resumed=run_once(restarted)
+    state=progress(restarted,queued['batch_id'])
+    assert resumed and state['status']=='COMPLETED' and state['generated_items']==2
+    assert state['invitation_count']==2
+    # PR #39 permits a new unsent draft version; the runner must process that
+    # new durable batch without revisiting the completed one.
+    repeat_selection={'ids':[ids[0]]};repeat_preview=preview_generation(restarted,repeat_selection)
+    regenerated=enqueue_generation(restarted,{**repeat_selection,'preview_sha256':repeat_preview['preview_sha256']},
+        f'pg-restart-regeneration-{tag}-request')
+    assert run_once(restarted)['processed_chunks']>=1
+    assert progress(restarted,regenerated['batch_id'])['status']=='COMPLETED'
+    with restarted.transaction() as c:
+        total=c.scalar(select(func.count()).select_from(invitations).where(invitations.c.candidate_id==ids[0]))
+        send_states=c.execute(select(invitations.c.send_status).where(
+            invitations.c.candidate_id==ids[0])).scalars().all()
+    assert total==2 and send_states==['DRAFT_GENERATED','DRAFT_GENERATED']
+    restarted.engine.dispose()
+
+
 def test_postgres_historical_1620_contact_route_and_legacy_kind_are_eligible(isolated_postgres_db,monkeypatch):
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
@@ -4009,7 +4341,7 @@ def test_postgres_historical_1620_contact_route_and_legacy_kind_are_eligible(iso
     assert projected['primary_status']=='PENDING'
     assert projected['contact_readiness']=='READY'
     assert projected['invitation_record_exists'] is True
-    assert projected['eligible'] is False
+    assert projected['eligible'] is True
 
 
 def test_postgres_compact_batch_summary_uses_bounded_queries(isolated_postgres_db,monkeypatch):
@@ -4018,7 +4350,7 @@ def test_postgres_compact_batch_summary_uses_bounded_queries(isolated_postgres_d
     import uuid
     monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','chen.yuxuan9@northeastern.edu')
     db=isolated_postgres_db;prefix='pg-compact-'+uuid.uuid4().hex[:10]
-    _seed_batch_listing_data(db,[1,5,15,156],prefix=prefix)
+    seeded=_seed_batch_listing_data(db,[1,5,15,156],prefix=prefix)
     client,_=_invitation_api_client(db,monkeypatch);statements=[]
     def capture(_conn,_cursor,statement,_params,_context,_executemany):statements.append(statement)
     event.listen(db.engine,'before_cursor_execute',capture);started=perf_counter()
@@ -4026,10 +4358,14 @@ def test_postgres_compact_batch_summary_uses_bounded_queries(isolated_postgres_d
     finally:
         elapsed=(perf_counter()-started)*1000;event.remove(db.engine,'before_cursor_execute',capture)
     assert response.status_code==200
-    rows=response.json()['rows'];assert {row['invitation_count'] for row in rows}=={1,5,15,156}
-    assert len(statements)<=5
+    rows=response.json()['rows'];by_id={row['id']:row for row in rows}
+    expected_ids={batch_id for batch_id,_size,_ids in seeded}
+    assert expected_ids<=set(by_id)
+    assert {by_id[batch_id]['invitation_count'] for batch_id in expected_ids}=={1,5,15,156}
+    assert all('package' not in row and 'excluded' not in row and 'body' not in row for row in rows)
+    assert len(statements)<=6
     summary_statement_count=len(statements)
-    large=next(row['id'] for row in rows if row['invitation_count']==156)
+    large=next(batch_id for batch_id,size,_ids in seeded if size==156)
     statements.clear();event.listen(db.engine,'before_cursor_execute',capture);started=perf_counter()
     try:expanded=client.get(f'/api/batches/{large}/invitations?page=4&page_size=50')
     finally:
@@ -4168,3 +4504,112 @@ def test_whole_batch_manual_send_confirms_all_unsent_invitations_without_row_sel
         assert c.scalar(select(func.count()).select_from(events).where(events.c.entity_id==batch['id'],
             events.c.event=='INVITATION_BATCH_MANUALLY_CONFIRMED_SENT'))==1
         assert c.scalar(select(func.count()).select_from(deliveries))==0
+
+
+def test_invitation_generation_poller_dispatches_queued_batch_on_disposable_sqlite(db,monkeypatch):
+    import asyncio
+    from outreach_v2.invitation_generation_runner import poll_loop
+    candidate(db,'poller-startup')
+    selection={'ids':['poller-startup']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'poller-startup-request-key')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    async def exercise():
+        stop=asyncio.Event()
+        task=asyncio.create_task(poll_loop(db,stop,interval=0.02,allow_sqlite=True))
+        for _ in range(100):
+            if invitation_generation_progress(db,queued['batch_id'])['display_status']=='COMPLETED':break
+            await asyncio.sleep(0.02)
+        stop.set();await task
+    asyncio.run(exercise())
+    result=invitation_generation_progress(db,queued['batch_id'])
+    assert result['status']=='COMPLETED' and result['display_status']=='COMPLETED'
+    assert result['generated_items']==1 and result['pending_items']==0
+    assert result['invitation_count']==1 and count(db,batches)==1
+
+
+def test_invitation_generation_worker_startup_hook_is_active_only_when_enabled(db,monkeypatch):
+    from fastapi.testclient import TestClient
+    from outreach_v2 import invitation_generation_runner
+    from outreach_v2.app import create_app
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setattr(db,'postgres',True)
+    started=threading.Event()
+    async def idle_loop(_database,stop,**_kwargs):
+        started.set();await stop.wait()
+    monkeypatch.setattr(invitation_generation_runner,'poll_loop',idle_loop)
+    with TestClient(create_app(db)) as client:
+        assert client.get('/health').status_code==200
+        assert started.wait(1)
+        assert client.app.state.invitation_generation_runner_status=='RUNNING'
+
+
+def test_invitation_generation_inactive_queue_is_reported_stalled(db):
+    from datetime import datetime,timedelta,timezone
+    from outreach_v2.db import invitation_generation_batches
+    candidate(db,'stalled-generation')
+    selection={'ids':['stalled-generation']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'stalled-generation-request-key')
+    stale=(datetime.now(timezone.utc)-timedelta(minutes=4)).isoformat()
+    with db.transaction() as c:
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                created_at=stale,updated_at=stale,last_heartbeat_at=None))
+    result=invitation_generation_progress(db,queued['batch_id'])
+    assert result['status']=='QUEUED' and result['display_status']=='STALLED'
+    assert result['last_heartbeat_at'] is None and result['last_checkpoint_at']==stale
+    assert result['pending_items']==1 and result['generated_items']==0 and result['error'] is None
+
+
+def test_invitation_generation_status_api_exposes_progress_heartbeat_and_dispatch_state(db,monkeypatch):
+    from datetime import datetime,timedelta,timezone
+    from outreach_v2.db import invitation_generation_batches
+    candidate(db,'status-api-generation')
+    selection={'ids':['status-api-generation']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'status-api-generation-request-key')
+    stale=(datetime.now(timezone.utc)-timedelta(minutes=4)).isoformat()
+    with db.transaction() as c:
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                created_at=stale,updated_at=stale,last_heartbeat_at=None))
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','false')
+    client,_headers=_invitation_api_client(db,monkeypatch)
+    status=client.get(f"/api/batches/{queued['batch_id']}/generation")
+    assert status.status_code==200
+    payload=status.json()
+    assert payload['status']=='QUEUED' and payload['display_status']=='STALLED'
+    assert payload['pending_items']==1 and payload['generated_items']==0
+    assert payload['last_heartbeat_at'] is None and payload['last_checkpoint_at']==stale
+    assert payload['runner_enabled'] is False
+    listing=client.get('/api/batches').json()['rows'][0]
+    assert listing['generation_display_status']=='STALLED'
+    assert listing['generation_pending_count']==1 and listing['generation_runner_enabled'] is False
+
+
+def test_invitation_generation_resumes_after_restart_and_duplicate_claims_are_idempotent(db,monkeypatch):
+    candidate(db,'resume-runner-a')
+    candidate(db,'resume-runner-b',email='resume@runner-b.org',website='https://runner-b.org',name='Runner B')
+    selection={'ids':['resume-runner-a','resume-runner-b']};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'resume-runner-request-key')
+    partial=process_invitation_chunk(db,chunk_size=1)
+    assert partial['status']=='PROCESSING' and partial['completed_items']==1, partial
+    database_url=str(db.engine.url);db.engine.dispose()
+    restarted=Database(database_url);restarted.initialize()
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    from outreach_v2.invitation_generation_runner import run_once
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(lambda _index:run_once(restarted,allow_sqlite=True),range(2)))
+    state=invitation_generation_progress(restarted,queued['batch_id'])
+    assert state['status']=='COMPLETED' and state['generated_items']==2
+    assert state['pending_items']==0 and state['invitation_count']==2
+    assert count(restarted,batches)==1
+    with restarted.transaction() as c:
+        generated=c.scalar(select(func.count()).select_from(events).where(
+            events.c.entity_id==queued['batch_id'],events.c.event=='INVITATION_BATCH_GENERATED'))
+        invitations_for_batch=c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))
+    assert generated==1 and invitations_for_batch==2
+    assert sum(bool(result and result.get('processed_chunks')) for result in results)<=1

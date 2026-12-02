@@ -828,7 +828,7 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==19
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==20
 
 def test_template_migration_versions_only_the_exact_builtin_default(db):
     from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT
@@ -891,6 +891,41 @@ def test_v19_promotes_only_known_legacy_template_variant_and_keeps_history(db):
         assert still_custom['active']
 
 
+def test_v20_promotes_clean_professor_template_without_rewriting_invitation_history(db):
+    from outreach_v2.db import schema_migrations
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
+        LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
+    assert DEFAULT_INVITATION_BODY.startswith('Dear {{recipient_name}},')
+    assert not DEFAULT_INVITATION_BODY.startswith('{{label}}')
+    candidate(db,'v20-template-preservation',email='template@v20.example.org',
+        website='https://v20.example.org',name='Template Preservation Co')
+    with db.transaction() as c:
+        c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True)).values(active=False))
+        version=(c.scalar(select(func.max(email_templates.c.version)).where(
+            email_templates.c.template_kind=='INVITATION')) or 0)+1
+        c.execute(email_templates.insert().values(id='v20-legacy-template',version=version,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='sender@example.org',sender_name='Researcher',active=True,created_by='test',
+            created_at=now(),template_kind='INVITATION',reply_to='reply@example.org',
+            researcher_name='Feng Zhu',university_affiliation='Harvard Business School'))
+    batch=invite(db,['v20-template-preservation'],'v20-template-preservation-key')
+    with db.transaction() as c:
+        prior=c.execute(select(invitations).where(invitations.c.batch_id==batch['id'])).mappings().one()
+        frozen=(prior['id'],prior['template_version'],prior['subject'],prior['body'])
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==20))
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        prior=c.execute(select(invitations).where(invitations.c.id==frozen[0])).mappings().one()
+        active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+    assert (prior['id'],prior['template_version'],prior['subject'],prior['body'])==frozen
+    assert active['subject']==DEFAULT_INVITATION_SUBJECT
+    assert active['body']==DEFAULT_INVITATION_BODY
+    assert active['body'].startswith('Dear {{recipient_name}},')
+    assert '{{label}}' not in active['body']
+
+
 def test_bulk_export_subject_matches_professor_approved_subject():
     from outreach_v2.template import BULK_SUBJECT,DEFAULT_INVITATION_SUBJECT
     assert BULK_SUBJECT==DEFAULT_INVITATION_SUBJECT
@@ -912,7 +947,7 @@ def test_fixed_professor_invitation_subject_is_accepted_and_other_static_subject
 def test_professor_invitation_body_matches_approved_copy_and_both_signatures():
     from outreach_v2.template import DEFAULT_INVITATION_BODY
     expected=(
-        '{{label}}Dear {{recipient_name}},\n\n'
+        'Dear {{recipient_name}},\n\n'
         'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
         'As part of the study, participating companies will receive practical, research-based recommendations tailored to their public websites. These may include guidance on improving site structure and navigation, strengthening content and messaging, enhancing the user experience, addressing accessibility or technical issues, and identifying opportunities to improve engagement and conversions.\n\n'
         'Participation is voluntary. You do not need to provide any data or information beyond the brief participation form. Our study will rely on your publicly available website.\n\n'
@@ -957,7 +992,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==19
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==20
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}
@@ -4388,6 +4423,40 @@ def test_postgres_v19_activates_known_legacy_variant_without_rewriting_draft(iso
     assert (old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])==frozen
     assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==DEFAULT_INVITATION_BODY
     assert active['version']==expected_version
+
+
+def test_postgres_v20_promotes_clean_template_and_preserves_invitation_snapshot(isolated_postgres_db):
+    from uuid import uuid4
+    from outreach_v2.db import schema_migrations
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
+        LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
+    db=isolated_postgres_db;tag=uuid4().hex[:10]
+    assert DEFAULT_INVITATION_BODY.startswith('Dear {{recipient_name}},')
+    with db.transaction() as c:
+        c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True)).values(active=False))
+        version=(c.scalar(select(func.max(email_templates.c.version)).where(
+            email_templates.c.template_kind=='INVITATION')) or 0)+1
+        c.execute(email_templates.insert().values(id='pg-v20-legacy-'+tag,version=version,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='sender@example.org',sender_name='Researcher',active=True,created_by='postgres-test',
+            created_at=now(),template_kind='INVITATION',reply_to='reply@example.org',
+            researcher_name='Feng Zhu',university_affiliation='Harvard Business School'))
+    candidate(db,'pg-v20-template-'+tag,email=f'contact-{tag}@template.example.org',
+        website=f'https://{tag}.template.example.org',name='Template Preservation Co')
+    batch=invite(db,['pg-v20-template-'+tag],f'pg-v20-before-{tag}-key')
+    with db.transaction() as c:
+        prior=c.execute(select(invitations).where(invitations.c.batch_id==batch['id'])).mappings().one()
+        frozen=(prior['id'],prior['template_version'],prior['subject'],prior['body'])
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==20))
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        prior=c.execute(select(invitations).where(invitations.c.id==frozen[0])).mappings().one()
+        active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+    assert (prior['id'],prior['template_version'],prior['subject'],prior['body'])==frozen
+    assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==DEFAULT_INVITATION_BODY
+    assert active['body'].startswith('Dear {{recipient_name}},') and '{{label}}' not in active['body']
 
 
 def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_yes_blocked(isolated_postgres_db):

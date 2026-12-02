@@ -225,7 +225,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
 }), (16, 'allow-versioned-unsent-invitation-drafts', {}), (17, 'invitation-generation-heartbeat', {
     'invitation_generation_batches': {'last_heartbeat_at': 'TEXT'}
 }), (18, 'professor-research-invitation-template', {}),
-    (19, 'activate-professor-template-over-known-legacy-copy', {})]
+    (19, 'activate-professor-template-over-known-legacy-copy', {}),
+    (20, 'remove-label-from-active-professor-template', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -346,7 +347,7 @@ class Database:
                     continue
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
-                if version in (18, 19):
+                if version in (18, 19, 20):
                     # Preserve the versioned template history. Replace only the
                     # exact built-in legacy default; custom/admin-edited copy is
                     # left for an administrator to review and activate manually.
@@ -361,6 +362,17 @@ class Database:
                     known_legacy_copy=(active and active['subject']==LEGACY_DEFAULT_INVITATION_SUBJECT
                         and normalize_copy(active['body']) in {normalize_copy(value) for value in legacy_variants})
                     should_activate=(active and active['body']==LEGACY_DEFAULT_INVITATION_BODY) if version==18 else known_legacy_copy
+                    if version==20:
+                        # Promote only the exact built-in legacy text or the known
+                        # labeled professor copy. Keep historical rows and drafts.
+                        normalized_legacy_copy=(active and active['subject']==LEGACY_DEFAULT_INVITATION_SUBJECT
+                            and re.sub(r'[^a-z0-9{} ]','',normalize_copy(active['body']).casefold()) in {
+                                re.sub(r'[^a-z0-9{} ]','',normalize_copy(value).casefold())
+                                for value in legacy_variants})
+                        labeled_professor_copy=('{{label}}'+DEFAULT_INVITATION_BODY)
+                        known_labeled_professor=(active and active['subject']==DEFAULT_INVITATION_SUBJECT
+                            and active['body']==labeled_professor_copy)
+                        should_activate=bool(normalized_legacy_copy or known_labeled_professor)
                     if should_activate:
                         next_version=(c.scalar(select(func.max(email_templates.c.version)).where(
                             email_templates.c.template_kind=='INVITATION')) or 0)+1

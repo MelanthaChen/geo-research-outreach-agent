@@ -30,7 +30,7 @@ LEGACY_DEFAULT_INVITATION_BODY=('{{label}}Hello,\n\n'
     'Please answer the research interest and research authorization questions separately. We will begin only after reviewing your responses and confirming that the study applies to your website.\n\n'
     'Best regards\n{{researcher_name}}\n{{university_affiliation}}\nReply to: {{reply_to}}')
 DEFAULT_INVITATION_BODY=(
-    '{{label}}Dear {{recipient_name}},\n\n'
+    'Dear {{recipient_name}},\n\n'
     'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
     'As part of the study, participating companies will receive practical, research-based recommendations tailored to their public websites. These may include guidance on improving site structure and navigation, strengthening content and messaging, enhancing the user experience, addressing accessibility or technical issues, and identifying opportunities to improve engagement and conversions.\n\n'
     'Participation is voluntary. You do not need to provide any data or information beyond the brief participation form. Our study will rely on your publicly available website.\n\n'

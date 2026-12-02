@@ -1364,6 +1364,68 @@ def test_admin_invites_are_one_time_and_role_scoped(db,monkeypatch):
     frontend=(Path(__file__).parents[2]/'src/outreach_v2/static/app.js').read_text()
     assert 'unique password of at least 12 characters' in frontend
 
+def test_template_preview_renders_current_template_with_existing_owner_invitation_without_writes(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+    ident='geoairesume-owner-test-v1'
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','chen.yuxuan9@northeastern.edu')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Yuxuan Chen')
+    with db.transaction() as c:
+        c.execute(email_templates.insert().values(id='preview-existing-active-template',version=1,
+            subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,
+            sender='chen.yuxuan9@northeastern.edu',sender_name='Yuxuan Chen',active=True,
+            created_by='test',created_at=now(),template_kind='INVITATION',
+            reply_to='chen.yuxuan9@northeastern.edu',researcher_name='Yuxuan Chen',
+            university_affiliation='Northeastern University'))
+    candidate(db,ident=ident,email=OWNER_TEST_FIXTURES[ident]['recipient'],
+        website=OWNER_TEST_FIXTURES[ident]['website'],name='GeoAIResume',fixture=True)
+    saved_batch=invite(db,[ident],key='template-preview-existing-sample-key')
+    with db.transaction() as c:
+        saved=c.execute(select(invitations).where(invitations.c.batch_id==saved_batch['id'])).mappings().one()
+        before={table.name:c.scalar(select(func.count()).select_from(table)) for table in (batches,invitations,events)}
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-test-password'))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    client=TestClient(create_app(db));login=client.post('/api/auth/login',json={
+        'email':'chen.yuxuan9@northeastern.edu','password':'local-only-test-password'})
+    headers={'X-CSRF-Token':login.json()['csrf']}
+    from outreach_v2 import service
+    assert service.saved_owner_fixture_invitation(db,ident)['reference']==saved['reference']
+    assert service.detail(db,ident)['name']=='GeoAIResume'
+    samples=client.get('/api/admin/email-templates/preview-samples',headers=headers)
+    assert samples.status_code==200, samples.text
+    assert samples.json()['selected_sample_id']==ident
+    assert samples.json()['samples'][0]['recipient']==saved['recipient']
+    assert samples.json()['samples'][0]['reference']==saved['reference']
+    templates=client.get('/api/admin/email-templates',headers=headers).json()
+    active=next((row for row in templates['rows'] if row['template_kind']=='INVITATION' and row['active']),None)
+    assert active, templates['rows']
+    preview=client.post(f"/api/admin/email-templates/{active['id']}/preview",headers=headers,json={
+        'sample_id':ident,'subject':DEFAULT_INVITATION_SUBJECT,
+        'body':DEFAULT_INVITATION_BODY.replace('Dear {{recipient_name}},','Dear {{recipient_name}},\n\nA local draft edit.')})
+    assert preview.status_code==200
+    result=preview.json()
+    assert result['status']=='REVIEW_PREVIEW_NOT_SENT' and result['sent'] is False
+    assert result['persisted_invitation'] is False
+    assert result['sample']['recipient']==saved['recipient']
+    assert result['sample']['company_name']=='GeoAIResume'
+    assert result['sample']['reference']==saved['reference']
+    assert result['sample']['form_url']==saved['form_url']
+    assert result['subject']==saved['subject']
+    assert result['body'].startswith('Dear [Recipient name unavailable in sample record],\n\nA local draft edit.')
+    assert saved['form_url'] in result['body'] and saved['reference'] in result['body']
+    assert client.post(f"/api/admin/email-templates/{active['id']}/preview",headers=headers,json={
+        'sample_id':'arbitrary-production-company','subject':DEFAULT_INVITATION_SUBJECT,
+        'body':DEFAULT_INVITATION_BODY}).status_code==422
+    with db.transaction() as c:
+        after={table.name:c.scalar(select(func.count()).select_from(table)) for table in (batches,invitations,events)}
+        unchanged=c.execute(select(invitations).where(invitations.c.id==saved['id'])).mappings().one()
+    assert after==before
+    assert (unchanged['id'],unchanged['reference'],unchanged['subject'],unchanged['body'])==(
+        saved['id'],saved['reference'],saved['subject'],saved['body'])
+
+
 def test_admin_can_version_existing_questionnaire_and_email_preset_and_create_exact_100_person_pilot(db,monkeypatch):
     from argon2 import PasswordHasher
     from fastapi.testclient import TestClient

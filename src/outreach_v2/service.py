@@ -589,6 +589,25 @@ def detail(db,ident):
                         'verification':x.get('verification')} for x in row['contacts']]})}]
         return row
 
+def saved_owner_fixture_invitation(db,ident):
+    """Read the latest snapshot for a known owner-controlled fixture only."""
+    fixture=OWNER_TEST_FIXTURES.get(ident)
+    if not fixture:
+        raise LookupError('Sample preview is limited to owner-controlled test fixtures')
+    with db.transaction() as c:
+        candidate=c.execute(select(candidates.c.fixture,candidates.c.website)
+            .where(candidates.c.id==ident)).mappings().first()
+        if not candidate or candidate['fixture'] is not True or candidate['website']!=fixture['website']:
+            raise LookupError('The owner-controlled sample fixture is unavailable')
+        saved=c.execute(select(invitations.c.id,invitations.c.candidate_id,invitations.c.reference,
+            invitations.c.recipient,invitations.c.website,invitations.c.company_name,
+            invitations.c.subject,invitations.c.body,invitations.c.form_url,
+            invitations.c.template_version,invitations.c.personalization,invitations.c.generated_at
+        ).where(invitations.c.candidate_id==ident).order_by(invitations.c.generated_at.desc()).limit(1)).mappings().first()
+        if not saved:
+            raise LookupError('No saved invitation exists for this owner-controlled sample')
+        return dict(saved)
+
 def authorized_contact_emails(c,row,*,contact_rows=None,suppressed_emails=None):
     emails=set()
     source=(contact_rows if contact_rows is not None else

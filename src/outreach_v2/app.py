@@ -918,6 +918,29 @@ def create_app(database=None):
                 'sender':report_sender if graph_ready else '', 'sender_name':'','reply_to':'','researcher_name':os.environ.get('OUTREACH_RESEARCHER_NAME',''),
                 'university_affiliation':os.environ.get('OUTREACH_UNIVERSITY_AFFILIATION','')}},'report_delivery_configured':bool(report_sender and graph_ready)}
 
+    @app.get('/api/admin/email-templates/preview-samples')
+    def list_email_template_preview_samples(request:Request):
+        """Expose only existing owner-controlled fixtures with saved invitation snapshots."""
+        auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
+        from .owner_test_fixtures import OWNER_TEST_FIXTURES
+        samples=[]
+        # Prefer GeoAIResume, then use the other established owner fixture if it
+        # is the only one with a saved invitation. This endpoint is read-only.
+        preferred=('geoairesume-owner-test-v1','whisker-haven-owner-demo-20261023-v1')
+        for ident in preferred:
+            if ident not in OWNER_TEST_FIXTURES:continue
+            try:
+                saved=service.saved_owner_fixture_invitation(db,ident)
+                candidate=service.detail(db,ident)
+            except LookupError:
+                continue
+            personalization=candidate.get('personalization') or {}
+            samples.append({'candidate_id':ident,'sample_name':candidate['name'],
+                'recipient':saved['recipient'],'recipient_name':personalization.get('recipient_name'),
+                'company_name':saved['company_name'],'website':saved['website'],
+                'reference':saved['reference'],'form_url':saved['form_url']})
+        return {'samples':samples,'selected_sample_id':samples[0]['candidate_id'] if samples else None}
+
     @app.post('/api/admin/email-templates')
     async def save_email_template(request:Request):
         auth.require_role(request.state.session,'ADMIN')
@@ -1000,12 +1023,26 @@ def create_app(database=None):
         subject_template=str(body.get('subject',template['subject']) or '')
         body_template=str(body.get('body',template['body']) or '')
         from .template import render_template
+        sample=None
+        if body.get('sample_id'):
+            from .owner_test_fixtures import OWNER_TEST_FIXTURES
+            if template['template_kind']!='INVITATION' or body['sample_id'] not in OWNER_TEST_FIXTURES:
+                raise ValueError('Preview samples are limited to existing owner-controlled invitation fixtures')
+            saved=service.saved_owner_fixture_invitation(db,str(body['sample_id']))
+            candidate=service.detail(db,str(body['sample_id']))
+            personalization=candidate.get('personalization') or {}
+            recipient_copy=personalization.get('recipient_copy') or {}
+            sample={'candidate_id':str(body['sample_id']),'sample_name':candidate['name'],
+                'recipient':saved['recipient'],'recipient_name':personalization.get('recipient_name'),
+                'company_name':saved['company_name'],'website':saved['website'],
+                'reference':saved['reference'],'form_url':saved['form_url'],
+                'personalization':personalization,'recipient_copy':recipient_copy}
         if template['template_kind']=='INVITATION':
-            company=str(body.get('company_name') or 'Example business')
+            company=str((sample or {}).get('company_name') or body.get('company_name') or 'Example business')
             form=questionnaire['form_url'] if questionnaire else (os.environ.get('GEO_RESEARCH_FORM_URL') or FORM_VIEW_URL)
             fields=json.loads(questionnaire['field_map']) if questionnaire else {}
-            form_url=__import__('outreach_agent.google_forms_integration',fromlist=['prefilled_form_url']).prefilled_form_url(
-                'PREVIEW-NOT-SENDABLE',form_url=form,entry_id=fields.get('invitation_reference_entry_id') or INVITATION_REFERENCE_ENTRY)
+            form_url=((sample or {}).get('form_url') or __import__('outreach_agent.google_forms_integration',fromlist=['prefilled_form_url']).prefilled_form_url(
+                'PREVIEW-NOT-SENDABLE',form_url=form,entry_id=fields.get('invitation_reference_entry_id') or INVITATION_REFERENCE_ENTRY))
             sender=str(body.get('sender',template['sender']) or '').strip()
             sender_name=str(body.get('sender_name',template.get('sender_name') or '') or '').strip()
             reply_to=str(body.get('reply_to',template.get('reply_to') or '') or '').strip()
@@ -1014,12 +1051,15 @@ def create_app(database=None):
             with db.transaction() as c:
                 if not _invitation_sender_allowed(c,sender):
                     raise ValueError('Preview sender must be the configured sender or an ACTIVE ADMIN identity')
-            values={'label':'','recipient_name':str(body.get('recipient_name') or 'Alex Morgan'),
-                'company_name':company,'website':str(body.get('website') or 'https://example.invalid'),
-                'business_summary':str(body.get('business_summary') or '[Business summary placeholder]'),
-                'distinctive_detail':str(body.get('distinctive_detail') or '[Distinctive detail placeholder]'),
-                'research_relevance':str(body.get('research_relevance') or '[Research relevance placeholder]'),
-                'observation':'','form_url':form_url,'reference':'PREVIEW-NOT-SENDABLE',
+            recipient_name=(sample or {}).get('recipient_name') if sample else body.get('recipient_name')
+            personalization=(sample or {}).get('personalization') or {}
+            recipient_copy=(sample or {}).get('recipient_copy') or {}
+            values={'label':'','recipient_name':str(recipient_name or ('[Recipient name unavailable in sample record]' if sample else 'Alex Morgan')),
+                'company_name':company,'website':str((sample or {}).get('website') or body.get('website') or 'https://example.invalid'),
+                'business_summary':str(recipient_copy.get('business_summary') or body.get('business_summary') or '[Not available in sample record]' if sample else body.get('business_summary') or '[Business summary placeholder]'),
+                'distinctive_detail':str(recipient_copy.get('distinctive_detail') or body.get('distinctive_detail') or '[Not available in sample record]' if sample else body.get('distinctive_detail') or '[Distinctive detail placeholder]'),
+                'research_relevance':str(recipient_copy.get('research_relevance') or body.get('research_relevance') or '[Not available in sample record]' if sample else body.get('research_relevance') or '[Research relevance placeholder]'),
+                'observation':'','form_url':form_url,'reference':(sample or {}).get('reference') or 'PREVIEW-NOT-SENDABLE',
                 'researcher_name':researcher_name,'university_affiliation':affiliation,
                 'reply_to':reply_to,'sender_name':sender_name}
             from .template import validate_invitation_template
@@ -1036,10 +1076,14 @@ def create_app(database=None):
                 reply_to=template['reply_to'] or '',sender_name=template.get('sender_name') or '')
         return {'id':ident,'version':template['version'],'kind':template['template_kind'],'status':'REVIEW_PREVIEW_NOT_SENT',
             'subject':render_template(subject_template,values),'body':render_template(body_template,values),
+            'sample':({'candidate_id':sample['candidate_id'],'sample_name':sample['sample_name'],
+                'recipient':sample['recipient'],'recipient_name':sample['recipient_name'],
+                'company_name':sample['company_name'],'form_url':sample['form_url'],
+                'reference':sample['reference']} if sample else None),
             'sender':sender if template['template_kind']=='INVITATION' else template['sender'],
             'sender_name':values.get('sender_name') if template['template_kind']=='INVITATION' else template.get('sender_name'),
             'reply_to':values.get('reply_to') if template['template_kind']=='INVITATION' else template['reply_to'],
-            'questionnaire_url':values.get('form_url'),'reference':'PREVIEW-NOT-SENDABLE' if template['template_kind']=='INVITATION' else None,
+            'questionnaire_url':values.get('form_url'),'reference':values.get('reference') if template['template_kind']=='INVITATION' else None,
             'delivery_authorized':next((choice['delivery_authorized'] for choice in invitation_choices
                 if choice['email'].casefold()==str(sender if template['template_kind']=='INVITATION' else template['sender'] or '').casefold()),False) if template['template_kind']=='INVITATION' else True,
             'delivery_status':next((choice['delivery_status'] for choice in invitation_choices

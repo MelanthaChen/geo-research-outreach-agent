@@ -4374,14 +4374,26 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
         intermediate=progress(db,queued['batch_id'])
         assert intermediate['status']=='PROCESSING'
         assert intermediate['generated_items']==100 and intermediate['pending_items']==123
+        with db.transaction() as c:
+            first_snapshot={row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
+                row['body'],row['form_url'],row['generated_at']) for row in c.execute(
+                    select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings()}
+        assert len(first_snapshot)==100
+
+        # Simulate a service interruption at the persisted 100-item checkpoint.
+        # A newly constructed Database/app runner must continue the same batch.
+        import os
+        database_url=os.environ['OUTREACH_TEST_POSTGRES_URL']
+        db.engine.dispose()
+        restarted=Database(database_url);restarted.initialize()
 
         async def continue_polling():
             stop=asyncio.Event()
-            task=asyncio.create_task(poll_loop(db,stop,interval=0.01))
+            task=asyncio.create_task(poll_loop(restarted,stop,interval=0.01))
             deadline=asyncio.get_running_loop().time()+30
             try:
                 while asyncio.get_running_loop().time()<deadline:
-                    state=progress(db,queued['batch_id'])
+                    state=progress(restarted,queued['batch_id'])
                     if state['display_status']=='COMPLETED':return state
                     await asyncio.sleep(0.02)
                 raise AssertionError('runner did not drain the remaining durable items')
@@ -4394,16 +4406,23 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
     assert state['status']=='COMPLETED' and state['generated_items']==223
     assert state['pending_items']==0 and state['failed_items']==0 and state['skipped_items']==0
     assert state['invitation_count']==223
-    with db.transaction() as c:
+    with restarted.transaction() as c:
         statuses=c.execute(select(invitation_generation_items.c.status).where(
             invitation_generation_items.c.batch_id==queued['batch_id'])).scalars().all()
-        invitation_candidates=c.execute(select(invitations.c.candidate_id).where(
-            invitations.c.batch_id==queued['batch_id'])).scalars().all()
+        generated=c.execute(select(invitations).where(
+            invitations.c.batch_id==queued['batch_id'])).mappings().all()
+        invitation_candidates=[row['candidate_id'] for row in generated]
     assert statuses.count('GENERATED')==223 and len(statuses)==223
     assert len(invitation_candidates)==223 and len(set(invitation_candidates))==223
-    assert run_once(db) is None
+    completed_snapshot={row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
+        row['body'],row['form_url'],row['generated_at']) for row in generated}
+    assert all(completed_snapshot[ident]==value for ident,value in first_snapshot.items())
+    assert run_once(restarted) is None
+    assert progress(restarted,queued['batch_id'])['invitation_count']==223
     assert 'processed_chunks=4' in caplog.text
     assert 'processed_chunks=1' in caplog.text
+    assert caplog.text.count('processed_chunks=4')>=2
+    restarted.engine.dispose()
 
 
 def test_postgres_concurrent_runner_instances_claim_each_generation_item_once(isolated_postgres_db,monkeypatch):

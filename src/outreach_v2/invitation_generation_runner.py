@@ -73,11 +73,22 @@ def run_once(db, *, allow_sqlite=False):
 
 
 async def poll_loop(db, stop: asyncio.Event, *, interval: int | None = None, allow_sqlite=False):
-    """Poll persisted work; process restarts resume from committed item checkpoints."""
+    """Drain due work in bounded ticks; persisted checkpoints survive restarts."""
     delay = interval if interval is not None else interval_seconds()
     while not stop.is_set():
         try:
-            await run_in_threadpool(run_once, db, allow_sqlite=allow_sqlite)
+            from . import invitation_generation
+
+            result=await run_in_threadpool(run_once,db,allow_sqlite=allow_sqlite)
+            # One durable tick is intentionally bounded to four chunks. If it
+            # leaves work due (for example, after 100 items at 4x25), continue
+            # with another tick immediately instead of relying on a later
+            # timer wake-up to rediscover the same batch. Yield between ticks
+            # so health checks and other ASGI work remain responsive.
+            while (result and result.get('status')=='COMPLETED' and not stop.is_set()
+                    and await run_in_threadpool(invitation_generation.has_due_work,db)):
+                await asyncio.sleep(0)
+                result=await run_in_threadpool(run_once,db,allow_sqlite=allow_sqlite)
         except asyncio.CancelledError:
             raise
         except Exception:

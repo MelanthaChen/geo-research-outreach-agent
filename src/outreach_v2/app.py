@@ -994,6 +994,11 @@ def create_app(database=None):
             if not template:raise LookupError('Email template version not found')
             questionnaire=c.execute(select(questionnaires).where(questionnaires.c.active.is_(True)).order_by(questionnaires.c.version.desc()).limit(1)).mappings().first()
             invitation_choices=_invitation_sender_choices(c) if template['template_kind']=='INVITATION' else []
+        # Preview the current editor draft with the same serializer used by real
+        # invitations. These request values are never persisted or turned into
+        # invitation records.
+        subject_template=str(body.get('subject',template['subject']) or '')
+        body_template=str(body.get('body',template['body']) or '')
         from .template import render_template
         if template['template_kind']=='INVITATION':
             company=str(body.get('company_name') or 'Example business')
@@ -1009,7 +1014,7 @@ def create_app(database=None):
             with db.transaction() as c:
                 if not _invitation_sender_allowed(c,sender):
                     raise ValueError('Preview sender must be the configured sender or an ACTIVE ADMIN identity')
-            values={'label':'REVIEW PREVIEW / NOT SENT\n\n','recipient_name':str(body.get('recipient_name') or 'Business representative'),
+            values={'label':'','recipient_name':str(body.get('recipient_name') or 'Alex Morgan'),
                 'company_name':company,'website':str(body.get('website') or 'https://example.invalid'),
                 'business_summary':str(body.get('business_summary') or '[Business summary placeholder]'),
                 'distinctive_detail':str(body.get('distinctive_detail') or '[Distinctive detail placeholder]'),
@@ -1018,7 +1023,7 @@ def create_app(database=None):
                 'researcher_name':researcher_name,'university_affiliation':affiliation,
                 'reply_to':reply_to,'sender_name':sender_name}
             from .template import validate_invitation_template
-            validate_invitation_template(template['subject'],template['body'],sender=sender,sender_name=values['sender_name'],
+            validate_invitation_template(subject_template,body_template,sender=sender,sender_name=values['sender_name'],
                 reply_to=values['reply_to'],researcher_name=values['researcher_name'],university_affiliation=values['university_affiliation'])
         else:
             company=str(body.get('company_name') or 'Example business')
@@ -1027,10 +1032,10 @@ def create_app(database=None):
                 'university_affiliation':template['university_affiliation'] or '',
                 'reply_to':template['reply_to'] or '','sender_name':template.get('sender_name') or ''}
             from .template import validate_report_template
-            validate_report_template(template['subject'],template['body'],sender=template['sender'] or '',
+            validate_report_template(subject_template,body_template,sender=template['sender'] or '',
                 reply_to=template['reply_to'] or '',sender_name=template.get('sender_name') or '')
         return {'id':ident,'version':template['version'],'kind':template['template_kind'],'status':'REVIEW_PREVIEW_NOT_SENT',
-            'subject':render_template(template['subject'],values),'body':render_template(template['body'],values),
+            'subject':render_template(subject_template,values),'body':render_template(body_template,values),
             'sender':sender if template['template_kind']=='INVITATION' else template['sender'],
             'sender_name':values.get('sender_name') if template['template_kind']=='INVITATION' else template.get('sender_name'),
             'reply_to':values.get('reply_to') if template['template_kind']=='INVITATION' else template['reply_to'],

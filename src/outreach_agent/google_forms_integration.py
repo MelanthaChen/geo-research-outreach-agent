@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 FORM_ID = "1JaUn431g9KzjmSBool8WzvCK_bjQ-EeTVteJa4oU4_4"
 RESPONSE_SPREADSHEET_ID = "1CqJ3abpAci7hBbGYULNpyvkjkmjn6E8uyOoSrUMOHps"
 FORM_VIEW_URL = "https://docs.google.com/forms/d/e/1FAIpQLSe_a-Dg-qahIGMNfnjH8x3kYfn_R_e9lFaO4_fQPBIPIfLq-w/viewform"
-INVITATION_REFERENCE_ENTRY = "entry.1773870597"
+INVITATION_REFERENCE_ENTRY = "entry.1505759718"
 FORM_ENTRY_VERSION = "google-form-entry/v1"
 CURRENT_INTEREST_HEADER = "Would you like to participate in this research study?"
 
@@ -83,15 +83,21 @@ def parse_sheet_row(
     # short header as an export compatibility alias.
     email = value(email_header) or value("Business Email Address")
     if not any(key in row for key in (interest_header, "Is your company interested in participating in this research?", authorization_header, name_header, role_header, email_header)):
+        legacy_row = True
         legacy_consent = value(legacy_consent_header).casefold()
         interest = legacy_consent if legacy_consent in {"yes", "no"} else "needs_review"
-        authorization = "not_asked"
+        # Historical four-question records never had the separate
+        # authorization answer. Keep them in manual review; only the current
+        # interest-only Form is explicitly represented as NOT_ASKED.
+        authorization = ""
         legacy_identity = value(legacy_name_header)
         if " / " in legacy_identity:
             representative_name, representative_role = [part.strip() for part in legacy_identity.split(" / ", 1)]
         else:
             representative_name = legacy_identity
         email = value(legacy_email_header)
+    else:
+        legacy_row = False
     if interest.startswith("yes"):
         interest="yes"
     elif interest.startswith("no"):
@@ -99,7 +105,7 @@ def parse_sheet_row(
     if interest not in {"yes", "no"}:
         interest = "needs_review"
     if authorization not in {"yes", "no"}:
-        authorization = "not_asked" if not value(authorization_header) else "needs_review"
+        authorization = "needs_review" if legacy_row or value(authorization_header) else "not_asked"
     return SheetResponse(value(reference_header), interest.upper(), authorization.upper(), representative_name, representative_role, email, value("Timestamp"), dict(row))
 
 

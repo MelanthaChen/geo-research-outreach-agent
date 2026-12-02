@@ -4213,6 +4213,89 @@ def test_postgres_unsent_draft_regeneration_and_confirmed_send_gate(isolated_pos
     assert detail(db,ident)['eligible'] is False
 
 
+def test_postgres_v18_template_migration_preserves_old_draft_and_uses_professor_copy_for_new_draft(isolated_postgres_db,monkeypatch):
+    from uuid import uuid4
+    from outreach_v2.db import schema_migrations
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_BODY,
+        LEGACY_DEFAULT_INVITATION_SUBJECT)
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;ident='pg-v18-template-'+uuid4().hex[:10]
+    with db.transaction() as c:
+        c.execute(email_templates.insert().values(id='pg-v18-legacy-'+uuid4().hex,version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='researcher@example.org',sender_name='Postgres Test Researcher',active=True,
+            created_by='postgres-test',created_at=now(),template_kind='INVITATION',
+            reply_to='researcher@example.org',researcher_name='Postgres Test Researcher',
+            university_affiliation='Test University'))
+    candidate(db,ident,email=f'contact@{ident}.example.org',website=f'https://{ident}.example.org',name='Template Migration Co')
+    old_batch=invite(db,[ident],f'pg-v18-old-{uuid4().hex[:12]}-key')
+    with db.transaction() as c:
+        old=c.execute(select(invitations).where(invitations.c.candidate_id==ident)).mappings().one()
+        old_snapshot=(old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==18))
+    db.initialize()
+    with db.transaction() as c:
+        unchanged=c.execute(select(invitations).where(invitations.c.id==old_snapshot[0])).mappings().one()
+        assert (unchanged['id'],unchanged['batch_id'],unchanged['template_version'],unchanged['subject'],
+            unchanged['body'],unchanged['form_url'])==old_snapshot
+        active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+        assert active['body']==DEFAULT_INVITATION_BODY
+    assert old_batch['id']==old_snapshot[1]
+    new_batch=invite(db,[ident],f'pg-v18-new-{uuid4().hex[:12]}-key')
+    with db.transaction() as c:
+        drafts=c.execute(select(invitations).where(invitations.c.candidate_id==ident)).mappings().all()
+    assert new_batch['id']!=old_batch['id'] and len(drafts)==2
+    old_body=next(row for row in drafts if row['batch_id']==old_batch['id'])['body']
+    new_body=next(row for row in drafts if row['batch_id']==new_batch['id'])['body']
+    assert 'We are inviting Template Migration Co to participate' in old_body
+    assert 'Harvard Business School and Northeastern University' not in old_body
+    assert 'Harvard Business School and Northeastern University' in new_body
+    assert '{{' not in new_body
+
+
+def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_yes_blocked(isolated_postgres_db):
+    from outreach_agent.google_forms_integration import CURRENT_INTEREST_HEADER
+    db=isolated_postgres_db
+    candidate(db,'pg-pr43-form-target',email='contact@form-target.example.org',
+        website='https://form-target.example.org',name='Form Target')
+    candidate(db,'pg-pr43-form-unrelated',email='contact@form-unrelated.example.org',
+        website='https://form-unrelated.example.org',name='Form Unrelated')
+    candidate(db,'pg-pr43-form-history',email='contact@form-history.example.org',
+        website='https://form-history.example.org',name='Form History')
+    invite(db,['pg-pr43-form-target'],'pg-pr43-form-target-invitation-key')
+    invite(db,['pg-pr43-form-unrelated'],'pg-pr43-form-unrelated-invitation-key')
+    invite(db,['pg-pr43-form-history'],'pg-pr43-form-history-invitation-key')
+    historical=response(db,id='pg-pr43-form-history')
+    assert process(db,historical)=='BLOCKED_IDENTITY'
+    with db.transaction() as c:
+        historic_record=c.execute(select(submissions).where(
+            submissions.c.invitation_id==invitations.c.id).where(
+                invitations.c.candidate_id=='pg-pr43-form-history')).mappings().first()
+        original_invitation_states={row['candidate_id']:row['consent_status'] for row in
+            c.execute(select(invitations.c.candidate_id,invitations.c.consent_status)).mappings()}
+    no_row={'Timestamp':'2026-12-02T12:00:00Z',CURRENT_INTEREST_HEADER:'No, I do not wish to participate.'}
+    assert process(db,no_row)=='DECLINED_UNMATCHED'
+    yes_row={'Timestamp':'2026-12-02T12:01:00Z',CURRENT_INTEREST_HEADER:'Yes, I agree to participate.',
+        'Invitation Reference':next(row['reference'] for row in invitation_rows(db)
+            if row['candidate_id']=='pg-pr43-form-target'),'Your full name':'Example Person',
+        'Your job title':'Owner','Your business email address':'person@form-target.example.org'}
+    assert process(db,yes_row)=='BLOCKED_CONSENT'
+    assert count(db,jobs)==0
+    with db.transaction() as c:
+        current_invitation_states={row['candidate_id']:row['consent_status'] for row in
+            c.execute(select(invitations.c.candidate_id,invitations.c.consent_status)).mappings()}
+        preserved=c.execute(select(submissions).where(submissions.c.id==historic_record['id'])).mappings().one()
+    assert current_invitation_states['pg-pr43-form-unrelated']==original_invitation_states['pg-pr43-form-unrelated']
+    assert current_invitation_states['pg-pr43-form-target']=='BLOCKED_CONSENT'
+    assert dict(preserved)==dict(historic_record)
+    with db.transaction() as c:
+        declined=c.execute(select(submissions).where(submissions.c.status=='DECLINED_UNMATCHED')).mappings().one()
+    assert declined['invitation_id'] is None and not declined['reference']
+
+
 def test_postgres_web_service_runner_resumes_queue_and_ignores_completed_discarded_batches(isolated_postgres_db,monkeypatch):
     import time
     from uuid import uuid4

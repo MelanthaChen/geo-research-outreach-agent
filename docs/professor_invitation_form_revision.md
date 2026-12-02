@@ -8,22 +8,21 @@ New invitation drafts use the professor-approved wording in `outreach_v2.templat
 
 Migration 18 adds a new versioned active template only when the current active invitation template body exactly matches the old built-in default. It deactivates, but does not overwrite or delete, that previous template. A custom active template is left untouched for administrator review. Existing queued generation batches retain their frozen template snapshots.
 
-## Existing Google Form update (manual, after review)
+## Existing Google Form update (published)
 
-The Form editor was accessible read-only during implementation. The live form and its 12 existing responses were not changed. After this PR is reviewed and the owner authorizes the live update:
+The existing form is published at [the public respondent URL](https://docs.google.com/forms/d/e/1FAIpQLSe_a-Dg-qahIGMNfnjH8x3kYfn_R_e9lFaO4_fQPBIPIfLq-w/viewform). Its 12 historical responses and linked response spreadsheet remain attached. Automatic email collection is off. The public form was inspected without submitting a response: No proceeds to submit without extra fields; Yes reveals required name, job title, business email, and invitation reference fields.
 
-1. Edit the existing form `GEO Research Participation Survey` (do not create a replacement) and retain its linked response spreadsheet.
-2. Set the title to **Get Noticed by AI: A Research Study on Business Visibility** and use this description:
+1. The Yes-branch Invitation Reference field is `entry.1505759718`; `prefilled_form_url` must use this identifier. The former field `entry.1773870597` remains only in the hidden historical section and must not be used for new invitations.
+2. New invitation links use the same public responder URL with a `usp=pp_url` query and the encoded invitation reference, for example `...?usp=pp_url&entry.1505759718=GEO-...`. The reference was verified to appear in the required Yes-branch field. No response was submitted.
+3. The form is titled **Get Noticed by AI: A Research Study on Business Visibility** and uses this description:
 
    > Thank you for considering participation in this research study.
 >
 > Any information you provide that is not publicly available will be kept confidential. Please do not provide passwords, confidential business information, or customer data.
 
-3. Create a **Study Participation** section with the required multiple-choice question **Would you like to participate in this research study?** and options **Yes, I agree to participate.** and **No, I do not wish to participate.** Enable **Go to section based on answer**: Yes goes to **Invitation Reference**; No submits the form.
-4. In the Invitation Reference section, retain/edit the existing `Invitation Reference` question in place so its prefilled `entry.1773870597` identifier remains valid. Keep it required and set its description to: “Enter the reference code from your invitation email so we can match your response to your company.” Continue to **Contact Details**.
-5. In **Contact Details**, use the description “Please provide your details so we can follow up about the study.” Add required short-answer questions **Your full name**, **Your job title**, and **Your business email address**, plus optional **Questions or comments**.
-6. Set the confirmation to **Thank you. Your response has been recorded.** Turn off automatic email collection, sign-in restrictions, and any other required fields that would prevent a No respondent from submitting immediately.
-7. Verify the published responder link and a Yes/No preview without submitting test data. Confirm existing response history and the linked response spreadsheet remain attached.
+4. The required **Study Participation** question is **Would you like to participate in this research study?** with options **Yes, I agree to participate.** and **No, I do not wish to participate.** Yes routes to **Invitation Reference and Contact Details**; No submits immediately.
+5. The Yes section requires **Your full name**, **Your job title**, **Your business email address**, and **Invitation Reference**. The reference field says “Enter the reference code from your invitation email so we can match your response to your company.” Automatic email collection is off and does not block the No branch.
+6. The confirmation is **Thank you. Your response has been recorded.** Both branches were inspected on the published respondent page without submitting test data. Existing response history and linked response spreadsheet remain attached.
 
 ### Important correlation limit for No responses
 

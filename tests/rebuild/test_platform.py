@@ -4362,12 +4362,17 @@ def test_postgres_v19_activates_known_legacy_variant_without_rewriting_draft(iso
     legacy_body=' '.join(LEGACY_DEFAULT_INVITATION_BODY.replace(
         '\nBest regards\n','\nBest regards,\n').split())
     with db.transaction() as c:
+        # Keep reruns deterministic if a prior interrupted test left templates.
+        c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True)).values(active=False))
         c.execute(email_templates.insert().values(id='pg-v19-legacy-'+tag,version=1,
             subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=legacy_body,
             sender='research@example.org',sender_name='Researcher',active=True,
             created_by='postgres-test',created_at=now(),template_kind='INVITATION',
             reply_to='research@example.org',researcher_name='Feng Zhu',
             university_affiliation='Harvard Business School'))
+        expected_version=(c.scalar(select(func.max(email_templates.c.version)).where(
+            email_templates.c.template_kind=='INVITATION')) or 0)+1
     candidate(db,'pg-v19-template-'+tag,email=f'contact-{tag}@template.example.org',
         website=f'https://{tag}.template.example.org',name='Template Migration Co')
     old_batch=invite(db,['pg-v19-template-'+tag],f'pg-v19-before-{tag}-key')
@@ -4382,7 +4387,7 @@ def test_postgres_v19_activates_known_legacy_variant_without_rewriting_draft(iso
             email_templates.c.active.is_(True))).mappings().one()
     assert (old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])==frozen
     assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==DEFAULT_INVITATION_BODY
-    assert active['version']==2
+    assert active['version']==expected_version
 
 
 def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_yes_blocked(isolated_postgres_db):

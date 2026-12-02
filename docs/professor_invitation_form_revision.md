@@ -10,7 +10,7 @@ The exact fixed subject is **Invitation to participate in a study on AI search v
 
 Migration 18 adds a new versioned active template only when the current active invitation template body exactly matches the old built-in default. It deactivates, but does not overwrite or delete, that previous template. A custom active template is left untouched for administrator review. Existing queued generation batches retain their frozen template snapshots.
 
-For the existing 223-item batch, the 100 already-generated invitation rows are preserved byte-for-byte. Its remaining queued items use the template captured in that batch's original selection snapshot, so they keep the same pre-v18 wording as the first 100; migration 18 does not rewrite completed invitations or change that batch's snapshot. Only newly enqueued batches use the professor-approved active template. Recovery continues the original batch ID and item checkpoints; it must not create a replacement batch.
+Migration 19 promotes the professor-approved template when the active template is the known legacy copy (including its punctuation-only variant). Other administrator-edited templates remain active for manual review. Existing invitation rows, batch snapshots, personalization, response rows, and invitation history are never rewritten. New exports use the professor-approved fixed subject for both per-invitation and mail-merge subject fields. The existing 223-item batch is terminal and remains unchanged; migration and runner startup do not reprocess it.
 
 ## Existing Google Form update (published)
 

@@ -224,7 +224,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
         'provider_message_id': 'TEXT'}
 }), (16, 'allow-versioned-unsent-invitation-drafts', {}), (17, 'invitation-generation-heartbeat', {
     'invitation_generation_batches': {'last_heartbeat_at': 'TEXT'}
-}), (18, 'professor-research-invitation-template', {})]
+}), (18, 'professor-research-invitation-template', {}),
+    (19, 'activate-professor-template-over-known-legacy-copy', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -345,16 +346,22 @@ class Database:
                     continue
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
-                if version == 18:
+                if version in (18, 19):
                     # Preserve the versioned template history. Replace only the
                     # exact built-in legacy default; custom/admin-edited copy is
                     # left for an administrator to review and activate manually.
                     from .template import (DEFAULT_INVITATION_BODY, DEFAULT_INVITATION_SUBJECT,
-                        LEGACY_DEFAULT_INVITATION_BODY)
-                    import uuid
+                        LEGACY_DEFAULT_INVITATION_BODY, LEGACY_DEFAULT_INVITATION_SUBJECT)
+                    import re, uuid
                     active=c.execute(select(email_templates).where(
                         email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))).mappings().first()
-                    if active and active['body']==LEGACY_DEFAULT_INVITATION_BODY:
+                    normalize_copy=lambda value: re.sub(r'\s+',' ',value or '').strip()
+                    legacy_variants=(LEGACY_DEFAULT_INVITATION_BODY,
+                        LEGACY_DEFAULT_INVITATION_BODY.replace('\nBest regards\n','\nBest regards,\n'))
+                    known_legacy_copy=(active and active['subject']==LEGACY_DEFAULT_INVITATION_SUBJECT
+                        and normalize_copy(active['body']) in {normalize_copy(value) for value in legacy_variants})
+                    should_activate=(active and active['body']==LEGACY_DEFAULT_INVITATION_BODY) if version==18 else known_legacy_copy
+                    if should_activate:
                         next_version=(c.scalar(select(func.max(email_templates.c.version)).where(
                             email_templates.c.template_kind=='INVITATION')) or 0)+1
                         ident='email-template-'+uuid.uuid4().hex
@@ -362,12 +369,12 @@ class Database:
                         c.execute(email_templates.insert().values(id=ident,version=next_version,
                             subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,
                             sender=active['sender'],sender_name=active['sender_name'],active=True,
-                            created_by='system:migration-v18',created_at=now(),template_kind='INVITATION',
+                            created_by=f'system:migration-v{version}',created_at=now(),template_kind='INVITATION',
                             reply_to=active['reply_to'],researcher_name=active['researcher_name'],
                             university_affiliation=active['university_affiliation']))
                         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,
                             event='EMAIL_TEMPLATE_VERSION_ACTIVATED',
-                            detail='{"kind":"INVITATION","version":%d,"created_by":"system:migration-v18"}'%next_version,
+                            detail='{"kind":"INVITATION","version":%d,"created_by":"system:migration-v%d"}'%(next_version,version),
                             created_at=now()))
                 c.execute(schema_migrations.insert().values(version=version, name=name, applied_at=now()))
         if self.postgres:

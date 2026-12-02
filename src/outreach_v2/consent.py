@@ -12,6 +12,9 @@ REQUIRED_HEADERS={
  'Full Name of the Authorized Company Representative','Job Title of the Authorized Company Representative',
  'Business Email Address of the Authorized Company Representative','Timestamp',
  'Do you confirm that you are authorized to provide this permission on behalf of your business?'}
+CURRENT_FORM_HEADERS={
+ 'Invitation Reference','Would you like to participate in this research study?',
+ 'Your full name','Your job title','Your business email address','Timestamp'}
 
 def record_owner_identity_binding(db,invitation_id,verified_respondent_email,operator_email):
     """Persist an audited binding between one invitation and a verified account.
@@ -63,8 +66,10 @@ def process(db,row,verified_identity=None):
         prior=c.execute(select(submissions.c.status).where(submissions.c.id==ident)).first()
         if prior:
             return 'DUPLICATE'
-        inv=c.execute(select(invitations).where(invitations.c.reference==parsed.invitation_reference)).mappings().first()
-        status='BLOCKED_REFERENCE';reason='Unknown exact invitation reference'
+        inv=c.execute(select(invitations).where(invitations.c.reference==parsed.invitation_reference)).mappings().first() if parsed.invitation_reference else None
+        status=('DECLINED_UNMATCHED' if parsed.research_interest=='NO' and not parsed.invitation_reference
+                else 'BLOCKED_REFERENCE');reason=('No invitation reference is present on this No-branch submission; decline recorded without linking it to an invitation'
+                if parsed.research_interest=='NO' and not parsed.invitation_reference else 'Unknown exact invitation reference')
         if inv:
             candidate=c.execute(select(candidates).where(candidates.c.id==inv['candidate_id'])).mappings().one()
             authority=parse(inv['authority']);email=parsed.contact_email.lower()
@@ -75,7 +80,13 @@ def process(db,row,verified_identity=None):
                 status=inv['consent_status'];reason='Prior conflicting or withdrawn authorization remains blocked'
             elif decisions and decision not in decisions:
                 status='BLOCKED_CONFLICT';reason='Conflicting interest/authorization submissions'
-            elif parsed.research_interest not in {'YES','NO'} or parsed.research_authorization not in {'YES','NO'}:
+            elif parsed.research_interest not in {'YES','NO'}:
+                status='BLOCKED_CONSENT';reason='A valid participation decision is required'
+            elif parsed.research_interest=='NO':
+                status='DECLINED';reason='Respondent declined participation'
+            elif parsed.research_authorization=='NOT_ASKED':
+                status='BLOCKED_CONSENT';reason='This form records participation interest only; separate authorization and identity verification remain required before research'
+            elif parsed.research_authorization not in {'YES','NO'}:
                 status='BLOCKED_CONSENT';reason='Both independent YES/NO answers are required'
             elif decision!=('YES','YES'):
                 status='DECLINED';reason='Research requires both interest and authorization YES'

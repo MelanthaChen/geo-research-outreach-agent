@@ -262,6 +262,11 @@ def test_manual_batch_recovery_reuses_checkpoint_without_duplicate_invitations(d
     assert resumed['status']=='RETRY_PENDING' and resumed['completed_items']==1
     result=process_invitation_chunk(db,chunk_size=1)
     assert result['status']=='COMPLETED' and count(db,invitations)==2
+    with db.transaction() as c:
+        generated=c.execute(select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings().first()
+    assert 'Dear Business representative,' in generated['body']
+    assert 'Feng Zhu' in generated['body'] and 'Guohou (Jack) Shan' in generated['body']
+    assert generated['reference'] in generated['body'] and generated['form_url'] in generated['body']
 
 def response(db,interest='YES',authorization='YES',id='a',email=None):
     with db.transaction() as c:r=c.execute(select(invitations).where(invitations.c.candidate_id==id)).mappings().one()
@@ -484,9 +489,9 @@ def test_owner_fixture_batch_generation_uses_exact_synthetic_policy_without_muta
         assert json.loads(invitation['personalization'])['recipient_copy']['data_classification']==SYNTHETIC_CLASSIFICATION
         assert c.scalar(select(func.count()).select_from(batches))==1
         assert c.scalar(select(func.count()).select_from(invitations))==1
-    for text in (summary,detail,relevance,'SYNTHETIC PERSONALIZATION - NOT VERIFIED WEBSITE EVIDENCE',
-                 'No website observation is asserted for this synthetic test fixture'):
-        assert text in invitation['body']
+    assert 'SYNTHETIC PERSONALIZATION - NOT VERIFIED WEBSITE EVIDENCE' in invitation['body']
+    for text in (summary,detail,relevance):assert text not in invitation['body']
+    assert 'Dear Business representative' in invitation['body']
     assert count(db,jobs)==0
 
     # The exact fixture exception carries through the human review gate; it
@@ -766,6 +771,23 @@ def test_google_forms_verified_rows_require_verified_collection_and_match_sheet_
     form['settings']['emailCollectionType']='RESPONDER_INPUT'
     with pytest.raises(ConfigurationBlocked,match='VERIFIED'):verified_form_rows(form,[row],list(REQUIRED_HEADERS))
 
+def test_current_google_form_yes_no_rows_preserve_decline_and_authorization_safeguards(db):
+    from outreach_agent.google_forms_integration import CURRENT_INTEREST_HEADER
+    no={'Timestamp':'2026-10-28T06:00:00Z',CURRENT_INTEREST_HEADER:'No, I do not wish to participate.'}
+    parsed=parse_sheet_row(no)
+    assert parsed.research_interest=='NO' and parsed.research_authorization=='NOT_ASKED'
+    assert process(db,no)=='DECLINED_UNMATCHED'
+    yes={'Timestamp':'2026-10-28T06:01:00Z','Invitation Reference':'UNKNOWN-REF',
+         CURRENT_INTEREST_HEADER:'Yes, I agree to participate.','Your full name':'A Person',
+         'Your job title':'Owner','Your business email address':'person@example.org'}
+    assert process(db,yes)=='BLOCKED_REFERENCE'
+    # A known invitation with a new-form YES is recorded, but cannot authorize a job.
+    candidate(db,'current-form-yes');invite(db,['current-form-yes'],key='current-form-yes-key-12345')
+    with db.transaction() as c:inv=c.execute(select(invitations).where(invitations.c.candidate_id=='current-form-yes')).mappings().one()
+    yes['Invitation Reference']=inv['reference'];yes['Timestamp']='2026-10-28T06:02:00Z'
+    assert process(db,yes)=='BLOCKED_CONSENT'
+    assert count(db,jobs)==0
+
 def test_sheet_aliases_and_duplicate_headers_are_canonical_and_fail_closed():
     row=_sheet_row(
         ['Your Role / Position','Job Title of the Authorized Company Representative',
@@ -788,7 +810,23 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==17
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==18
+
+def test_template_migration_versions_only_the_exact_builtin_default(db):
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT
+    with db.transaction() as c:
+        c.execute(email_templates.insert().values(id='legacy-built-in',version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='sender@example.org',sender_name='Researcher',active=True,created_by='test',created_at=now(),
+            template_kind='INVITATION',reply_to='reply@example.org',researcher_name='Researcher',
+            university_affiliation='University'))
+        c.exec_driver_sql('DELETE FROM schema_migrations WHERE version=18')
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        rows=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version)).mappings().all()
+    assert len(rows)==2 and not rows[0]['active'] and rows[1]['active']
+    assert rows[0]['body']==LEGACY_DEFAULT_INVITATION_BODY
+    assert rows[1]['body']==DEFAULT_INVITATION_BODY and rows[1]['subject']==DEFAULT_INVITATION_SUBJECT
 
 
 @pytest.mark.parametrize('column_already_added',[False,True])
@@ -822,7 +860,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==17
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==18
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}

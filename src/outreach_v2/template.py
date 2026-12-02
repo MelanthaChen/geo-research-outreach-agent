@@ -4,7 +4,8 @@ import json, re
 import os
 from urllib.parse import urlparse
 VERSION = 'manual-invitation-v1/evidence-2'
-BULK_SUBJECT = 'GEO research participation invitation'  # Authorized shared Word subject.
+DEFAULT_INVITATION_SUBJECT='Invitation to participate in a study on AI search visibility'
+BULK_SUBJECT = DEFAULT_INVITATION_SUBJECT
 REQUIRED = ('business_description','company_strength','source_urls','retrieved_at','recommendations')
 EMAIL = re.compile(r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$')
 _TEMPLATE_VARIABLE = re.compile(r'\{\{([a-z][a-z0-9_]*)\}\}')
@@ -28,7 +29,6 @@ LEGACY_DEFAULT_INVITATION_BODY=('{{label}}Hello,\n\n'
     'Questionnaire: {{form_url}}\nInvitation reference: {{reference}}\n\n'
     'Please answer the research interest and research authorization questions separately. We will begin only after reviewing your responses and confirming that the study applies to your website.\n\n'
     'Best regards\n{{researcher_name}}\n{{university_affiliation}}\nReply to: {{reply_to}}')
-DEFAULT_INVITATION_SUBJECT='Invitation to participate in a study on AI search visibility'
 DEFAULT_INVITATION_BODY=(
     '{{label}}Dear {{recipient_name}},\n\n'
     'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'

@@ -550,10 +550,21 @@ def test_two_recipient_package_and_exact_binding(db):
     from openpyxl import load_workbook
     workbook=load_workbook(io.BytesIO(z.read('invitations.xlsx')))
     assert list(rows[0])==[c.value for c in workbook.active[1]]
+    xlsx_rows=[dict(zip([cell.value for cell in workbook.active[1]],row))
+        for row in workbook.active.iter_rows(min_row=2,values_only=True)]
+    assert [(row['email_subject'],row['email_body'],row['questionnaire_url']) for row in xlsx_rows]==[
+        (row['email_subject'],row['email_body'],row['questionnaire_url']) for row in rows]
+    from outreach_v2.template import DEFAULT_INVITATION_SUBJECT
+    for row in rows:
+        assert row['email_subject']==DEFAULT_INVITATION_SUBJECT
+        assert row['bulk_subject']==DEFAULT_INVITATION_SUBJECT
+        assert 'entry.' in row['questionnaire_url'] and row['invitation_reference'] in row['questionnaire_url']
+        assert 'Feng Zhu' in row['email_body'] and 'Guohou (Jack) Shan' in row['email_body']
     xml=zipfile.ZipFile(io.BytesIO(z.read('invitation-mail-merge.docx'))).read('word/document.xml').decode()
     import re
     fields=re.findall('MERGEFIELD (body_paragraph_\\d+)',xml)
     assert fields and set(fields)<=set(rows[0])
+    assert 'Subject: '+DEFAULT_INVITATION_SUBJECT in z.read('READ-ME.txt').decode()
     from docx import Document
     preview=Document(io.BytesIO(z.read('personalized-previews.docx')))
     preview_text='\n'.join(p.text for p in preview.paragraphs)
@@ -564,6 +575,7 @@ def test_two_recipient_package_and_exact_binding(db):
         assert r['company_name'] in preview_text and r['recipient_email'] in preview_text
         assert r['email_subject'] in preview_text and r['invitation_reference'] in preview_text
         assert r['questionnaire_url'] in preview_text and r['bulk_subject'] in preview_text
+        assert 'Feng Zhu' in preview_text and 'Guohou (Jack) Shan' in preview_text
     with db.transaction() as c:
         saved=c.execute(select(invitations).order_by(invitations.c.candidate_id)).mappings().all()
         assert [json.loads(x['authority'])['method'] for x in saved]==[
@@ -816,7 +828,7 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==18
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==19
 
 def test_template_migration_versions_only_the_exact_builtin_default(db):
     from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT
@@ -833,6 +845,55 @@ def test_template_migration_versions_only_the_exact_builtin_default(db):
     assert len(rows)==2 and not rows[0]['active'] and rows[1]['active']
     assert rows[0]['body']==LEGACY_DEFAULT_INVITATION_BODY
     assert rows[1]['body']==DEFAULT_INVITATION_BODY and rows[1]['subject']==DEFAULT_INVITATION_SUBJECT
+
+
+def test_v19_promotes_only_known_legacy_template_variant_and_keeps_history(db):
+    from uuid import uuid4
+    from outreach_v2.db import schema_migrations
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
+        LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
+    legacy_id='legacy-v19-'+uuid4().hex
+    legacy_body=' '.join(LEGACY_DEFAULT_INVITATION_BODY.replace(
+        '\nBest regards\n','\nBest regards,\n').split())
+    with db.transaction() as c:
+        c.execute(email_templates.insert().values(id=legacy_id,version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=legacy_body,sender='research@example.org',
+            sender_name='Researcher',active=True,created_by='admin',created_at=now(),
+            template_kind='INVITATION',reply_to='reply@example.org',researcher_name='Feng Zhu',
+            university_affiliation='Harvard Business School'))
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==19))
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        old=c.execute(select(email_templates).where(email_templates.c.id==legacy_id)).mappings().one()
+        new=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+        assert not old['active'] and old['body']==legacy_body
+        assert new['subject']==DEFAULT_INVITATION_SUBJECT and new['body']==DEFAULT_INVITATION_BODY
+        assert new['sender']=='research@example.org' and new['reply_to']=='reply@example.org'
+        assert new['version']==2
+
+    customized_id='custom-v19-'+uuid4().hex
+    customized_body=legacy_body+'\nAdministrator-approved wording.'
+    with db.transaction() as c:
+        c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION').values(active=False))
+        c.execute(email_templates.insert().values(id=customized_id,version=3,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=customized_body,sender='research@example.org',
+            sender_name='Researcher',active=True,created_by='admin',created_at=now(),
+            template_kind='INVITATION',reply_to='reply@example.org',researcher_name='Feng Zhu',
+            university_affiliation='Harvard Business School'))
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==19))
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        still_custom=c.execute(select(email_templates).where(email_templates.c.id==customized_id)).mappings().one()
+        current=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+        assert current['id']==customized_id and current['body']==customized_body
+        assert still_custom['active']
+
+
+def test_bulk_export_subject_matches_professor_approved_subject():
+    from outreach_v2.template import BULK_SUBJECT,DEFAULT_INVITATION_SUBJECT
+    assert BULK_SUBJECT==DEFAULT_INVITATION_SUBJECT
 
 
 def test_fixed_professor_invitation_subject_is_accepted_and_other_static_subjects_are_rejected():
@@ -896,7 +957,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==18
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==19
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}
@@ -4290,6 +4351,43 @@ def test_postgres_v18_template_migration_preserves_old_draft_and_uses_professor_
     assert 'Harvard Business School and Northeastern University' not in old_body
     assert 'Harvard Business School and Northeastern University' in new_body
     assert '{{' not in new_body
+
+
+def test_postgres_v19_activates_known_legacy_variant_without_rewriting_draft(isolated_postgres_db):
+    from uuid import uuid4
+    from outreach_v2.db import schema_migrations
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
+        LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
+    db=isolated_postgres_db;tag=uuid4().hex[:10]
+    legacy_body=' '.join(LEGACY_DEFAULT_INVITATION_BODY.replace(
+        '\nBest regards\n','\nBest regards,\n').split())
+    with db.transaction() as c:
+        # Keep reruns deterministic if a prior interrupted test left templates.
+        c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True)).values(active=False))
+        c.execute(email_templates.insert().values(id='pg-v19-legacy-'+tag,version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=legacy_body,
+            sender='research@example.org',sender_name='Researcher',active=True,
+            created_by='postgres-test',created_at=now(),template_kind='INVITATION',
+            reply_to='research@example.org',researcher_name='Feng Zhu',
+            university_affiliation='Harvard Business School'))
+        expected_version=(c.scalar(select(func.max(email_templates.c.version)).where(
+            email_templates.c.template_kind=='INVITATION')) or 0)+1
+    candidate(db,'pg-v19-template-'+tag,email=f'contact-{tag}@template.example.org',
+        website=f'https://{tag}.template.example.org',name='Template Migration Co')
+    old_batch=invite(db,['pg-v19-template-'+tag],f'pg-v19-before-{tag}-key')
+    with db.transaction() as c:
+        old=c.execute(select(invitations).where(invitations.c.batch_id==old_batch['id'])).mappings().one()
+        frozen=(old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==19))
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        old=c.execute(select(invitations).where(invitations.c.id==frozen[0])).mappings().one()
+        active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+    assert (old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])==frozen
+    assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==DEFAULT_INVITATION_BODY
+    assert active['version']==expected_version
 
 
 def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_yes_blocked(isolated_postgres_db):

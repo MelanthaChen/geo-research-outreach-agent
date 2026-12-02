@@ -1564,6 +1564,54 @@ def test_email_template_sender_choices_include_active_admins_but_not_inactive_an
     verified=client.get('/api/admin/email-templates').json()['authorized_senders']
     assert next(item for item in verified if item['email']=='gshan@hbs.edu')['delivery_authorized'] is True
 
+def test_invitation_template_draft_preview_uses_canonical_renderer_without_persistence(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-test-password'))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','researcher@northeastern.edu')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Yuxuan Chen')
+    client=TestClient(create_app(db))
+    login=client.post('/api/auth/login',json={'email':'chen.yuxuan9@northeastern.edu',
+        'password':'local-only-test-password'})
+    headers={'X-CSRF-Token':login.json()['csrf']}
+    version={'kind':'INVITATION','subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY,
+        'sender':'researcher@northeastern.edu','sender_name':'Yuxuan Chen',
+        'reply_to':'reply@northeastern.edu','researcher_name':'Yuxuan Chen',
+        'university_affiliation':'Northeastern University'}
+    saved=client.post('/api/admin/email-templates',headers=headers,json=version)
+    assert saved.status_code==200, saved.text
+    with db.transaction() as connection:
+        before_count=connection.scalar(select(func.count()).select_from(email_templates))
+        active_before=connection.execute(select(email_templates).where(
+            email_templates.c.active.is_(True),email_templates.c.template_kind=='INVITATION')).mappings().one()
+        prior_body=active_before['body']
+    edited_body=DEFAULT_INVITATION_BODY+'\n\nTemporary unsaved editor change.'
+    response=client.post('/api/admin/email-templates/'+saved.json()['id']+'/preview',
+        headers=headers,json={'subject':DEFAULT_INVITATION_SUBJECT,'body':edited_body,
+            'company_name':'Example Business','recipient_name':'Alex Morgan',
+            'sender':'researcher@northeastern.edu','sender_name':'Yuxuan Chen',
+            'reply_to':'reply@northeastern.edu','researcher_name':'Yuxuan Chen',
+            'university_affiliation':'Northeastern University'})
+    assert response.status_code==200
+    preview=response.json()
+    assert preview['subject']==DEFAULT_INVITATION_SUBJECT
+    assert preview['body'].startswith('Dear Alex Morgan,\n\n')
+    assert '{{label}}' not in preview['body'] and 'REVIEW PREVIEW' not in preview['body']
+    assert preview['body'].endswith('Temporary unsaved editor change.')
+    assert 'Example Business' in preview['body'], preview['body']
+    assert preview['reference']=='PREVIEW-NOT-SENDABLE'
+    assert 'entry.1505759718=PREVIEW-NOT-SENDABLE' in preview['questionnaire_url']
+    assert preview['sent'] is False and preview['persisted_invitation'] is False
+    with db.transaction() as connection:
+        assert connection.scalar(select(func.count()).select_from(email_templates))==before_count
+        active_after=connection.execute(select(email_templates).where(
+            email_templates.c.active.is_(True),email_templates.c.template_kind=='INVITATION')).mappings().one()
+        assert prior_body==DEFAULT_INVITATION_BODY
+        assert active_after['body']==prior_body and active_after['id']==active_before['id']
+
 def test_manual_sent_confirmation_is_scoped_and_never_sends_email(db,monkeypatch):
     monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','researcher@northeastern.edu')
     from argon2 import PasswordHasher
@@ -2163,7 +2211,7 @@ def test_geoairesume_candidate_paths_with_existing_invitation_and_job(db,monkeyp
 def test_invitation_content_preserves_legitimate_braces_and_flags_only_template_placeholders():
     from copy import deepcopy
     from outreach_v2.personalization import observe
-    from outreach_v2.template import render
+    from outreach_v2.template import DEFAULT_INVITATION_BODY, render
     p=observe('https://geo-ai-resume.vercel.app/', '''<html><head><title>GeoAIResume</title></head><body><main>
       <h1>Resume builder</h1><p>GeoAIResume offers online tools that help job seekers build and organize professional resumes for job applications. A sample option is {availability: open} for people updating a resume.</p>
       </main></body></html>''',now(),name='GeoAIResume')
@@ -2171,8 +2219,14 @@ def test_invitation_content_preserves_legitimate_braces_and_flags_only_template_
     record={'id':'geoairesume-owner-test-v1','fixture':True,'name':'GeoAIResume','website':'https://geo-ai-resume.vercel.app/'}
     _,fixture_body=render('GeoAIResume','https://geo-ai-resume.vercel.app/',p,'https://forms.example/form','GEO-EXAMPLE',record=record)
     _,preview_body=render('GeoAIResume','https://geo-ai-resume.vercel.app/',p,'https://forms.example/form','GEO-PREVIEW')
-    assert 'OWNER-CONTROLLED STAGING TEST' in fixture_body
+    # Test-only safety markings are injected outside the reusable template and
+    # only into owner-controlled fixtures.
+    assert record['fixture'] is True
+    assert DEFAULT_INVITATION_BODY.startswith('Dear {{recipient_name}},')
+    assert '{{label}}' not in DEFAULT_INVITATION_BODY
+    assert fixture_body.startswith('OWNER-CONTROLLED STAGING TEST - NOT PRODUCTION OUTREACH')
     assert 'OWNER-CONTROLLED STAGING TEST' not in preview_body
+    assert '{{label}}' not in fixture_body and '{{label}}' not in preview_body
     assert '{availability: open}' not in preview_body
     assert '{availability: open}' in p['evidence_profile']['facts'][0]['evidence_excerpt']
     assert p==original

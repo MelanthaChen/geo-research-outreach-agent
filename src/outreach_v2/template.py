@@ -192,6 +192,12 @@ def render(name, website, p, form_url, reference, record=None, identity=None, te
     }
     body=render_template(body_template,values)
     subject=render_template(subject_template,values)
+    # Keep owner-controlled fixture markings out of the reusable professor
+    # template. Add them only to synthetic fixture invitation snapshots.
+    if synthetic_fixture:
+        body='OWNER-CONTROLLED STAGING TEST - NOT PRODUCTION OUTREACH\nSYNTHETIC PERSONALIZATION - NOT VERIFIED WEBSITE EVIDENCE\n\n'+body
+    elif is_fixture:
+        body='OWNER-CONTROLLED STAGING TEST - NOT PRODUCTION OUTREACH\n\n'+body
     if synthetic_fixture:
         return subject,body
     from .quality import quality_decisions

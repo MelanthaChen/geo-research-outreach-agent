@@ -4345,9 +4345,11 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
     import asyncio
     import logging
     from uuid import uuid4
-    from outreach_v2.db import invitation_generation_items
+    from outreach_v2.db import invitation_generation_batches,invitation_generation_items,schema_migrations
     from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
     from outreach_v2.invitation_generation_runner import poll_loop,run_once
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_BODY,
+        LEGACY_DEFAULT_INVITATION_SUBJECT)
 
     monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
     monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_CHUNKS_PER_TICK','4')
@@ -4356,6 +4358,16 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
     monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
     db=isolated_postgres_db;tag=uuid4().hex[:10]
+    with db.transaction() as c:
+        # The PostgreSQL fixture shares its disposable schema among tests; make
+        # this migration scenario's active-template state deterministic.
+        c.execute(email_templates.delete())
+        c.execute(email_templates.insert().values(id='pg-over-100-legacy-'+tag,version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='researcher@example.org',sender_name='Postgres Test Researcher',active=True,
+            created_by='postgres-test',created_at=now(),template_kind='INVITATION',
+            reply_to='researcher@example.org',researcher_name='Postgres Test Researcher',
+            university_affiliation='Test University'))
     ids=[f'pg-over-100-{tag}-{index}' for index in range(223)]
     for index,ident in enumerate(ids):
         domain=f'over-100-{tag}-{index}.org'
@@ -4379,9 +4391,24 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
                 row['body'],row['form_url'],row['generated_at']) for row in c.execute(
                     select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings()}
         assert len(first_snapshot)==100
+        with db.transaction() as c:
+            frozen_snapshot=c.execute(select(invitation_generation_batches.c.selection_snapshot).where(
+                invitation_generation_batches.c.batch_id==queued['batch_id'])).scalar_one()
+            c.execute(schema_migrations.delete().where(schema_migrations.c.version==18))
+        # Apply v18 while this same immutable batch is partially complete.
+        # Migration activates the approved template for future batches only.
+        db.initialize();db.initialize()
+        with db.transaction() as c:
+            assert c.execute(select(invitation_generation_batches.c.selection_snapshot).where(
+                invitation_generation_batches.c.batch_id==queued['batch_id'])).scalar_one()==frozen_snapshot
+            assert c.execute(select(email_templates.c.body).where(email_templates.c.active.is_(True),
+                email_templates.c.template_kind=='INVITATION')).scalar_one()==DEFAULT_INVITATION_BODY
+            assert {row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
+                row['body'],row['form_url'],row['generated_at']) for row in c.execute(
+                    select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings()}==first_snapshot
 
-        # Simulate a service interruption at the persisted 100-item checkpoint.
-        # A newly constructed Database/app runner must continue the same batch.
+        # Simulate a service interruption and deployment at the persisted
+        # 100-item checkpoint. The same batch must resume from its DB snapshot.
         import os
         database_url=os.environ['OUTREACH_TEST_POSTGRES_URL']
         db.engine.dispose()
@@ -4417,8 +4444,26 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
     completed_snapshot={row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
         row['body'],row['form_url'],row['generated_at']) for row in generated}
     assert all(completed_snapshot[ident]==value for ident,value in first_snapshot.items())
+    assert all(row['template_version']=='invitation-template-v1' for row in generated)
+    assert all('We are inviting ' in row['body'] for row in generated)
+    assert all('Harvard Business School and Northeastern University' not in row['body'] for row in generated)
     assert run_once(restarted) is None
     assert progress(restarted,queued['batch_id'])['invitation_count']==223
+
+    # A fresh post-migration batch snapshots and renders the professor-approved
+    # version; it does not alter the original batch's 223 frozen drafts.
+    fresh_id=f'pg-over-100-new-template-{tag}'
+    candidate(restarted,fresh_id,f'fresh@{fresh_id}.org',f'https://{fresh_id}.org',
+        'New Template Candidate',fixture=False,personalization=True)
+    fresh_selection={'ids':[fresh_id]};fresh_preview=preview_generation(restarted,fresh_selection)
+    fresh_batch=enqueue_generation(restarted,{**fresh_selection,'preview_sha256':fresh_preview['preview_sha256']},
+        f'pg-over-100-new-template-{tag}-request')
+    run_once(restarted)
+    fresh_invitation=next(row for row in invitation_rows(restarted) if row['batch_id']==fresh_batch['batch_id'])
+    assert 'Harvard Business School and Northeastern University' in fresh_invitation['body']
+    assert progress(restarted,queued['batch_id'])['invitation_count']==223
+    with restarted.transaction() as c:
+        c.execute(email_templates.delete())
     assert 'processed_chunks=4' in caplog.text
     assert 'processed_chunks=1' in caplog.text
     assert caplog.text.count('processed_chunks=4')>=2

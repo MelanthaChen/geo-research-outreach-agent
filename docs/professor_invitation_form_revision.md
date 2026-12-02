@@ -8,6 +8,8 @@ New invitation drafts use the professor-approved wording in `outreach_v2.templat
 
 Migration 18 adds a new versioned active template only when the current active invitation template body exactly matches the old built-in default. It deactivates, but does not overwrite or delete, that previous template. A custom active template is left untouched for administrator review. Existing queued generation batches retain their frozen template snapshots.
 
+For the existing 223-item batch, the 100 already-generated invitation rows are preserved byte-for-byte. Its remaining queued items use the template captured in that batch's original selection snapshot, so they keep the same pre-v18 wording as the first 100; migration 18 does not rewrite completed invitations or change that batch's snapshot. Only newly enqueued batches use the professor-approved active template. Recovery continues the original batch ID and item checkpoints; it must not create a replacement batch.
+
 ## Existing Google Form update (published)
 
 The existing form is published at [the public respondent URL](https://docs.google.com/forms/d/e/1FAIpQLSe_a-Dg-qahIGMNfnjH8x3kYfn_R_e9lFaO4_fQPBIPIfLq-w/viewform). Its 12 historical responses and linked response spreadsheet remain attached. Automatic email collection is off. The public form was inspected without submitting a response: No proceeds to submit without extra fields; Yes reveals required name, job title, business email, and invitation reference fields.

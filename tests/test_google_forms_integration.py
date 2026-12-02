@@ -17,7 +17,8 @@ def _profile():
 
 def test_prefilled_url_uses_verified_entry_id():
     url = prefilled_form_url("GEO-ABC")
-    assert INVITATION_REFERENCE_ENTRY in url
+    assert INVITATION_REFERENCE_ENTRY == "entry.1505759718"
+    assert "entry.1505759718=GEO-ABC" in url
     assert "GEO-ABC" in url
 
 

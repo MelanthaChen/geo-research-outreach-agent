@@ -1009,7 +1009,8 @@ def create_app(database=None):
             with db.transaction() as c:
                 if not _invitation_sender_allowed(c,sender):
                     raise ValueError('Preview sender must be the configured sender or an ACTIVE ADMIN identity')
-            values={'label':'REVIEW PREVIEW / NOT SENT\n\n','company_name':company,'website':str(body.get('website') or 'https://example.invalid'),
+            values={'label':'REVIEW PREVIEW / NOT SENT\n\n','recipient_name':str(body.get('recipient_name') or 'Business representative'),
+                'company_name':company,'website':str(body.get('website') or 'https://example.invalid'),
                 'business_summary':str(body.get('business_summary') or '[Business summary placeholder]'),
                 'distinctive_detail':str(body.get('distinctive_detail') or '[Distinctive detail placeholder]'),
                 'research_relevance':str(body.get('research_relevance') or '[Research relevance placeholder]'),

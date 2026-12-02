@@ -16,8 +16,9 @@ from urllib.parse import urlencode
 FORM_ID = "1JaUn431g9KzjmSBool8WzvCK_bjQ-EeTVteJa4oU4_4"
 RESPONSE_SPREADSHEET_ID = "1CqJ3abpAci7hBbGYULNpyvkjkmjn6E8uyOoSrUMOHps"
 FORM_VIEW_URL = "https://docs.google.com/forms/d/e/1FAIpQLSe_a-Dg-qahIGMNfnjH8x3kYfn_R_e9lFaO4_fQPBIPIfLq-w/viewform"
-INVITATION_REFERENCE_ENTRY = "entry.1773870597"
+INVITATION_REFERENCE_ENTRY = "entry.1505759718"
 FORM_ENTRY_VERSION = "google-form-entry/v1"
+CURRENT_INTEREST_HEADER = "Would you like to participate in this research study?"
 
 
 def make_invitation_reference(profile_id: str, *, nonce: str) -> str:
@@ -59,7 +60,7 @@ def parse_sheet_row(
     row: dict[str, Any],
     *,
     reference_header: str = "Invitation Reference",
-    interest_header: str = "Is your company interested in participating in this research?",
+    interest_header: str = CURRENT_INTEREST_HEADER,
     authorization_header: str = "Does your company authorize our research team to conduct the research described above?",
     name_header: str = "Full Name of the Authorized Company Representative",
     role_header: str = "Job Title of the Authorized Company Representative",
@@ -72,7 +73,7 @@ def parse_sheet_row(
     def value(header: str) -> str:
         return str(row.get(header, "") or "").strip()
 
-    interest = value(interest_header).casefold()
+    interest = (value(interest_header) or value("Is your company interested in participating in this research?")).casefold()
     authorization = value(authorization_header).casefold()
     representative_name = value(name_header)
     # The existing response sheet predates the current form question title.
@@ -81,9 +82,13 @@ def parse_sheet_row(
     # The current Form already has this exact question; retain the former
     # short header as an export compatibility alias.
     email = value(email_header) or value("Business Email Address")
-    if not any(key in row for key in (interest_header, authorization_header, name_header, role_header, email_header)):
+    if not any(key in row for key in (interest_header, "Is your company interested in participating in this research?", authorization_header, name_header, role_header, email_header)):
+        legacy_row = True
         legacy_consent = value(legacy_consent_header).casefold()
         interest = legacy_consent if legacy_consent in {"yes", "no"} else "needs_review"
+        # Historical four-question records never had the separate
+        # authorization answer. Keep them in manual review; only the current
+        # interest-only Form is explicitly represented as NOT_ASKED.
         authorization = ""
         legacy_identity = value(legacy_name_header)
         if " / " in legacy_identity:
@@ -91,10 +96,16 @@ def parse_sheet_row(
         else:
             representative_name = legacy_identity
         email = value(legacy_email_header)
+    else:
+        legacy_row = False
+    if interest.startswith("yes"):
+        interest="yes"
+    elif interest.startswith("no"):
+        interest="no"
     if interest not in {"yes", "no"}:
         interest = "needs_review"
     if authorization not in {"yes", "no"}:
-        authorization = "needs_review"
+        authorization = "needs_review" if legacy_row or value(authorization_header) else "not_asked"
     return SheetResponse(value(reference_header), interest.upper(), authorization.upper(), representative_name, representative_role, email, value("Timestamp"), dict(row))
 
 

@@ -3,7 +3,7 @@ import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from sqlalchemy import (MetaData, Table, Column, String, Text, Integer, Boolean, LargeBinary,
-                        ForeignKey, UniqueConstraint, Index, create_engine, event, text, inspect, select)
+                        ForeignKey, UniqueConstraint, Index, create_engine, event, text, inspect, select, func)
 
 SCHEMA = 'outreach_v2'
 metadata = MetaData(schema=SCHEMA)
@@ -224,7 +224,7 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
         'provider_message_id': 'TEXT'}
 }), (16, 'allow-versioned-unsent-invitation-drafts', {}), (17, 'invitation-generation-heartbeat', {
     'invitation_generation_batches': {'last_heartbeat_at': 'TEXT'}
-})]
+}), (18, 'professor-research-invitation-template', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -345,6 +345,30 @@ class Database:
                     continue
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
+                if version == 18:
+                    # Preserve the versioned template history. Replace only the
+                    # exact built-in legacy default; custom/admin-edited copy is
+                    # left for an administrator to review and activate manually.
+                    from .template import (DEFAULT_INVITATION_BODY, DEFAULT_INVITATION_SUBJECT,
+                        LEGACY_DEFAULT_INVITATION_BODY)
+                    import uuid
+                    active=c.execute(select(email_templates).where(
+                        email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))).mappings().first()
+                    if active and active['body']==LEGACY_DEFAULT_INVITATION_BODY:
+                        next_version=(c.scalar(select(func.max(email_templates.c.version)).where(
+                            email_templates.c.template_kind=='INVITATION')) or 0)+1
+                        ident='email-template-'+uuid.uuid4().hex
+                        c.execute(email_templates.update().where(email_templates.c.id==active['id']).values(active=False))
+                        c.execute(email_templates.insert().values(id=ident,version=next_version,
+                            subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,
+                            sender=active['sender'],sender_name=active['sender_name'],active=True,
+                            created_by='system:migration-v18',created_at=now(),template_kind='INVITATION',
+                            reply_to=active['reply_to'],researcher_name=active['researcher_name'],
+                            university_affiliation=active['university_affiliation']))
+                        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,
+                            event='EMAIL_TEMPLATE_VERSION_ACTIVATED',
+                            detail='{"kind":"INVITATION","version":%d,"created_by":"system:migration-v18"}'%next_version,
+                            created_at=now()))
                 c.execute(schema_migrations.insert().values(version=version, name=name, applied_at=now()))
         if self.postgres:
             self._apply_online_candidate_index_migration()

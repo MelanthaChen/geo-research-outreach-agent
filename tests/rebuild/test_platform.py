@@ -262,6 +262,17 @@ def test_manual_batch_recovery_reuses_checkpoint_without_duplicate_invitations(d
     assert resumed['status']=='RETRY_PENDING' and resumed['completed_items']==1
     result=process_invitation_chunk(db,chunk_size=1)
     assert result['status']=='COMPLETED' and count(db,invitations)==2
+    with db.transaction() as c:
+        generated=c.execute(select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings().first()
+    assert 'Dear Business representative,' in generated['body']
+    assert generated['subject']=='Invitation to participate in a study on AI search visibility'
+    assert 'Feng Zhu' in generated['body'] and 'Guohou (Jack) Shan' in generated['body']
+    assert ('Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School'
+        in generated['body'])
+    assert ('Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\n'
+        'D’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School'
+        in generated['body'])
+    assert generated['reference'] in generated['body'] and generated['form_url'] in generated['body']
 
 def response(db,interest='YES',authorization='YES',id='a',email=None):
     with db.transaction() as c:r=c.execute(select(invitations).where(invitations.c.candidate_id==id)).mappings().one()
@@ -484,9 +495,9 @@ def test_owner_fixture_batch_generation_uses_exact_synthetic_policy_without_muta
         assert json.loads(invitation['personalization'])['recipient_copy']['data_classification']==SYNTHETIC_CLASSIFICATION
         assert c.scalar(select(func.count()).select_from(batches))==1
         assert c.scalar(select(func.count()).select_from(invitations))==1
-    for text in (summary,detail,relevance,'SYNTHETIC PERSONALIZATION - NOT VERIFIED WEBSITE EVIDENCE',
-                 'No website observation is asserted for this synthetic test fixture'):
-        assert text in invitation['body']
+    assert 'SYNTHETIC PERSONALIZATION - NOT VERIFIED WEBSITE EVIDENCE' in invitation['body']
+    for text in (summary,detail,relevance):assert text not in invitation['body']
+    assert 'Dear Business representative' in invitation['body']
     assert count(db,jobs)==0
 
     # The exact fixture exception carries through the human review gate; it
@@ -766,6 +777,23 @@ def test_google_forms_verified_rows_require_verified_collection_and_match_sheet_
     form['settings']['emailCollectionType']='RESPONDER_INPUT'
     with pytest.raises(ConfigurationBlocked,match='VERIFIED'):verified_form_rows(form,[row],list(REQUIRED_HEADERS))
 
+def test_current_google_form_yes_no_rows_preserve_decline_and_authorization_safeguards(db):
+    from outreach_agent.google_forms_integration import CURRENT_INTEREST_HEADER
+    no={'Timestamp':'2026-10-28T06:00:00Z',CURRENT_INTEREST_HEADER:'No, I do not wish to participate.'}
+    parsed=parse_sheet_row(no)
+    assert parsed.research_interest=='NO' and parsed.research_authorization=='NOT_ASKED'
+    assert process(db,no)=='DECLINED_UNMATCHED'
+    yes={'Timestamp':'2026-10-28T06:01:00Z','Invitation Reference':'UNKNOWN-REF',
+         CURRENT_INTEREST_HEADER:'Yes, I agree to participate.','Your full name':'A Person',
+         'Your job title':'Owner','Your business email address':'person@example.org'}
+    assert process(db,yes)=='BLOCKED_REFERENCE'
+    # A known invitation with a new-form YES is recorded, but cannot authorize a job.
+    candidate(db,'current-form-yes');invite(db,['current-form-yes'],key='current-form-yes-key-12345')
+    with db.transaction() as c:inv=c.execute(select(invitations).where(invitations.c.candidate_id=='current-form-yes')).mappings().one()
+    yes['Invitation Reference']=inv['reference'];yes['Timestamp']='2026-10-28T06:02:00Z'
+    assert process(db,yes)=='BLOCKED_CONSENT'
+    assert count(db,jobs)==0
+
 def test_sheet_aliases_and_duplicate_headers_are_canonical_and_fail_closed():
     row=_sheet_row(
         ['Your Role / Position','Job Title of the Authorized Company Representative',
@@ -788,7 +816,53 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==17
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==18
+
+def test_template_migration_versions_only_the_exact_builtin_default(db):
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT
+    with db.transaction() as c:
+        c.execute(email_templates.insert().values(id='legacy-built-in',version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='sender@example.org',sender_name='Researcher',active=True,created_by='test',created_at=now(),
+            template_kind='INVITATION',reply_to='reply@example.org',researcher_name='Researcher',
+            university_affiliation='University'))
+        c.exec_driver_sql('DELETE FROM schema_migrations WHERE version=18')
+    db.initialize();db.initialize()
+    with db.transaction() as c:
+        rows=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version)).mappings().all()
+    assert len(rows)==2 and not rows[0]['active'] and rows[1]['active']
+    assert rows[0]['body']==LEGACY_DEFAULT_INVITATION_BODY
+    assert rows[1]['body']==DEFAULT_INVITATION_BODY and rows[1]['subject']==DEFAULT_INVITATION_SUBJECT
+
+
+def test_fixed_professor_invitation_subject_is_accepted_and_other_static_subjects_are_rejected():
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
+        validate_invitation_template)
+    assert DEFAULT_INVITATION_SUBJECT=='Invitation to participate in a study on AI search visibility'
+    validate_invitation_template(DEFAULT_INVITATION_SUBJECT,DEFAULT_INVITATION_BODY,
+        sender='research@example.org',sender_name='Research Team',reply_to='research@example.org',
+        researcher_name='Feng Zhu',university_affiliation='Harvard Business School')
+    with pytest.raises(ValueError,match='professor-approved subject'):
+        validate_invitation_template('Generic invitation',DEFAULT_INVITATION_BODY,
+            sender='research@example.org',sender_name='Research Team',reply_to='research@example.org',
+            researcher_name='Feng Zhu',university_affiliation='Harvard Business School')
+
+
+def test_professor_invitation_body_matches_approved_copy_and_both_signatures():
+    from outreach_v2.template import DEFAULT_INVITATION_BODY
+    expected=(
+        '{{label}}Dear {{recipient_name}},\n\n'
+        'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
+        'As part of the study, participating companies will receive practical, research-based recommendations tailored to their public websites. These may include guidance on improving site structure and navigation, strengthening content and messaging, enhancing the user experience, addressing accessibility or technical issues, and identifying opportunities to improve engagement and conversions.\n\n'
+        'Participation is voluntary. You do not need to provide any data or information beyond the brief participation form. Our study will rely on your publicly available website.\n\n'
+        'Participating in the study does not require you to follow or implement any of the recommendations. After receiving our recommendations, you can decide whether to modify your website based on them. If you do make any changes based on the recommendations, please let us know so we can track changes in search outcomes.\n\n'
+        'If you are interested in participating, please have someone authorized to approve research participation on behalf of your company complete our brief participation form using the invitation reference code below. The form takes approximately 1–2 minutes to complete.\n\n'
+        'Participation form: {{form_url}}\n\nInvitation reference: {{reference}}\n\n'
+        'Thank you for considering participation in our study.\n\nBest regards,\n\n'
+        'Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School\n\n'
+        'Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\n'
+        'D’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School')
+    assert DEFAULT_INVITATION_BODY==expected
 
 
 @pytest.mark.parametrize('column_already_added',[False,True])
@@ -822,7 +896,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==17
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==18
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}
@@ -4175,6 +4249,89 @@ def test_postgres_unsent_draft_regeneration_and_confirmed_send_gate(isolated_pos
     assert detail(db,ident)['eligible'] is False
 
 
+def test_postgres_v18_template_migration_preserves_old_draft_and_uses_professor_copy_for_new_draft(isolated_postgres_db,monkeypatch):
+    from uuid import uuid4
+    from outreach_v2.db import schema_migrations
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_BODY,
+        LEGACY_DEFAULT_INVITATION_SUBJECT)
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;ident='pg-v18-template-'+uuid4().hex[:10]
+    with db.transaction() as c:
+        c.execute(email_templates.insert().values(id='pg-v18-legacy-'+uuid4().hex,version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='researcher@example.org',sender_name='Postgres Test Researcher',active=True,
+            created_by='postgres-test',created_at=now(),template_kind='INVITATION',
+            reply_to='researcher@example.org',researcher_name='Postgres Test Researcher',
+            university_affiliation='Test University'))
+    candidate(db,ident,email=f'contact@{ident}.example.org',website=f'https://{ident}.example.org',name='Template Migration Co')
+    old_batch=invite(db,[ident],f'pg-v18-old-{uuid4().hex[:12]}-key')
+    with db.transaction() as c:
+        old=c.execute(select(invitations).where(invitations.c.candidate_id==ident)).mappings().one()
+        old_snapshot=(old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==18))
+    db.initialize()
+    with db.transaction() as c:
+        unchanged=c.execute(select(invitations).where(invitations.c.id==old_snapshot[0])).mappings().one()
+        assert (unchanged['id'],unchanged['batch_id'],unchanged['template_version'],unchanged['subject'],
+            unchanged['body'],unchanged['form_url'])==old_snapshot
+        active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True))).mappings().one()
+        assert active['body']==DEFAULT_INVITATION_BODY
+    assert old_batch['id']==old_snapshot[1]
+    new_batch=invite(db,[ident],f'pg-v18-new-{uuid4().hex[:12]}-key')
+    with db.transaction() as c:
+        drafts=c.execute(select(invitations).where(invitations.c.candidate_id==ident)).mappings().all()
+    assert new_batch['id']!=old_batch['id'] and len(drafts)==2
+    old_body=next(row for row in drafts if row['batch_id']==old_batch['id'])['body']
+    new_body=next(row for row in drafts if row['batch_id']==new_batch['id'])['body']
+    assert 'We are inviting Template Migration Co to participate' in old_body
+    assert 'Harvard Business School and Northeastern University' not in old_body
+    assert 'Harvard Business School and Northeastern University' in new_body
+    assert '{{' not in new_body
+
+
+def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_yes_blocked(isolated_postgres_db):
+    from outreach_agent.google_forms_integration import CURRENT_INTEREST_HEADER
+    db=isolated_postgres_db
+    candidate(db,'pg-pr43-form-target',email='contact@form-target.example.org',
+        website='https://form-target.example.org',name='Form Target')
+    candidate(db,'pg-pr43-form-unrelated',email='contact@form-unrelated.example.org',
+        website='https://form-unrelated.example.org',name='Form Unrelated')
+    candidate(db,'pg-pr43-form-history',email='contact@form-history.example.org',
+        website='https://form-history.example.org',name='Form History')
+    invite(db,['pg-pr43-form-target'],'pg-pr43-form-target-invitation-key')
+    invite(db,['pg-pr43-form-unrelated'],'pg-pr43-form-unrelated-invitation-key')
+    invite(db,['pg-pr43-form-history'],'pg-pr43-form-history-invitation-key')
+    historical=response(db,id='pg-pr43-form-history')
+    assert process(db,historical)=='BLOCKED_IDENTITY'
+    with db.transaction() as c:
+        historic_record=c.execute(select(submissions).where(
+            submissions.c.invitation_id==invitations.c.id).where(
+                invitations.c.candidate_id=='pg-pr43-form-history')).mappings().first()
+        original_invitation_states={row['candidate_id']:row['consent_status'] for row in
+            c.execute(select(invitations.c.candidate_id,invitations.c.consent_status)).mappings()}
+    no_row={'Timestamp':'2026-12-02T12:00:00Z',CURRENT_INTEREST_HEADER:'No, I do not wish to participate.'}
+    assert process(db,no_row)=='DECLINED_UNMATCHED'
+    yes_row={'Timestamp':'2026-12-02T12:01:00Z',CURRENT_INTEREST_HEADER:'Yes, I agree to participate.',
+        'Invitation Reference':next(row['reference'] for row in invitation_rows(db)
+            if row['candidate_id']=='pg-pr43-form-target'),'Your full name':'Example Person',
+        'Your job title':'Owner','Your business email address':'person@form-target.example.org'}
+    assert process(db,yes_row)=='BLOCKED_CONSENT'
+    assert count(db,jobs)==0
+    with db.transaction() as c:
+        current_invitation_states={row['candidate_id']:row['consent_status'] for row in
+            c.execute(select(invitations.c.candidate_id,invitations.c.consent_status)).mappings()}
+        preserved=c.execute(select(submissions).where(submissions.c.id==historic_record['id'])).mappings().one()
+    assert current_invitation_states['pg-pr43-form-unrelated']==original_invitation_states['pg-pr43-form-unrelated']
+    assert current_invitation_states['pg-pr43-form-target']=='BLOCKED_CONSENT'
+    assert dict(preserved)==dict(historic_record)
+    with db.transaction() as c:
+        declined=c.execute(select(submissions).where(submissions.c.status=='DECLINED_UNMATCHED')).mappings().one()
+    assert declined['invitation_id'] is None and not declined['reference']
+
+
 def test_postgres_web_service_runner_resumes_queue_and_ignores_completed_discarded_batches(isolated_postgres_db,monkeypatch):
     import time
     from uuid import uuid4
@@ -4218,6 +4375,140 @@ def test_postgres_web_service_runner_resumes_queue_and_ignores_completed_discard
         send_states=c.execute(select(invitations.c.send_status).where(
             invitations.c.batch_id==queued['batch_id'])).scalars().all()
     assert send_states==['DRAFT_GENERATED']
+
+
+def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_postgres_db,monkeypatch,caplog):
+    import asyncio
+    import logging
+    from uuid import uuid4
+    from outreach_v2.db import invitation_generation_batches,invitation_generation_items,schema_migrations
+    from outreach_v2.invitation_generation import enqueue as enqueue_generation,progress
+    from outreach_v2.invitation_generation_runner import poll_loop,run_once
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_BODY,
+        LEGACY_DEFAULT_INVITATION_SUBJECT)
+
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_ENABLED','true')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_CHUNKS_PER_TICK','4')
+    monkeypatch.setenv('OUTREACH_INVITATION_GENERATION_CHUNK_SIZE','25')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    db=isolated_postgres_db;tag=uuid4().hex[:10]
+    with db.transaction() as c:
+        # The PostgreSQL fixture shares its disposable schema among tests; make
+        # this migration scenario's active-template state deterministic.
+        c.execute(email_templates.delete())
+        c.execute(email_templates.insert().values(id='pg-over-100-legacy-'+tag,version=1,
+            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            sender='researcher@example.org',sender_name='Postgres Test Researcher',active=True,
+            created_by='postgres-test',created_at=now(),template_kind='INVITATION',
+            reply_to='researcher@example.org',researcher_name='Postgres Test Researcher',
+            university_affiliation='Test University'))
+    ids=[f'pg-over-100-{tag}-{index}' for index in range(223)]
+    for index,ident in enumerate(ids):
+        domain=f'over-100-{tag}-{index}.org'
+        candidate(db,ident,f'contact-{index}@{domain}',f'https://{domain}',
+            f'Over 100 Runner {index}',fixture=False,personalization=True)
+    selection={'ids':ids};preview=preview_generation(db,selection)
+    assert preview['valid_recipient_count']==223,preview['excluded'][:3]
+    queued=enqueue_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        f'pg-over-100-{tag}-request')
+
+    # Four 25-item chunks are the intentional per-tick bound. Persisted work
+    # must remain claimable so the in-process poller drains subsequent ticks.
+    with caplog.at_level(logging.INFO,'outreach_v2.invitation_generation_runner'):
+        first=run_once(db)
+        assert first and first['processed_chunks']==4
+        intermediate=progress(db,queued['batch_id'])
+        assert intermediate['status']=='PROCESSING'
+        assert intermediate['generated_items']==100 and intermediate['pending_items']==123
+        with db.transaction() as c:
+            first_snapshot={row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
+                row['body'],row['form_url'],row['generated_at']) for row in c.execute(
+                    select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings()}
+        assert len(first_snapshot)==100
+        with db.transaction() as c:
+            frozen_snapshot=c.execute(select(invitation_generation_batches.c.selection_snapshot).where(
+                invitation_generation_batches.c.batch_id==queued['batch_id'])).scalar_one()
+            c.execute(schema_migrations.delete().where(schema_migrations.c.version==18))
+        # Apply v18 while this same immutable batch is partially complete.
+        # Migration activates the approved template for future batches only.
+        db.initialize();db.initialize()
+        with db.transaction() as c:
+            assert c.execute(select(invitation_generation_batches.c.selection_snapshot).where(
+                invitation_generation_batches.c.batch_id==queued['batch_id'])).scalar_one()==frozen_snapshot
+            assert c.execute(select(email_templates.c.body).where(email_templates.c.active.is_(True),
+                email_templates.c.template_kind=='INVITATION')).scalar_one()==DEFAULT_INVITATION_BODY
+            assert {row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
+                row['body'],row['form_url'],row['generated_at']) for row in c.execute(
+                    select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings()}==first_snapshot
+
+        # Simulate a service interruption and deployment at the persisted
+        # 100-item checkpoint. The same batch must resume from its DB snapshot.
+        import os
+        database_url=os.environ['OUTREACH_TEST_POSTGRES_URL']
+        db.engine.dispose()
+        restarted=Database(database_url);restarted.initialize()
+
+        async def continue_polling():
+            stop=asyncio.Event()
+            task=asyncio.create_task(poll_loop(restarted,stop,interval=0.01))
+            deadline=asyncio.get_running_loop().time()+30
+            try:
+                while asyncio.get_running_loop().time()<deadline:
+                    state=progress(restarted,queued['batch_id'])
+                    if state['display_status']=='COMPLETED':return state
+                    await asyncio.sleep(0.02)
+                raise AssertionError('runner did not drain the remaining durable items')
+            finally:
+                stop.set()
+                await asyncio.wait_for(task,timeout=3)
+
+        state=asyncio.run(continue_polling())
+
+    assert state['status']=='COMPLETED' and state['generated_items']==223
+    assert state['pending_items']==0 and state['failed_items']==0 and state['skipped_items']==0
+    assert state['invitation_count']==223
+    with restarted.transaction() as c:
+        statuses=c.execute(select(invitation_generation_items.c.status).where(
+            invitation_generation_items.c.batch_id==queued['batch_id'])).scalars().all()
+        generated=c.execute(select(invitations).where(
+            invitations.c.batch_id==queued['batch_id'])).mappings().all()
+        invitation_candidates=[row['candidate_id'] for row in generated]
+    assert statuses.count('GENERATED')==223 and len(statuses)==223
+    assert len(invitation_candidates)==223 and len(set(invitation_candidates))==223
+    completed_snapshot={row['id']:(row['candidate_id'],row['reference'],row['recipient'],row['subject'],
+        row['body'],row['form_url'],row['generated_at']) for row in generated}
+    assert all(completed_snapshot[ident]==value for ident,value in first_snapshot.items())
+    assert all(row['template_version']=='invitation-template-v1' for row in generated)
+    assert all('We are inviting ' in row['body'] for row in generated)
+    assert all('Harvard Business School and Northeastern University' not in row['body'] for row in generated)
+    assert run_once(restarted) is None
+    assert progress(restarted,queued['batch_id'])['invitation_count']==223
+
+    # A fresh post-migration batch snapshots and renders the professor-approved
+    # version; it does not alter the original batch's 223 frozen drafts.
+    fresh_id=f'pg-over-100-new-template-{tag}'
+    candidate(restarted,fresh_id,f'fresh@{fresh_id}.org',f'https://{fresh_id}.org',
+        'New Template Candidate',fixture=False,personalization=True)
+    fresh_selection={'ids':[fresh_id]};fresh_preview=preview_generation(restarted,fresh_selection)
+    fresh_batch=enqueue_generation(restarted,{**fresh_selection,'preview_sha256':fresh_preview['preview_sha256']},
+        f'pg-over-100-new-template-{tag}-request')
+    run_once(restarted)
+    fresh_invitation=next(row for row in invitation_rows(restarted) if row['batch_id']==fresh_batch['batch_id'])
+    assert 'Harvard Business School and Northeastern University' in fresh_invitation['body']
+    assert fresh_invitation['subject']=='Invitation to participate in a study on AI search visibility'
+    assert 'Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School' in fresh_invitation['body']
+    assert ('Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\n'
+        'D’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School'
+        in fresh_invitation['body'])
+    assert progress(restarted,queued['batch_id'])['invitation_count']==223
+    with restarted.transaction() as c:
+        c.execute(email_templates.delete())
+    assert 'processed_chunks=4' in caplog.text
+    assert 'processed_chunks=1' in caplog.text
+    assert caplog.text.count('processed_chunks=4')>=2
+    restarted.engine.dispose()
 
 
 def test_postgres_concurrent_runner_instances_claim_each_generation_item_once(isolated_postgres_db,monkeypatch):

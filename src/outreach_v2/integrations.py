@@ -7,7 +7,7 @@ from datetime import datetime,timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 import httpx
-from .consent import REQUIRED_HEADERS
+from .consent import CURRENT_FORM_HEADERS,REQUIRED_HEADERS
 from outreach_agent.google_forms_integration import FORM_ID,RESPONSE_SPREADSHEET_ID
 
 class ConfigurationBlocked(RuntimeError):pass
@@ -76,8 +76,7 @@ def _answer_value(answer):
 
 def verified_form_rows(form,responses,sheet_headers):
     """Convert only API-authenticated, VERIFIED Forms responses into consent rows."""
-    if (form.get('settings') or {}).get('emailCollectionType')!='VERIFIED':
-        raise ConfigurationBlocked('Google Form email collection must be VERIFIED')
+    collection=(form.get('settings') or {}).get('emailCollectionType')
     from .consent import REQUIRED_HEADERS
     titles={}
     for item in form.get('items') or []:
@@ -85,10 +84,19 @@ def verified_form_rows(form,responses,sheet_headers):
         qid=question.get('questionId');title=str(item.get('title') or '').strip()
         if qid and title:titles[qid]=canonical_header(title)
     required_questions=REQUIRED_HEADERS-{'Timestamp'}
-    if not required_questions.issubset(set(titles.values())):
-        raise ConfigurationBlocked('Google Form questions do not match the live response-sheet consent contract')
-    if not REQUIRED_HEADERS.issubset({canonical_header(h) for h in sheet_headers}):
-        raise ConfigurationBlocked('Live Sheet headers do not match the independent consent contract')
+    current_questions=CURRENT_FORM_HEADERS-{'Timestamp'}
+    title_values=set(titles.values());header_values={canonical_header(h) for h in sheet_headers}
+    legacy_contract=required_questions.issubset(title_values) and REQUIRED_HEADERS.issubset(header_values)
+    current_contract=current_questions.issubset(title_values) and CURRENT_FORM_HEADERS.issubset(header_values)
+    if not (legacy_contract or current_contract):
+        raise ConfigurationBlocked('Google Form questions and response-sheet headers match neither the legacy nor current participation contract')
+    if current_contract and not legacy_contract:
+        # The current form intentionally does not collect verified email.
+        # Sheet rows are timestamp-matched in Sheets.read and YES remains
+        # blocked until independent authorization is provided.
+        return []
+    if collection!='VERIFIED':
+        raise ConfigurationBlocked('Legacy consent forms must collect VERIFIED respondent email')
     output=[]
     for response in responses:
         submitted=_utc_datetime(response.get('lastSubmittedTime') or response.get('createTime'))
@@ -130,7 +138,9 @@ class Sheets:
         rows=response.json().get('values') or []
         if not rows:raise ConfigurationBlocked('Live response Sheet has no header row')
         canonical_headers=[canonical_header(h) for h in rows[0]]
-        if not REQUIRED_HEADERS.issubset(set(canonical_headers)):raise ConfigurationBlocked('Live Sheet headers do not match the independent consent contract')
+        header_set=set(canonical_headers)
+        if not (REQUIRED_HEADERS.issubset(header_set) or CURRENT_FORM_HEADERS.issubset(header_set)):
+            raise ConfigurationBlocked('Live Sheet headers do not match the legacy or current participation contract')
         all_sheet_rows=[_sheet_row(rows[0],row) for row in rows[1:]]
         # The Sheet's business-email question is self-reported. Only Forms API
         # respondentEmail plus the VERIFIED collection setting can establish
@@ -142,7 +152,7 @@ class Sheets:
             verified=(form.get('settings') or {}).get('emailCollectionType')=='VERIFIED'
             responses=[];page_token=None
             while True:
-                fields='responses(responseId,createTime,lastSubmittedTime,respondentEmail,answers),nextPageToken' if verified else 'responses(responseId,createTime,lastSubmittedTime),nextPageToken'
+                fields='responses(responseId,createTime,lastSubmittedTime,respondentEmail,answers),nextPageToken' if verified else 'responses(responseId,createTime,lastSubmittedTime,answers),nextPageToken'
                 params={'pageSize':500,'fields':fields}
                 if page_token:params['pageToken']=page_token
                 result=session.get(f'https://forms.googleapis.com/v1/forms/{FORM_ID}/responses',params=params,timeout=30)
@@ -150,7 +160,9 @@ class Sheets:
                 payload=result.json();responses.extend(payload.get('responses') or [])
                 page_token=payload.get('nextPageToken')
                 if not page_token:break
-            if verified:
+            legacy_questions={str(item.get('title') or '').strip() for item in form.get('items') or []}
+            legacy_verified=verified and (REQUIRED_HEADERS-{'Timestamp'}).issubset(legacy_questions) and REQUIRED_HEADERS.issubset(header_set)
+            if legacy_verified:
                 verified_rows=verified_form_rows(form,responses,rows[0])
                 if response_id:
                     verified_rows=[r for r in verified_rows if r.identity.get('response_id')==response_id]

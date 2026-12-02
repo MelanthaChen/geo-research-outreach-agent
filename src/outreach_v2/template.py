@@ -28,7 +28,7 @@ LEGACY_DEFAULT_INVITATION_BODY=('{{label}}Hello,\n\n'
     'Questionnaire: {{form_url}}\nInvitation reference: {{reference}}\n\n'
     'Please answer the research interest and research authorization questions separately. We will begin only after reviewing your responses and confirming that the study applies to your website.\n\n'
     'Best regards\n{{researcher_name}}\n{{university_affiliation}}\nReply to: {{reply_to}}')
-DEFAULT_INVITATION_SUBJECT='Research invitation: AI visibility study for {{company_name}}'
+DEFAULT_INVITATION_SUBJECT='Invitation to participate in a study on AI search visibility'
 DEFAULT_INVITATION_BODY=(
     '{{label}}Dear {{recipient_name}},\n\n'
     'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
@@ -54,8 +54,9 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
         unknown=variables-INVITATION_TEMPLATE_FIELDS
         if unknown:
             raise ValueError('Invitation template contains unsupported variables')
-    if 'company_name' not in _TEMPLATE_VARIABLE.findall(subject):
-        raise ValueError('Invitation subject must include the company name variable')
+    if ('company_name' not in _TEMPLATE_VARIABLE.findall(subject)
+            and subject.strip()!=DEFAULT_INVITATION_SUBJECT):
+        raise ValueError('Invitation subject must include the company name variable or match the fixed professor-approved subject')
     body_variables=set(_TEMPLATE_VARIABLE.findall(body))
     new_contract=REQUIRED_INVITATION_BODY_FIELDS.issubset(body_variables)
     legacy_contract=LEGACY_INVITATION_BODY_FIELDS.issubset(body_variables)

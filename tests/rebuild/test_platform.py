@@ -265,7 +265,13 @@ def test_manual_batch_recovery_reuses_checkpoint_without_duplicate_invitations(d
     with db.transaction() as c:
         generated=c.execute(select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings().first()
     assert 'Dear Business representative,' in generated['body']
+    assert generated['subject']=='Invitation to participate in a study on AI search visibility'
     assert 'Feng Zhu' in generated['body'] and 'Guohou (Jack) Shan' in generated['body']
+    assert ('Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School'
+        in generated['body'])
+    assert ('Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\n'
+        'D’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School'
+        in generated['body'])
     assert generated['reference'] in generated['body'] and generated['form_url'] in generated['body']
 
 def response(db,interest='YES',authorization='YES',id='a',email=None):
@@ -827,6 +833,36 @@ def test_template_migration_versions_only_the_exact_builtin_default(db):
     assert len(rows)==2 and not rows[0]['active'] and rows[1]['active']
     assert rows[0]['body']==LEGACY_DEFAULT_INVITATION_BODY
     assert rows[1]['body']==DEFAULT_INVITATION_BODY and rows[1]['subject']==DEFAULT_INVITATION_SUBJECT
+
+
+def test_fixed_professor_invitation_subject_is_accepted_and_other_static_subjects_are_rejected():
+    from outreach_v2.template import (DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
+        validate_invitation_template)
+    assert DEFAULT_INVITATION_SUBJECT=='Invitation to participate in a study on AI search visibility'
+    validate_invitation_template(DEFAULT_INVITATION_SUBJECT,DEFAULT_INVITATION_BODY,
+        sender='research@example.org',sender_name='Research Team',reply_to='research@example.org',
+        researcher_name='Feng Zhu',university_affiliation='Harvard Business School')
+    with pytest.raises(ValueError,match='professor-approved subject'):
+        validate_invitation_template('Generic invitation',DEFAULT_INVITATION_BODY,
+            sender='research@example.org',sender_name='Research Team',reply_to='research@example.org',
+            researcher_name='Feng Zhu',university_affiliation='Harvard Business School')
+
+
+def test_professor_invitation_body_matches_approved_copy_and_both_signatures():
+    from outreach_v2.template import DEFAULT_INVITATION_BODY
+    expected=(
+        '{{label}}Dear {{recipient_name}},\n\n'
+        'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
+        'As part of the study, participating companies will receive practical, research-based recommendations tailored to their public websites. These may include guidance on improving site structure and navigation, strengthening content and messaging, enhancing the user experience, addressing accessibility or technical issues, and identifying opportunities to improve engagement and conversions.\n\n'
+        'Participation is voluntary. You do not need to provide any data or information beyond the brief participation form. Our study will rely on your publicly available website.\n\n'
+        'Participating in the study does not require you to follow or implement any of the recommendations. After receiving our recommendations, you can decide whether to modify your website based on them. If you do make any changes based on the recommendations, please let us know so we can track changes in search outcomes.\n\n'
+        'If you are interested in participating, please have someone authorized to approve research participation on behalf of your company complete our brief participation form using the invitation reference code below. The form takes approximately 1–2 minutes to complete.\n\n'
+        'Participation form: {{form_url}}\n\nInvitation reference: {{reference}}\n\n'
+        'Thank you for considering participation in our study.\n\nBest regards,\n\n'
+        'Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School\n\n'
+        'Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\n'
+        'D’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School')
+    assert DEFAULT_INVITATION_BODY==expected
 
 
 @pytest.mark.parametrize('column_already_added',[False,True])
@@ -4461,6 +4497,11 @@ def test_postgres_runner_continues_after_four_chunk_tick_for_223_items(isolated_
     run_once(restarted)
     fresh_invitation=next(row for row in invitation_rows(restarted) if row['batch_id']==fresh_batch['batch_id'])
     assert 'Harvard Business School and Northeastern University' in fresh_invitation['body']
+    assert fresh_invitation['subject']=='Invitation to participate in a study on AI search visibility'
+    assert 'Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School' in fresh_invitation['body']
+    assert ('Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\n'
+        'D’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School'
+        in fresh_invitation['body'])
     assert progress(restarted,queued['batch_id'])['invitation_count']==223
     with restarted.transaction() as c:
         c.execute(email_templates.delete())

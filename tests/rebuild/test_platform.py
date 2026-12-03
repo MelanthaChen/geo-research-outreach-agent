@@ -854,7 +854,7 @@ def test_existing_sqlite_schema_gets_additive_identity_migration(tmp_path):
     with migrated.engine.connect() as c:
         names={row[1] for row in c.exec_driver_sql('pragma table_info(submissions)')}
         assert {'identity_provider','identity_verified_email','identity_reference'}<=names
-        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==21
+        assert c.exec_driver_sql('select count(*) from schema_migrations').scalar_one()==22
 
 def test_template_migration_versions_only_the_exact_builtin_default(db):
     from outreach_v2.template import PREVIOUS_PROFESSOR_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT
@@ -1070,7 +1070,7 @@ def test_v7_and_v8_upgrade_preserves_populated_invitation_and_template_rows(tmp_
     with db.engine.connect() as c:
         inv=c.exec_driver_sql("SELECT id,reference,recipient,company_name,body,sender_email,sender_name FROM invitations WHERE id='inv-legacy'").one()
         template=c.exec_driver_sql("SELECT id,version,subject,body,sender,active,template_kind,sender_name FROM email_templates WHERE id='report-v1'").one()
-        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==21
+        assert c.exec_driver_sql('SELECT count(*) FROM schema_migrations').scalar_one()==22
         assert c.exec_driver_sql('SELECT count(*) FROM invitations').scalar_one()==1
         invitation_columns={row[1] for row in c.exec_driver_sql('pragma table_info(invitations)')}
         batch_columns={row[1] for row in c.exec_driver_sql('pragma table_info(batches)')}

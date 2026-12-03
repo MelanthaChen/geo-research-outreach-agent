@@ -11,6 +11,7 @@ jobs:
     outputs:
       frontend: ${{ steps.changed.outputs.frontend }}
       report: ${{ steps.changed.outputs.report }}
+      invitation: ${{ steps.changed.outputs.invitation }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,42 +24,10 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            changed_files=$(git diff --name-only "$PR_BASE_SHA...$GITHUB_SHA")
-          elif [[ -n "${PUSH_BEFORE_SHA:-}" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
-            changed_files=$(git diff --name-only "$PUSH_BEFORE_SHA" "$GITHUB_SHA")
-          else
-            changed_files=$(git diff-tree --root --no-commit-id --name-only -r "$GITHUB_SHA")
-          fi
+          python scripts/detect_report_validation_scope.py
 
-          frontend=false
-          report=false
-          while IFS= read -r file; do
-            [[ -z "$file" ]] && continue
-            case "$file" in
-              src/outreach_v2/static/*|tests/rebuild/test_sidebar_cleanup.py)
-                frontend=true
-                ;;
-              .github/workflows/report-quality.yml)
-                # Workflow maintenance alone should not trigger DOCX tooling.
-                ;;
-              src/*|scripts/*|tests/*|templates/*|config/*|pyproject.toml|uv.lock|requirements*.txt)
-                # Backend, report code, report tests, and their dependencies
-                # retain the complete report-quality validation.
-                report=true
-                ;;
-              *)
-                # Documentation and unrelated assets do not need these checks.
-                ;;
-            esac
-          done <<< "$changed_files"
-
-          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
-          echo "report=$report" >> "$GITHUB_OUTPUT"
-          echo "Detected frontend=$frontend report=$report"
-
-      - name: Set up Python for frontend validation
-        if: steps.changed.outputs.frontend == 'true'
+      - name: Set up Python for focused validation
+        if: steps.changed.outputs.frontend == 'true' || steps.changed.outputs.invitation == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -70,6 +39,18 @@ jobs:
         run: |
           python -m pytest tests/rebuild/test_sidebar_cleanup.py -q
           node --check src/outreach_v2/static/app.js
+
+      - name: Install Outreach regression dependencies
+        if: steps.changed.outputs.invitation == 'true'
+        run: python -m pip install -e '.[dev]'
+      - name: Validate invitation lifecycle
+        if: steps.changed.outputs.invitation == 'true'
+        run: |
+          python -m pytest \
+            tests/rebuild/test_platform.py::test_generic_template_approval_does_not_require_obsolete_personalization_quality \
+            tests/rebuild/test_platform.py::test_invitation_lifecycle_end_to_end_selection_generation_review_export_consent_and_regeneration \
+            tests/rebuild/test_platform.py::test_creation_approval_and_download_never_mark_invitation_sent \
+            tests/rebuild/test_platform.py::test_discard_is_soft_audited_and_hidden_from_active_batch_list -q
 
       - name: Set up Python for report validation
         if: steps.changed.outputs.report == 'true'

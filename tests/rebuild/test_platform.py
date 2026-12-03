@@ -1812,6 +1812,134 @@ def test_manual_sent_confirmation_is_scoped_and_never_sends_email(db,monkeypatch
     assert json.loads(event['detail'])['note']=='confirmed outside Outreach'
     assert client.get(f"/api/batches/{batch['id']}/download").status_code==200
 
+def test_generic_template_approval_does_not_require_obsolete_personalization_quality(db,monkeypatch):
+    """Generic invitation approval validates saved template output, not unrelated AI quality."""
+    candidate(db,ident='generic-approval-quality-fail',email='review@generic-approval.org',
+        website='https://generic-approval.org',name='Generic Approval',fixture=False,personalization=False)
+    batch=invite(db,['generic-approval-quality-fail'],key='generic-approval-quality-fail-key')
+    client,headers=_invitation_api_client(db,monkeypatch)
+    review=client.get(f"/api/batches/{batch['id']}/review")
+    assert review.status_code==200
+    payload={'package_sha256':review.json()['package_sha256'],'confirm_reviewed':True}
+    wrong=client.post(f"/api/batches/{batch['id']}/approve",headers=headers,
+        json={**payload,'package_sha256':'0'*64})
+    assert wrong.status_code==422 and 'current complete package SHA-256' in wrong.json()['error']
+    with db.transaction() as c:
+        assert c.scalar(select(batches.c.pilot_review_status).where(batches.c.id==batch['id']))=='PENDING_REVIEW'
+    approved=client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json=payload)
+    assert approved.status_code==200,approved.text
+    assert approved.json()['package_sha256']==review.json()['package_sha256'] and approved.json()['sent'] is False
+    saved=client.get(f"/api/batches/{batch['id']}/review").json()['invitations'][0]
+    assert saved['personalization_quality_status']=='FAIL'
+    body=client.get(f"/api/invitations/{saved['id']}/content?part=body").json()['content']
+    assert body.startswith('Hello Generic Approval Team,')
+    assert client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json=payload).status_code==422
+
+
+def test_invitation_lifecycle_end_to_end_selection_generation_review_export_consent_and_regeneration(db,monkeypatch):
+    """Exercise the complete invitation state machine with a disposable SQLite fixture."""
+    from outreach_v2.db import submissions
+    from outreach_v2.invitation_generation import enqueue,process_one,progress
+    from outreach_v2.consent import process as process_form_response
+    candidate(db,'audit-flow-one','info@one.audit-flow.org','https://one.audit-flow.org','Lifecycle Audit One',fixture=False,personalization=False)
+    candidate(db,'audit-flow-two','info@two.audit-flow.org','https://two.audit-flow.org','Lifecycle Audit Two',fixture=False,personalization=False)
+    candidate(db,'audit-flow-excluded','info@blocked.audit-flow.org','https://blocked.audit-flow.org','Lifecycle Audit Excluded',fixture=False,suppressed=True)
+    candidate(db,'audit-flow-regenerate','info@regen.audit-flow.org','https://regen.audit-flow.org','Lifecycle Audit Regenerate',fixture=False,personalization=False)
+    with db.transaction() as c:
+        for ident in ('audit-flow-one','audit-flow-two','audit-flow-excluded','audit-flow-regenerate'):
+            row=c.execute(select(candidates.c.website,contacts.c.email).select_from(candidates.join(
+                contacts,contacts.c.candidate_id==candidates.c.id)).where(candidates.c.id==ident)).one()
+            c.execute(contacts.update().where(contacts.c.candidate_id==ident).values(
+                source_url=row.website+'/contact',purpose='GENERAL_BUSINESS',
+                evidence=f'Contact our team at {row.email} for general business inquiries.'))
+    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','chen.yuxuan9@northeastern.edu')
+    client,headers=_invitation_api_client(db,monkeypatch)
+
+    # Candidate search + cross-page Select All selection is represented by a filter, not downloaded IDs.
+    candidates_page=client.get('/api/candidates?q=Lifecycle%20Audit&page=1&page_size=2')
+    assert candidates_page.status_code==200 and candidates_page.json()['total']==4
+    selection={'all_matching':True,'filters':{'q':'Lifecycle Audit'}}
+    review=client.post('/api/batches/preview',headers=headers,json=selection)
+    assert review.status_code==200 and review.json()['selected_total']==4
+    assert review.json()['valid_recipient_count']==3 and review.json()['excluded_count']==1,review.json()['excluded']
+    request_body={**selection,'preview_sha256':review.json()['preview_sha256']}
+    queued=client.post('/api/batches',headers={**headers,'Idempotency-Key':'audit-flow-main-request-key'},json=request_body)
+    assert queued.status_code==200 and queued.json()['generation_status']=='QUEUED'
+    batch_id=queued.json()['batch_id']
+    assert process_one(db,batch_id=batch_id,chunk_size=25)['status']=='COMPLETED_WITH_EXCLUSIONS'
+    progress_api=client.get(f'/api/batches/{batch_id}/generation')
+    assert progress_api.status_code==200 and progress_api.json()['completed_items']==3
+    generation=progress(db,batch_id)
+    assert generation['status']=='COMPLETED_WITH_EXCLUSIONS' and generation['completed_items']==3
+    detail=client.get(f'/api/batches/{batch_id}/review?page=1&page_size=50')
+    assert detail.status_code==200 and detail.json()['invitation_total']==3
+    package_sha=detail.json()['package_sha256']
+    item=detail.json()['invitations'][0]
+    subject=client.get(f"/api/invitations/{item['id']}/content?part=subject")
+    body=client.get(f"/api/invitations/{item['id']}/content?part=body")
+    assert subject.status_code==200 and body.status_code==200
+    assert body.json()['content'].startswith('Hello Lifecycle Audit ')
+    bad=client.post(f'/api/batches/{batch_id}/approve',headers=headers,json={
+        'package_sha256':'0'*64,'confirm_reviewed':True})
+    assert bad.status_code==422 and 'current complete package SHA-256' in bad.json()['error']
+    approved=client.post(f'/api/batches/{batch_id}/approve',headers=headers,json={
+        'package_sha256':package_sha,'confirm_reviewed':True})
+    assert approved.status_code==200 and approved.json()['sent'] is False
+    downloaded=client.get(f'/api/batches/{batch_id}/download')
+    assert downloaded.status_code==200
+    assert hashlib.sha256(downloaded.content).hexdigest()==package_sha
+    with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
+        assert archive.testzip() is None
+        manifest=json.loads(archive.read('manifest.json'))
+        assert manifest['count']==3
+        assert {'invitation-mail-merge.docx','invitations.xlsx','invitations.csv','personalized-previews.docx'}<=set(archive.namelist())
+
+    # Persist one explicit manual-send confirmation and reject a duplicate confirmation.
+    marked=client.post(f'/api/batches/{batch_id}/mark-sent',headers=headers,json={
+        'invitation_ids':[item['id']],'confirm_sent':True,'note':'isolated lifecycle test'})
+    assert marked.status_code==200 and marked.json()['status']=='PARTIALLY_SENT'
+    duplicate=client.post(f'/api/batches/{batch_id}/mark-sent',headers=headers,json={
+        'invitation_ids':[item['id']],'confirm_sent':True})
+    assert duplicate.status_code==422 and 'already sent or discarded' in duplicate.json()['error']
+
+    # Google-verified historical YES/YES and explicit NO rows update only their referenced invitations.
+    yes_row=response(db,id='audit-flow-one')
+    yes_status=process_form_response(db,yes_row,verified_identity=verified_form(yes_row))
+    no_row=response(db,interest='NO',authorization='NO',id='audit-flow-two')
+    no_status=process_form_response(db,no_row,verified_identity=verified_form(no_row))
+    assert yes_status=='AUTHORIZED' and no_status=='DECLINED'
+    with db.transaction() as c:
+        assert c.scalar(select(invitations.c.consent_status).where(invitations.c.candidate_id=='audit-flow-one'))=='AUTHORIZED'
+        assert c.scalar(select(invitations.c.consent_status).where(invitations.c.candidate_id=='audit-flow-two'))=='DECLINED'
+        assert c.scalar(select(func.count()).select_from(submissions))==2
+        assert c.scalar(select(func.count()).select_from(jobs))==1
+
+    # Refresh is a fresh server read and the state remains durable.
+    refreshed=client.get('/api/batches?page=1&page_size=20')
+    persisted=next(row for row in refreshed.json()['rows'] if row['id']==batch_id)
+    assert persisted['pilot_review_status']=='APPROVED' and persisted['download_count']==1
+    assert persisted['invitation_counts']['INVITATION_MANUALLY_SENT']==1
+
+    # An unsent draft can be soft-discarded then regenerated as a new version; old rows remain.
+    regen_selection={'ids':['audit-flow-regenerate']}
+    regen_preview=client.post('/api/batches/preview',headers=headers,json=regen_selection).json()
+    first=enqueue(db,{**regen_selection,'preview_sha256':regen_preview['preview_sha256']},'audit-flow-regenerate-first-key')
+    assert process_one(db,batch_id=first['batch_id'])['status']=='COMPLETED'
+    discarded=client.post(f"/api/batches/{first['batch_id']}/discard",headers=headers,json={
+        'confirm_discard':True,'reason':'isolated lifecycle test'})
+    assert discarded.status_code==200 and discarded.json()['status']=='DISCARDED'
+    regen_preview=client.post('/api/batches/preview',headers=headers,json=regen_selection).json()
+    second=enqueue(db,{**regen_selection,'preview_sha256':regen_preview['preview_sha256']},'audit-flow-regenerate-second-key')
+    assert second['batch_id']!=first['batch_id']
+    assert process_one(db,batch_id=second['batch_id'])['status']=='COMPLETED'
+    with db.transaction() as c:
+        saved=c.execute(select(batches.c.id,batches.c.discarded_at,batches.c.pilot_review_status).where(
+            batches.c.id.in_([first['batch_id'],second['batch_id']]))).all()
+        retained=c.scalar(select(func.count()).select_from(invitations).where(invitations.c.candidate_id=='audit-flow-regenerate'))
+        assert {(row.id,bool(row.discarded_at)) for row in saved}=={(first['batch_id'],True),(second['batch_id'],False)}
+        assert retained==3
+
+
 def test_disabled_outreach_does_not_start_or_advance_incomplete_engine_job(db,monkeypatch):
     leased=_authorized_leased_job(db)
     monkeypatch.setenv('GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST',leased['idempotency_key'])

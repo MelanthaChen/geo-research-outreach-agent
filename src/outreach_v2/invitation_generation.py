@@ -73,8 +73,8 @@ def enqueue(db, selection, request_key):
         review = service._preview_in_transaction(c, selection, context=context)
         if review['preview_sha256'] != selection['preview_sha256']:
             raise ValueError('Recipient eligibility changed after review; refresh the preview before generating')
-        if review['selected_total'] > MAX_ITEMS:
-            raise ValueError(f'One durable invitation batch is limited to {MAX_ITEMS} selected candidates')
+        if review['valid_recipient_count'] > MAX_ITEMS:
+            raise ValueError(f'One durable invitation batch is limited to {MAX_ITEMS} eligible recipients')
         eligible = context.get('eligible', [])
         if not eligible:
             raise ValueError('No eligible invitations: ' + dump(review['excluded']) + '; no invitations were created')
@@ -111,7 +111,7 @@ def enqueue(db, selection, request_key):
             c.execute(invitation_generation_items.insert(), items)
         c.execute(events.insert().values(id=uuid.uuid4().hex, entity_id=batch_id,
             event='INVITATION_BATCH_QUEUED', detail=dump({'selected_total': review['selected_total'],
-                'eligible_total': len(eligible), 'excluded_total': len(review['excluded']),
+                'eligible_total': len(eligible), 'excluded_total': review['excluded_count'],
                 'preview_sha256': review['preview_sha256'], 'chunk_size': DEFAULT_CHUNK_SIZE}), created_at=stamp))
         return {'batch_id': batch_id, 'generation_status': 'QUEUED', 'total_items': len(eligible),
                 'completed_items': 0, 'invitation_count': None, 'idempotent_replay': False}
@@ -268,7 +268,7 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             invitation_generation_batches.c.batch_id==batch_id).values(
                 status=final_status,lease_token=None,lease_until=None,updated_at=now(),error=None))
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',
-            detail=dump({'count':len(package_rows),'excluded':len(excluded),'package_sha256':digest}),created_at=now()))
+            detail=dump({'count':len(package_rows),'excluded':service.recipient_exclusion_count(excluded),'package_sha256':digest}),created_at=now()))
     return {'batch_id':batch_id,'status':final_status,'completed_items':total_items,
             'total_items':total_items,'invitation_count':len(package_rows),'package_sha256':digest}
 

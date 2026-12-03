@@ -5120,13 +5120,19 @@ def test_incident_projection_keeps_review_counts_current_and_bounds_all_matching
         website='https://suppressed-review.org',name='Incident Review Suppressed',fixture=False)
     with db.transaction() as c:
         c.execute(contacts.delete().where(contacts.c.candidate_id=='incident-review-suppressed'))
+        c.execute(candidates.update().where(candidates.c.id=='incident-review-suppressed').values(kind='hotel'))
     before=contact_readiness_counts(db)
     assert before['eligible_for_invitation_drafting']==1
     selection={'all_matching':True,'filters':{'q':'Incident Review'}}
     preview=preview_generation(db,selection)
-    assert preview['selected_total']==1
-    assert preview['valid_recipient_count']==1
-    assert preview['excluded_count']==0
+    assert (preview['selected_total'],preview['valid_recipient_count'],preview['excluded_count'])==(2,1,1)
+    assert preview['excluded'][0]['count']==1
+    assert preview_generation(db,{'all_matching':True,'filters':{}})['selected_total']==2
+    hotels=preview_generation(db,{'all_matching':True,'filters':{'kind':'hotel'}})
+    assert (hotels['selected_total'],hotels['valid_recipient_count'],hotels['excluded_count'])==(1,0,1)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'incident-bulk-selection-key')
+    assert queued['total_items']==1
     explicit=preview_generation(db,{'ids':['incident-review-suppressed']})
     assert explicit['selected_total']==1 and explicit['valid_recipient_count']==0
     assert explicit['excluded_count']==1

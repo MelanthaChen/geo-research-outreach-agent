@@ -549,7 +549,7 @@ def create_app(database=None):
                 counts=state_counts[item['id']]
                 item['invitation_counts']={key:int(counts[key]) for key in service.INVITATION_STATES if counts.get(key,0)}
                 item['invitation_count']=sum(counts.values())
-                item['excluded_count']=len(json.loads(item.pop('excluded_raw','[]') or '[]'))
+                item['excluded_count']=service.recipient_exclusion_count(json.loads(item.pop('excluded_raw','[]') or '[]'))
                 # The large serialized exclusion list is not part of the compact summary.
                 item['send_status']=service.batch_state_from_counts(counts)
                 item['send_status_label']=('Partially Sent' if item['send_status']=='PARTIALLY_SENT'
@@ -603,7 +603,7 @@ def create_app(database=None):
                     invitation_generation_items.c.batch_id==batch['id'],invitation_generation_items.c.status=='FAILED')) or 0
                 return {'batch_id':batch['id'],'generation_status':generation['status'],
                     'completed_items':generation['completed_items'],'total_items':generation['total_items'],
-                    'invitation_count':count,'generated_count':count,'skipped_count':len(json.loads(batch.get('excluded') or '[]')),
+                    'invitation_count':count,'generated_count':count,'skipped_count':service.recipient_exclusion_count(json.loads(batch.get('excluded') or '[]')),
                     'failed_count':failed,'review_status':batch['pilot_review_status']}
         result=service.batch_by_request_key(db,key)
         excluded=json.loads(result.get('excluded') or '[]')
@@ -612,7 +612,7 @@ def create_app(database=None):
             manifest=json.loads(package.read('manifest.json'))
         return {'batch_id':result['id'],'review_status':result.get('pilot_review_status','PENDING_REVIEW'),
             'invitation_count':manifest['count'],'generated_count':manifest['count'],
-            'skipped_count':len(excluded),'failed_count':0,'excluded_count':len(excluded),
+            'skipped_count':service.recipient_exclusion_count(excluded),'failed_count':0,'excluded_count':service.recipient_exclusion_count(excluded),
             'batch_review_url':f"/api/batches/{result['id']}/review",'reused_existing_batch':True,
             'download_available':result.get('pilot_review_status')=='APPROVED','sent':False}
     @app.get('/api/batches/{ident}/download')
@@ -659,8 +659,9 @@ def create_app(database=None):
                 item=dict(row);state=item.pop('lifecycle_status');item.update(service.invitation_status_payload(item,item,state=state));item['personalization']=json.loads(item.get('personalization') or '{}')
                 item['personalization_quality_errors']=json.loads(item.get('personalization_quality_errors') or '[]')
                 items.append(item)
+            excluded=json.loads(batch['excluded'] or '[]')
             return {'batch_id':ident,'status':batch['pilot_review_status'],'package_sha256':hashlib.sha256(batch['package'] or b'').hexdigest(),
-                'excluded':json.loads(batch['excluded'] or '[]'),'invitations':items,
+                'excluded':excluded,'excluded_count':service.recipient_exclusion_count(excluded),'invitations':items,
                 'page':page,'page_size':page_size,'invitation_total':int(invitation_total),
                 'has_more':page*page_size<invitation_total,
                 'download_available':batch['pilot_review_status']=='APPROVED' and not batch['discarded_at'],

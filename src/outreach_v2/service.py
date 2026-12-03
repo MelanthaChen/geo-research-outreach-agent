@@ -4,7 +4,7 @@ from collections import Counter
 import re
 from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
-from sqlalchemy import select,func,and_,or_,exists,case
+from sqlalchemy import select,func,and_,or_,exists,case,true
 from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
 from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site,is_generic_invitation_template
 from .migrate import dump,parse,sha,unpack
@@ -1073,15 +1073,40 @@ OWNER_BINDINGS={
  'geo-ai-resume.vercel.app':{'recipient':'yuxuan.chen.1031@outlook.com','representative':'yuxuan.chen.1031@outlook.com'},
  'whisker-haven-demo.vercel.app':{'recipient':'yuxaun.chen.1031@outlook.com','representative':'yuxaun.chen.1031@outlook.com'}}
 
-def _batch_selection_query(selection,invitation_template=None):
+def _recipient_review_rows(c,selection,invitation_template):
     if selection.get('all_matching'):
+        clauses=predicates(selection.get('filters') or {})
         ready=invitation_readiness_expression(
             require_personalization=not is_generic_invitation_template(invitation_template))
-        return select(candidates).where(*predicates(selection.get('filters') or {}),ready).order_by(candidates.c.id)
+        # Count the whole selection and fetch only candidates passing the
+        # existing bulk eligibility gate, from the same database snapshot.
+        population=select(func.count().label('matching_total')).select_from(candidates).where(*clauses).subquery()
+        reviewable=select(candidates).where(*clauses,ready).subquery()
+        result=c.execute(select(population.c.matching_total,*reviewable.c).select_from(
+            population.outerjoin(reviewable,true())).order_by(reviewable.c.id)).mappings()
+        selected_total=0
+        rows=[]
+        for record in result:
+            row=dict(record)
+            selected_total=row.pop('matching_total')
+            if row['id'] is not None:
+                rows.append(row)
+        return rows,selected_total
+
     ids=selection.get('ids') or []
     if not ids:raise ValueError('Select at least one company')
     if len(ids)>100000:raise ValueError('Selection too large')
-    return select(candidates).where(candidates.c.id.in_(ids)).order_by(candidates.c.id)
+    rows=c.execute(select(candidates).where(candidates.c.id.in_(ids)).order_by(candidates.c.id)).mappings()
+    return [dict(row) for row in rows],len(ids)
+
+
+def recipient_exclusion_count(excluded):
+    return sum(item.get('count',1) for item in excluded)
+
+
+def _exclusion_summary(count,reason):
+    return {'count':count,'reasons':[reason]}
+
 
 def _generation_lookup(c,rows):
     """Load all invitation eligibility dependencies in bounded set queries."""
@@ -1120,7 +1145,7 @@ def _preview_in_transaction(c,selection,context=None):
         questionnaires.c.version.desc()).limit(1)).mappings().first()
     invitation_template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
         email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-    rows=[dict(r) for r in c.execute(_batch_selection_query(selection,invitation_template)).mappings()]
+    rows,selected_total=_recipient_review_rows(c,selection,invitation_template)
     lookup=_generation_lookup(c,rows)
     requested=list(selection.get('ids') or []) if not selection.get('all_matching') else []
     found={r['id'] for r in rows};excluded=[];eligible_ids=[];seen=set()
@@ -1143,11 +1168,11 @@ def _preview_in_transaction(c,selection,context=None):
             item={'candidate_id':row['id'],'company':row['name'],'reasons':reasons}
             options=authorized_contact_emails(c,row,contact_rows=lookup['contacts_by_candidate'].get(row['id'],[]),
                 suppressed_emails=lookup['suppressed_emails'])
-            details=authorized_contact_options(c,row,contact_rows=lookup['contacts_by_candidate'].get(row['id'],[]),
-                suppressed_emails=lookup['suppressed_emails'])
             if len(options)>1:
                 item['recipient_options']=sorted(options)
-                item['recipient_option_details']=details
+                item['recipient_option_details']=authorized_contact_options(c,row,
+                    contact_rows=lookup['contacts_by_candidate'].get(row['id'],[]),
+                    suppressed_emails=lookup['suppressed_emails'])
             excluded.append(item);continue
         p=parse(row['personalization']);reference='GEO-PREVIEW'
         url=prefilled_form_url(reference,form_url=configured_form,entry_id=reference_entry)
@@ -1164,11 +1189,24 @@ def _preview_in_transaction(c,selection,context=None):
         if context is not None:context.setdefault('eligible',[]).append((row,recipient))
     for ident in requested:
         if ident not in found:excluded.append({'candidate_id':ident,'company':ident,'reasons':['Candidate not found']})
+    if selection.get('all_matching') and selected_total>len(rows):
+        excluded.append(_exclusion_summary(selected_total-len(rows),'Did not pass bulk invitation eligibility checks'))
     selection_core={k:v for k,v in selection.items() if k!='preview_sha256'}
     digest=sha(dump({'selection':selection_core,'eligible_candidate_ids':eligible_ids,'excluded':excluded}))
+    excluded_count=recipient_exclusion_count(excluded)
+    if selection.get('all_matching'):
+        summaries=[item for item in excluded if 'count' in item]
+        details=[item for item in excluded if 'count' not in item]
+        # Prioritize exclusions the operator can resolve with a recipient choice.
+        details.sort(key=lambda item:not item.get('recipient_options'))
+        detail_limit=150
+        excluded=details[:detail_limit]+summaries
+        if len(details)>detail_limit:
+            excluded.append(_exclusion_summary(len(details)-detail_limit,'Additional recipient review exclusions'))
     if context is not None:context.update(rows=rows,lookup=lookup)
-    return {'selected_total':len(requested) if requested else len(rows),'valid_recipient_count':len(eligible_ids),
-        'excluded_count':len(excluded),'excluded':excluded,'preview_sha256':digest}
+    return {'selected_total':selected_total,'valid_recipient_count':len(eligible_ids),
+        'excluded_count':excluded_count,'excluded':excluded,'preview_sha256':digest}
+
 
 def preview_generation(db,selection):
     if not isinstance(selection,dict) or set(selection)-{'ids','filters','all_matching','recipient_choices'}:raise ValueError('Invalid selection')
@@ -1257,9 +1295,9 @@ def generate(db,selection,key):
         c.execute(batches.update().where(batches.c.id==batch_id).values(package=package,excluded=dump(excluded)))
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_RECIPIENT_REVIEW_CONFIRMED',
             detail=dump({'selected_total':review['selected_total'],'valid_recipient_count':len(generated),
-                'generated_count':len(generated),'skipped_count':len(excluded),'failed_count':0,
+                'generated_count':len(generated),'skipped_count':recipient_exclusion_count(excluded),'failed_count':0,
                 'preview_sha256':review['preview_sha256']}),created_at=stamp))
-        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',detail=dump({'count':len(generated),'excluded':len(excluded)}),created_at=stamp))
+        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',detail=dump({'count':len(generated),'excluded':recipient_exclusion_count(excluded)}),created_at=stamp))
         return dict(c.execute(select(batches).where(batches.c.id==batch_id)).mappings().one())
 
 def batch_by_request_key(db,key):

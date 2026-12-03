@@ -330,7 +330,8 @@ def create_app(database=None):
     async def protect(request,call_next):
         path=request.url.path
         started=time.perf_counter()
-        watched=path in {'/api/candidates','/api/admin/contact-readiness','/api/batches/preview'}
+        watched=(path in {'/api/candidates','/api/admin/contact-readiness','/api/batches','/api/batches/preview'}
+            or (path.startswith('/api/batches/') and path.endswith(('/approve','/review'))))
         try:
             if path.startswith('/api/') and path not in {'/api/auth/login','/api/auth/session','/api/internal/worker-tick','/api/internal/invitation-generation-tick','/api/internal/personalization-batch-tick','/api/internal/historical-screening-recovery-tick','/api/admin/invites/accept'}:
                 current=auth.session(db,request.cookies.get(COOKIE))
@@ -717,6 +718,10 @@ def create_app(database=None):
         auth.require_role(request.state.session,'ADMIN','APPROVER')
         body=await request.json();provided=str(body.get('package_sha256') or '')
         if body.get('confirm_reviewed') is not True:raise ValueError('Reviewer must confirm the complete invitation batch was reviewed')
+        actor=request.state.session['email']
+        return await run_in_threadpool(approve_batch_sync,ident,provided,actor)
+
+    def approve_batch_sync(ident,provided,actor):
         from .template import VERSION as DEFAULT_TEMPLATE_VERSION, is_generic_invitation_template, render
         with db.transaction(serialized=True) as c:
             batch=c.execute(select(batches).where(batches.c.id==ident)).mappings().first()
@@ -729,12 +734,12 @@ def create_app(database=None):
                 invitations.c.subject,invitations.c.body,invitations.c.form_url,invitations.c.reference,
                 invitations.c.template_version,invitations.c.sender_name,invitations.c.sender_email,
                 invitations.c.reply_to,invitations.c.researcher_name,invitations.c.university_affiliation,
-                candidate_table.c.personalization_quality_status).select_from(invitations.join(candidate_table,
+                *[column.label('candidate__'+column.name) for column in candidate_table.c]).select_from(invitations.join(candidate_table,
                 candidate_table.c.id==invitations.c.candidate_id)).where(invitations.c.batch_id==ident)).all()
             if not rows:raise ValueError('Empty invitation batch cannot be approved')
             templates={}
             for row in rows:
-                candidate=c.execute(select(candidate_table).where(candidate_table.c.id==row.candidate_id)).mappings().one()
+                candidate={column.name:getattr(row,'candidate__'+column.name) for column in candidate_table.c}
                 personalization=json.loads(row.personalization or '{}')
                 template_version=row.template_version or DEFAULT_TEMPLATE_VERSION
                 if template_version not in templates:
@@ -753,7 +758,7 @@ def create_app(database=None):
                 generic=is_generic_invitation_template(template)
                 if not generic:
                     synthetic=service.validate_invitation_personalization(c,candidate,personalization,row.recipient)
-                    if row.personalization_quality_status!='PASS' and not synthetic:
+                    if candidate.get('personalization_quality_status')!='PASS' and not synthetic:
                         raise ValueError('Every invitation must pass the current personalization quality gate')
                 expected_subject,expected_body=render(row.company_name,row.website,personalization,row.form_url,
                     row.reference,record=candidate,template_config=template,identity={
@@ -761,7 +766,7 @@ def create_app(database=None):
                         'researcher_name':row.researcher_name,'university_affiliation':row.university_affiliation})
                 if row.subject!=expected_subject or row.body!=expected_body:
                     raise ValueError('An invitation no longer matches its saved template and substitutions; refresh the reviewed package before approval')
-            stamp=now();actor=request.state.session['email']
+            stamp=now()
             c.execute(batches.update().where(batches.c.id==ident).values(pilot_review_status='APPROVED',pilot_review_sha256=digest,
                 pilot_reviewed_by=actor,pilot_reviewed_at=stamp))
             c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_BATCH_APPROVED',

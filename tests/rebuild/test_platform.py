@@ -1638,7 +1638,8 @@ def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_s
     assert batch_review.status_code==200 and batch_review.json()['status']=='PENDING_REVIEW'
     batch_approved=reviewer.post(f"/api/batches/{batch['id']}/approve",headers=reviewer_headers,
         json={'package_sha256':batch_review.json()['package_sha256'],'confirm_reviewed':True})
-    assert batch_approved.status_code==200 and batch_approved.json()['sent'] is False
+    assert batch_approved.status_code==200, batch_approved.text
+    assert batch_approved.json()['sent'] is False
     assert reviewer.get(f"/api/batches/{batch['id']}/download").status_code==200
     assert reviewer.get('/api/admin/users').status_code==403
     assert count(db,submissions)==count(db,jobs)==count(db,deliveries)==0
@@ -1834,6 +1835,67 @@ def test_generic_template_approval_does_not_require_obsolete_personalization_qua
     body=client.get(f"/api/invitations/{saved['id']}/content?part=body").json()['content']
     assert body.startswith('Hello Generic Approval Team,')
     assert client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json=payload).status_code==422
+
+
+def _assert_large_invitation_approval_is_batched(db,monkeypatch):
+    from sqlalchemy import event
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Yuxuan Chen')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Northeastern University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','chen.yuxuan9@northeastern.edu')
+    candidate(db,ident='large-approval-candidate',email='review@large-approval.org',
+        website='https://large-approval.org',name='Large Approval',fixture=False,personalization=False)
+    batch=invite(db,['large-approval-candidate'],key='large-approval-fixture-key')
+    with db.transaction() as c:
+        base=dict(c.execute(select(invitations).where(invitations.c.batch_id==batch['id'])).mappings().one())
+        candidate_base=dict(c.execute(select(candidates).where(candidates.c.id=='large-approval-candidate')).mappings().one())
+        rows=[];candidate_rows=[]
+        for index in range(1,2951):
+            suffix=f'{index:04d}';candidate_id=f'large-approval-candidate-{suffix}'
+            company=f'Large Approval {suffix}';website=f'https://large-approval-{suffix}.org'
+            candidate_row=dict(candidate_base);candidate_row.update(id=candidate_id,name=company,website=website,
+                domain=f'large-approval-{suffix}.org',updated_at=now())
+            candidate_rows.append(candidate_row)
+            row=dict(base);row.update(id=f"{base['id']}-{suffix}",candidate_id=candidate_id,
+                recipient=f'review+{suffix}@large-approval.org',website=website,company_name=company,
+                reference=f"{base['reference']}-{suffix}")
+            row['form_url']=base['form_url'].replace(base['reference'],row['reference'])
+            row['body']=base['body'].replace(base['company_name'],company).replace(base['reference'],row['reference'])
+            rows.append(row)
+        c.execute(candidates.insert(),candidate_rows)
+        c.execute(invitations.insert(),rows)
+    client,headers=_invitation_api_client(db,monkeypatch)
+    review=client.get(f"/api/batches/{batch['id']}/review?page=1&page_size=1").json()
+    statements=[]
+    def capture(_conn,_cursor,statement,_parameters,_context,_many):
+        if statement.lstrip().lower().startswith('select'):
+            statements.append(statement.lower())
+    event.listen(db.engine,'before_cursor_execute',capture)
+    try:
+        response=client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json={
+            'package_sha256':review['package_sha256'],'confirm_reviewed':True})
+    finally:
+        event.remove(db.engine,'before_cursor_execute',capture)
+    assert response.status_code==200,response.text
+    candidate_reads=[statement for statement in statements if 'candidates' in statement]
+    assert len(candidate_reads)==1 and 'invitations' in candidate_reads[0]
+    assert len(statements)<10
+    with db.transaction() as c:
+        saved=c.execute(select(batches).where(batches.c.id==batch['id'])).mappings().one()
+        assert saved['pilot_review_status']=='APPROVED'
+        assert saved['pilot_review_sha256']==review['package_sha256']
+        assert saved['pilot_reviewed_by']=='chen.yuxuan9@northeastern.edu'
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==batch['id'],invitations.c.manual_sent_at.is_not(None)))==0
+
+
+def test_large_invitation_approval_uses_batched_candidate_reads(db,monkeypatch):
+    """A large exact-package approval avoids one candidate round trip per invitation."""
+    _assert_large_invitation_approval_is_batched(db,monkeypatch)
+
+
+def test_postgres_large_invitation_approval_uses_batched_candidate_reads(isolated_postgres_db,monkeypatch):
+    """Run the large approval path against the disposable PostgreSQL integration database."""
+    _assert_large_invitation_approval_is_batched(isolated_postgres_db,monkeypatch)
 
 
 def test_invitation_lifecycle_end_to_end_selection_generation_review_export_consent_and_regeneration(db,monkeypatch):

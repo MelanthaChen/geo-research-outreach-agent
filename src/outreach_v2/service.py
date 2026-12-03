@@ -5,7 +5,7 @@ import re
 from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
 from sqlalchemy import select,func,and_,or_,exists,case
-from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items
+from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
 from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site,is_generic_invitation_template
 from .migrate import dump,parse,sha,unpack
 from .owner_test_fixtures import OWNER_TEST_FIXTURES, SYNTHETIC_CLASSIFICATION, synthetic_fixture_copy
@@ -204,6 +204,7 @@ def completed_personalization():
 def contact_readiness_counts(db):
     """Count actual invitation readiness independently from generic-template AI work."""
     with db.transaction() as c:
+        refresh_contact_eligibility_projection(c)
         active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
             email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
             .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
@@ -221,6 +222,76 @@ def contact_readiness_counts(db):
 
 def authorized_email_count():
     return select(func.count(func.distinct(func.lower(contacts.c.email)))).where(invitation_contacts()).correlate(candidates).scalar_subquery()
+
+def has_authorized_email():
+    """Use the maintained contact projection for UI reads, with a live fallback."""
+    cached=exists(select(contact_eligibility_cache.c.candidate_id).where(
+        contact_eligibility_cache.c.candidate_id==candidates.c.id,
+        ~has_confirmed_sent_recipient(contact_eligibility_cache.c.email)).correlate(candidates))
+    initialized=func.coalesce(select(contact_eligibility_state.c.initialized).where(
+        contact_eligibility_state.c.id==1).scalar_subquery(),False)
+    authoritative=exists(select(contacts.c.id).where(
+        contacts.c.candidate_id==candidates.c.id,invitation_contacts(),
+        ~has_confirmed_sent_recipient(contacts.c.email)).correlate(candidates))
+    return case((initialized,cached),else_=authoritative)
+
+def refresh_contact_eligibility_projection(connection):
+    """Atomically refresh contact eligibility invalidations before UI reads."""
+    initialized=connection.execute(select(contact_eligibility_state.c.initialized).where(
+        contact_eligibility_state.c.id==1)).scalar_one_or_none()
+    if not initialized:return False
+    dirty_exists=connection.execute(select(contact_eligibility_dirty.c.candidate_id).limit(1)).first()
+    if not dirty_exists:return True
+    if connection.dialect.name=='postgresql':
+        connection.exec_driver_sql('SELECT pg_advisory_xact_lock(824761936)')
+        # A preceding request may have drained the queue while this request
+        # waited for the refresh lock. Avoid any follow-up work in that case.
+        dirty_exists=connection.execute(select(contact_eligibility_dirty.c.candidate_id).limit(1)).first()
+        if not dirty_exists:return True
+    while True:
+        dirty=connection.execute(select(contact_eligibility_dirty.c.candidate_id).order_by(
+            contact_eligibility_dirty.c.candidate_id).limit(500)).scalars().all()
+        if not dirty:break
+        connection.execute(contact_eligibility_cache.delete().where(
+            contact_eligibility_cache.c.candidate_id.in_(dirty)))
+        eligible=connection.execute(select(contacts.c.candidate_id,func.lower(contacts.c.email)).select_from(
+            contacts.join(candidates,candidates.c.id==contacts.c.candidate_id)).where(
+                invitation_contacts(),candidates.c.id.in_(dirty)).distinct()).all()
+        if eligible:
+            rows=[{'candidate_id':ident,'email':email,'updated_at':now()} for ident,email in eligible]
+            if connection.dialect.name=='postgresql':
+                from sqlalchemy.dialects.postgresql import insert
+            else:
+                from sqlalchemy.dialects.sqlite import insert
+            connection.execute(insert(contact_eligibility_cache).values(rows).on_conflict_do_nothing())
+        connection.execute(contact_eligibility_dirty.delete().where(
+            contact_eligibility_dirty.c.candidate_id.in_(dirty)))
+    return True
+
+def backfill_contact_eligibility_cache(db):
+    """Atomically initialize the projection; used only during startup/recovery."""
+    with db.transaction(serialized=True) as c:
+        if c.dialect.name=='postgresql':c.exec_driver_sql('SELECT pg_advisory_xact_lock(824761936)')
+        initialized=c.execute(select(contact_eligibility_state.c.initialized).where(
+            contact_eligibility_state.c.id==1)).scalar_one_or_none()
+        if initialized:
+            refresh_contact_eligibility_projection(c)
+            return int(c.scalar(select(func.count()).select_from(contact_eligibility_cache)) or 0)
+        ids=c.execute(select(contacts.c.candidate_id,func.lower(contacts.c.email)).select_from(
+            contacts.join(candidates,candidates.c.id==contacts.c.candidate_id)).where(
+                invitation_contacts()).distinct()).all()
+        c.execute(contact_eligibility_cache.delete())
+        for offset in range(0,len(ids),1000):
+            rows=[{'candidate_id':ident,'email':email,'updated_at':now()} for ident,email in ids[offset:offset+1000]]
+            if c.dialect.name=='postgresql':
+                from sqlalchemy.dialects.postgresql import insert
+            else:
+                from sqlalchemy.dialects.sqlite import insert
+            c.execute(insert(contact_eligibility_cache).values(rows).on_conflict_do_nothing())
+        c.execute(contact_eligibility_dirty.delete())
+        c.execute(contact_eligibility_state.update().where(contact_eligibility_state.c.id==1).values(
+            initialized=True,updated_at=now()))
+        return len(ids)
 
 def has_invitation():
     return exists(select(invitations.c.id).where(invitations.c.candidate_id==candidates.c.id))
@@ -271,9 +342,7 @@ def invitation_readiness_expression(*,require_personalization=True):
         candidates.c.qualification.is_(None),~candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED'])]
     if require_personalization:
         blocked.append(candidates.c.personalization_quality_status=='FAIL')
-    available_email_count=select(func.count(func.distinct(func.lower(contacts.c.email)))).where(
-        invitation_contacts(),~has_confirmed_sent_recipient(contacts.c.email)).correlate(candidates).scalar_subquery()
-    conditions=[~has_confirmed_sent_invitation(),~or_(*blocked),available_email_count>0]
+    conditions=[~has_confirmed_sent_invitation(),~or_(*blocked),has_authorized_email()]
     if require_personalization:conditions.append(completed_personalization())
     return and_(*conditions)
 
@@ -393,7 +462,7 @@ def primary_status_expression():
         (accepted,'ACCEPTED'),
         (declined,'REJECTED'),
         (genuinely_sent,'INVITED'),
-        (authorized_email_count()==0,'NO_CONTACT'),
+        (~has_authorized_email(),'NO_CONTACT'),
         else_='PENDING')
 
 STATUS_LABELS={
@@ -483,6 +552,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
         except (ValueError,TypeError,UnicodeDecodeError,json.JSONDecodeError,binascii.Error) as exc:
             raise ValueError('Invalid candidate pagination cursor') from exc
     with db.transaction() as c:
+        refresh_contact_eligibility_projection(c)
         active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
             email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
             .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
@@ -567,6 +637,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
 
 def detail(db,ident):
     with db.transaction() as c:
+        refresh_contact_eligibility_projection(c)
         row=c.execute(select(candidates).where(candidates.c.id==ident)).mappings().first()
         if not row:raise LookupError('Candidate not found')
         row=dict(row);row['personalization']=parse(row['personalization'])
@@ -1002,9 +1073,11 @@ OWNER_BINDINGS={
  'geo-ai-resume.vercel.app':{'recipient':'yuxuan.chen.1031@outlook.com','representative':'yuxuan.chen.1031@outlook.com'},
  'whisker-haven-demo.vercel.app':{'recipient':'yuxaun.chen.1031@outlook.com','representative':'yuxaun.chen.1031@outlook.com'}}
 
-def _batch_selection_query(selection):
+def _batch_selection_query(selection,invitation_template=None):
     if selection.get('all_matching'):
-        return select(candidates).where(*predicates(selection.get('filters') or {})).order_by(candidates.c.id)
+        ready=invitation_readiness_expression(
+            require_personalization=not is_generic_invitation_template(invitation_template))
+        return select(candidates).where(*predicates(selection.get('filters') or {}),ready).order_by(candidates.c.id)
     ids=selection.get('ids') or []
     if not ids:raise ValueError('Select at least one company')
     if len(ids)>100000:raise ValueError('Selection too large')
@@ -1042,13 +1115,15 @@ def _generation_lookup(c,rows):
         'suppressed_emails':suppressed_emails}
 
 def _preview_in_transaction(c,selection,context=None):
-    rows=[dict(r) for r in c.execute(_batch_selection_query(selection)).mappings()]
+    refresh_contact_eligibility_projection(c)
+    questionnaire=c.execute(select(questionnaires).where(questionnaires.c.active.is_(True)).order_by(
+        questionnaires.c.version.desc()).limit(1)).mappings().first()
+    invitation_template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
+        email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+    rows=[dict(r) for r in c.execute(_batch_selection_query(selection,invitation_template)).mappings()]
     lookup=_generation_lookup(c,rows)
     requested=list(selection.get('ids') or []) if not selection.get('all_matching') else []
     found={r['id'] for r in rows};excluded=[];eligible_ids=[];seen=set()
-    questionnaire=c.execute(select(questionnaires).where(questionnaires.c.active.is_(True)).order_by(questionnaires.c.version.desc()).limit(1)).mappings().first()
-    invitation_template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
-        email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
     if context is not None:
         # Reuse the exact config rows read for this reviewed preview rather
         # than issuing duplicate active-template/questionnaire lookups.
@@ -1196,6 +1271,7 @@ def batch_by_request_key(db,key):
 
 def dashboard(db):
     with db.transaction() as c:
+        refresh_contact_eligibility_projection(c)
         run=c.execute(select(worker_runs).order_by(worker_runs.c.started_at.desc()).limit(1)).mappings().first()
         active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
             email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))

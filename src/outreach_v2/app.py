@@ -288,6 +288,8 @@ def create_app(database=None):
     async def lifespan(app):
         app.state.invitation_generation_runner_status='DISABLED'
         app.state.invitation_generation_runner_task=None
+        app.state.contact_discovery_runner_status='DISABLED'
+        app.state.contact_discovery_runner_task=None
         from .invitation_generation_runner import enabled,interval_seconds,poll_loop
         if enabled() and not db.postgres:
             app.state.invitation_generation_runner_status='UNAVAILABLE_DATABASE_LOCKING'
@@ -299,15 +301,27 @@ def create_app(database=None):
                 app.state.invitation_generation_runner_task=asyncio.create_task(
                     poll_loop(db,stop,interval=interval))
                 app.state.invitation_generation_runner_status='RUNNING'
+        from . import contact_discovery
+        if contact_discovery.enabled() and not db.postgres:
+            app.state.contact_discovery_runner_status='UNAVAILABLE_DATABASE_LOCKING'
+        elif contact_discovery.enabled():
+            try:contact_interval=int(os.environ.get('OUTREACH_CONTACT_DISCOVERY_POLL_SECONDS','15'))
+            except (ValueError,TypeError):contact_interval=0
+            if not 5<=contact_interval<=60:app.state.contact_discovery_runner_status='INVALID_CONFIGURATION'
+            else:
+                app.state.contact_discovery_runner_stop=asyncio.Event()
+                app.state.contact_discovery_runner_task=asyncio.create_task(
+                    contact_discovery.poll_loop(db,app.state.contact_discovery_runner_stop,interval=contact_interval))
+                app.state.contact_discovery_runner_status='RUNNING'
         try:yield
         finally:
-            stop=getattr(app.state,'invitation_generation_runner_stop',None)
-            task=app.state.invitation_generation_runner_task
-            if stop is not None:stop.set()
-            if task is not None:
-                task.cancel()
-                try:await task
-                except asyncio.CancelledError:pass
+            for prefix in ('invitation_generation_runner','contact_discovery_runner'):
+                stop=getattr(app.state,f'{prefix}_stop',None);task=getattr(app.state,f'{prefix}_task',None)
+                if stop is not None:stop.set()
+                if task is not None:
+                    task.cancel()
+                    try:await task
+                    except asyncio.CancelledError:pass
     app=FastAPI(title='GEO Research Outreach',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
     app.state.db=db
     secure=os.environ.get('OUTREACH_COOKIE_SECURE','true').lower()!='false'
@@ -406,6 +420,50 @@ def create_app(database=None):
             raise ValueError('Only a bounded recovery limit may be provided')
         from .service import recover_saved_first_party_contacts
         return recover_saved_first_party_contacts(db,int(body.get('limit',25)))
+    @app.get('/api/admin/contact-discovery')
+    def contact_discovery_overview(request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        from . import contact_discovery
+        result=contact_discovery.preview(db)
+        result['runner_status']=getattr(request.app.state,'contact_discovery_runner_status','DISABLED')
+        result['campaigns']=contact_discovery.list_campaigns(db,limit=20)['rows']
+        return result
+    @app.post('/api/admin/contact-discovery/campaigns')
+    async def start_contact_discovery(request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        body=await request.json()
+        if not isinstance(body,dict) or set(body)!={'scope','candidate_limit','concurrency','domain_delay_seconds'}:
+            raise ValueError('Provide scope, candidate_limit, concurrency, and domain_delay_seconds')
+        from . import contact_discovery
+        return contact_discovery.start_campaign(db,scope=body['scope'],candidate_limit=body['candidate_limit'],
+            concurrency=body['concurrency'],domain_delay_seconds=body['domain_delay_seconds'],
+            actor=request.state.session['email'])
+    @app.get('/api/admin/contact-discovery/campaigns/{ident}')
+    def contact_discovery_campaign(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        from . import contact_discovery
+        return contact_discovery.campaign_status(db,ident)
+    @app.get('/api/admin/contact-discovery/campaigns/{ident}/items')
+    def contact_discovery_campaign_items(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        from . import contact_discovery
+        params=request.query_params
+        return contact_discovery.campaign_items(db,ident,page=int(params.get('page',1)),
+            page_size=int(params.get('page_size',50)),status=params.get('status'),finding_status=params.get('finding_status'))
+    async def contact_discovery_action(ident,request,action):
+        auth.require_role(request.state.session,'ADMIN')
+        body=await request.json()
+        if body not in ({},None):raise ValueError('This action accepts an empty JSON object')
+        from . import contact_discovery
+        operation={'pause':contact_discovery.pause_campaign,'resume':contact_discovery.resume_campaign,
+            'cancel':contact_discovery.cancel_campaign}[action]
+        return operation(db,ident,request.state.session['email'])
+    @app.post('/api/admin/contact-discovery/campaigns/{ident}/pause')
+    async def pause_contact_discovery(ident:str,request:Request):return await contact_discovery_action(ident,request,'pause')
+    @app.post('/api/admin/contact-discovery/campaigns/{ident}/resume')
+    async def resume_contact_discovery(ident:str,request:Request):return await contact_discovery_action(ident,request,'resume')
+    @app.post('/api/admin/contact-discovery/campaigns/{ident}/cancel')
+    async def cancel_contact_discovery(ident:str,request:Request):return await contact_discovery_action(ident,request,'cancel')
     @app.post('/api/batches/preview')
     async def preview_invitation_batch(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')

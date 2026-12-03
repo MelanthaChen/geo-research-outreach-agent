@@ -42,7 +42,9 @@ def public_url(url):
         raise ValueError('Website resolves to a non-public address')
 
 
-def fetch_page(url):
+def fetch_page(url, *, request_observer=None, max_redirects=MAX_REDIRECTS_PER_PAGE):
+    if not isinstance(max_redirects,int) or not 0<=max_redirects<=MAX_REDIRECTS_PER_PAGE:
+        raise ValueError('Invalid page redirect bound')
     with httpx.Client(timeout=5, follow_redirects=False, trust_env=False,
                        headers={'User-Agent': 'GEOResearchOutreach/2.0 (bounded invitation evidence)'}) as client:
         from urllib.robotparser import RobotFileParser
@@ -52,15 +54,16 @@ def fetch_page(url):
             origin = f'{parsed.scheme}://{parsed.netloc}'
             robots_url = origin + '/robots.txt'
             visited_robots = set()
-            for redirect_count in range(MAX_REDIRECTS_PER_PAGE + 1):
+            for redirect_count in range(max_redirects + 1):
                 if robots_url in visited_robots:
                     raise ValueError('Website robots redirect loop detected')
                 visited_robots.add(robots_url)
                 public_url(robots_url)
+                if request_observer:request_observer(robots_url)
                 robots = client.get(robots_url)
                 if robots.is_redirect:
                     location = robots.headers.get('location')
-                    if not location or redirect_count == MAX_REDIRECTS_PER_PAGE:
+                    if not location or redirect_count == max_redirects:
                         raise ValueError('Website robots policy could not be checked')
                     robots_url = urljoin(robots_url, location)
                     public_url(robots_url)
@@ -78,7 +81,7 @@ def fetch_page(url):
                 raise ValueError('Website robots policy could not be checked')
         target = url
         visited = set()
-        for hop in range(MAX_REDIRECTS_PER_PAGE + 1):
+        for hop in range(max_redirects + 1):
             if target in visited:
                 raise ValueError('Website redirect loop detected')
             visited.add(target)
@@ -86,13 +89,14 @@ def fetch_page(url):
                 raise ValueError('Redirect leaves the verified website')
             robots_allows(target)
             public_url(target)
+            if request_observer:request_observer(target)
             with client.stream('GET', target) as response:
                 if response.is_redirect:
                     new = urljoin(target, response.headers.get('location', ''))
                     if not same_site(url, new):
                         raise ValueError('Redirect leaves the verified website')
                     public_url(new)
-                    if hop == MAX_REDIRECTS_PER_PAGE:
+                    if hop == max_redirects:
                         raise ValueError('Website redirect limit exceeded')
                     target = new
                     continue

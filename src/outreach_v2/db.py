@@ -172,6 +172,33 @@ invitation_generation_items = table('invitation_generation_items', col('id', Str
     col('status', String, nullable=False), col('invitation_id'), col('error'), col('created_at', nullable=False),
     UniqueConstraint('batch_id', 'ordinal', name='uq_invitation_generation_ordinal'),
     UniqueConstraint('batch_id', 'candidate_id', name='uq_invitation_generation_candidate'))
+contact_discovery_campaigns = table('contact_discovery_campaigns', col('id', String, primary_key=True),
+    col('scope', String, nullable=False), col('status', String, nullable=False),
+    col('candidate_limit', Integer, nullable=False), col('concurrency', Integer, nullable=False),
+    col('domain_delay_seconds', Integer, nullable=False), col('retry_limit', Integer, nullable=False, default=3),
+    col('created_by', String, nullable=False), col('created_at', nullable=False), col('started_at'),
+    col('updated_at', nullable=False), col('last_checkpoint_at'), col('completed_at'), col('error'))
+contact_discovery_items = table('contact_discovery_items', col('id', String, primary_key=True),
+    Column('campaign_id', String, ForeignKey(f'{SCHEMA}.contact_discovery_campaigns.id'), nullable=False, index=True),
+    Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), nullable=False, index=True),
+    col('ordinal', Integer, nullable=False), col('status', String, nullable=False),
+    col('attempts', Integer, nullable=False, default=0), col('next_attempt_at'), col('lease_token'), col('lease_until'),
+    col('last_attempt_at'), col('updated_at', nullable=False), col('error_code'), col('error_detail'), col('request_count', Integer, nullable=False, default=0),
+    UniqueConstraint('campaign_id', 'candidate_id', name='uq_contact_discovery_campaign_candidate'),
+    UniqueConstraint('campaign_id', 'ordinal', name='uq_contact_discovery_campaign_ordinal'))
+contact_discovery_findings = table('contact_discovery_findings', col('id', String, primary_key=True),
+    Column('campaign_id', String, ForeignKey(f'{SCHEMA}.contact_discovery_campaigns.id'), nullable=False, index=True),
+    Column('item_id', String, ForeignKey(f'{SCHEMA}.contact_discovery_items.id'), nullable=False, index=True),
+    Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), nullable=False, index=True),
+    col('email', String, nullable=False), col('source_url', Text, nullable=False), col('source_domain', String, nullable=False),
+    col('evidence', Text, nullable=False), col('context', Text), col('extraction_method', String, nullable=False),
+    col('source_checksum', String),
+    col('purpose_classification', String, nullable=False), col('contact_kind', String, nullable=False),
+    col('discovered_at', nullable=False), col('verification_result', String, nullable=False), col('rejection_reason'),
+    col('review_status', String, nullable=False), col('contact_id', String),
+    UniqueConstraint('campaign_id', 'candidate_id', 'email', 'source_url', name='uq_contact_discovery_finding_source'))
+contact_discovery_domains = table('contact_discovery_domains', col('domain', String, primary_key=True),
+    col('last_request_at'), col('cooldown_until'), col('updated_at', nullable=False))
 Index('candidate_filter', candidates.c.kind, candidates.c.website_status, candidates.c.qualification)
 
 MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
@@ -227,7 +254,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
 }), (18, 'professor-research-invitation-template', {}),
     (19, 'activate-professor-template-over-known-legacy-copy', {}),
     (20, 'remove-label-from-active-professor-template', {}),
-    (21, 'generic-company-greeting-invitation-template', {})]
+    (21, 'generic-company-greeting-invitation-template', {}),
+    (22, 'durable-contact-discovery-campaigns-and-findings', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -559,6 +587,19 @@ class Database:
             finally:
                 if acquired:
                     c.execute(text('SELECT pg_advisory_unlock(824761933)'))
+                    c.commit()
+    @contextmanager
+    def contact_discovery_lock(self):
+        """Serialize campaign polling across Web Service instances."""
+        if not self.postgres:
+            yield False
+            return
+        with self.engine.connect() as c:
+            acquired=bool(c.scalar(text('SELECT pg_try_advisory_lock(824761934)')))
+            try:yield acquired
+            finally:
+                if acquired:
+                    c.execute(text('SELECT pg_advisory_unlock(824761934)'))
                     c.commit()
     @contextmanager
     def personalization_batch_lock(self):

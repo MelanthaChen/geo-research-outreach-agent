@@ -24,6 +24,10 @@ services:
         sync: false
       - key: OUTREACH_AI_PERSONALIZATION_ENABLED
         value: "false"
+      - key: OUTREACH_CONTACT_DISCOVERY_ENABLED
+        value: "false"
+      - key: OUTREACH_CONTACT_DISCOVERY_BROWSER_ENABLED
+        value: "false"
       - key: OUTREACH_AI_PERSONALIZATION_MODEL
         value: "gpt-5.4-mini-2026-03-17"
       - key: OUTREACH_AI_PERSONALIZATION_MAX_CANDIDATES_PER_RUN

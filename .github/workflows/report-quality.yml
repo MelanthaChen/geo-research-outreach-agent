@@ -64,7 +64,7 @@ jobs:
           python-version: '3.12'
       - name: Install lightweight frontend test dependency
         if: steps.changed.outputs.frontend == 'true'
-        run: python -m pip install pytest
+        run: python -m pip install pytest 'SQLAlchemy>=2,<3'
       - name: Validate Outreach frontend
         if: steps.changed.outputs.frontend == 'true'
         run: |

@@ -6,7 +6,7 @@ from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
 from sqlalchemy import select,func,and_,or_,exists,case
 from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items
-from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site
+from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site,is_generic_invitation_template
 from .migrate import dump,parse,sha,unpack
 from .owner_test_fixtures import OWNER_TEST_FIXTURES, SYNTHETIC_CLASSIFICATION, synthetic_fixture_copy
 from .contact_purpose import (GENERAL_LABEL, SPECIFIC_LABEL, UNCLASSIFIED_LABEL,
@@ -202,16 +202,19 @@ def completed_personalization():
         candidates.c.personalization_version>0,candidates.c.fixture.is_(False))
 
 def contact_readiness_counts(db):
-    """Compact evidence-based readiness counts for completed real businesses."""
-    scope=and_(candidates.c.kind.in_(['company','hotel']),candidates.c.fixture.is_(False),
-        candidates.c.website_status=='VERIFIED',candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
-        candidates.c.suppressed.is_(False),candidates.c.personalization_quality_status=='PASS',
-        candidates.c.personalization_analysis_version=='semantic-openai-v1',candidates.c.personalization_version>0)
-    eligible_contact=exists(select(contacts.c.id).where(invitation_contacts()))
+    """Count actual invitation readiness independently from generic-template AI work."""
     with db.transaction() as c:
+        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
+            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
+            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+        readiness=invitation_readiness_expression(
+            require_personalization=not is_generic_invitation_template(active_template))
+        scope=and_(candidates.c.kind.in_(['company','hotel']),candidates.c.fixture.is_(False),
+            candidates.c.website_status=='VERIFIED',candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
+            candidates.c.suppressed.is_(False))
         total=c.scalar(select(func.count()).select_from(candidates).where(scope)) or 0
-        eligible=c.scalar(select(func.count()).select_from(candidates).where(scope,eligible_contact)) or 0
-    return {'scope':'COMPLETED_SEMANTIC_PASS_REAL_QUALIFIED_COMPANIES_AND_HOTELS',
+        eligible=c.scalar(select(func.count()).select_from(candidates).where(scope,readiness)) or 0
+    return {'scope':'CURRENT_QUALIFIED_REAL_COMPANIES_AND_HOTELS',
         'scope_count':int(total),
         'eligible_for_invitation_drafting':int(eligible),
         'no_eligible_contact':max(0,int(total-eligible))}
@@ -261,15 +264,18 @@ def explicit_declined_consent(invitation=invitations):
         or_(submissions.c.interest=='NO',submissions.c.authorization=='NO'),
         invitation.c.consent_status=='DECLINED'))
 
-def invitation_readiness_expression():
+def invitation_readiness_expression(*,require_personalization=True):
     """Existing invitation eligibility, retained independently of participation."""
-    blocked=or_(candidates.c.suppressed.is_(True),candidates.c.fixture.is_(True),
+    blocked=[candidates.c.suppressed.is_(True),candidates.c.fixture.is_(True),
         candidates.c.website_status.is_distinct_from('VERIFIED'),
-        candidates.c.qualification.is_(None),~candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
-        candidates.c.personalization_quality_status=='FAIL')
+        candidates.c.qualification.is_(None),~candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED'])]
+    if require_personalization:
+        blocked.append(candidates.c.personalization_quality_status=='FAIL')
     available_email_count=select(func.count(func.distinct(func.lower(contacts.c.email)))).where(
         invitation_contacts(),~has_confirmed_sent_recipient(contacts.c.email)).correlate(candidates).scalar_subquery()
-    return and_(~has_confirmed_sent_invitation(),~blocked,completed_personalization(),available_email_count>0)
+    conditions=[~has_confirmed_sent_invitation(),~or_(*blocked),available_email_count>0]
+    if require_personalization:conditions.append(completed_personalization())
+    return and_(*conditions)
 
 INVITATION_STATES={
     'INVITATION_DRAFT':'Draft Generated',
@@ -472,6 +478,10 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
         except (ValueError,TypeError,UnicodeDecodeError,json.JSONDecodeError,binascii.Error) as exc:
             raise ValueError('Invalid candidate pagination cursor') from exc
     with db.transaction() as c:
+        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
+            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
+            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+        require_personalization=not is_generic_invitation_template(active_template)
         status=primary_status_expression()
         grouped=c.execute(select(status.label('status'),func.count().label('count'))
             .select_from(candidates).where(*clauses).group_by(status)).all()
@@ -479,7 +489,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
         for item in grouped:
             if item.status in status_counts:status_counts[item.status]=item.count
         total=sum(status_counts.values())
-        ready_expr=invitation_readiness_expression()
+        ready_expr=invitation_readiness_expression(require_personalization=require_personalization)
         eligible=c.scalar(select(func.count()).select_from(candidates).where(*clauses,ready_expr)) or 0
         completed_count=c.scalar(select(func.count()).select_from(candidates).where(completed_personalization()))
         projected=[column for column in candidates.c if column.name!='personalization']
@@ -559,7 +569,11 @@ def detail(db,ident):
         row['primary_status']=c.scalar(select(primary_status_expression()).where(candidates.c.id==ident))
         row['status_label']=STATUS_LABELS[row['primary_status']]
         row['status_reason']=status_reason(row,row['primary_status'])
-        row['eligible']=bool(c.scalar(select(invitation_readiness_expression()).where(candidates.c.id==ident)))
+        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
+            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
+            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+        row['eligible']=bool(c.scalar(select(invitation_readiness_expression(
+            require_personalization=not is_generic_invitation_template(active_template))).where(candidates.c.id==ident)))
         row['invitation_readiness']='READY' if row['eligible'] else 'NOT_READY'
         row.update(contact_readiness(c,row))
         invitation=c.execute(select(invitations.c.id,invitations.c.reference,invitations.c.consent_status)
@@ -856,23 +870,26 @@ def contact_readiness(c,row,*,contact_rows=None,suppressed_emails=None):
     if len(emails)>1:return {'contact_readiness':'MANUAL_RECIPIENT_SELECTION','contact_readiness_reason':'Multiple authorized first-party contacts; choose a recipient for this invitation.'}
     return {'contact_readiness':'READY','contact_readiness_reason':'An exact, valid, purpose-appropriate address is supported by the official website.'}
 
-def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
+def eligible_recipient(c,row,recipient_choice=None,*,lookup=None,invitation_template=None):
     reasons=[]
     personalization=parse(row['personalization'])
     synthetic_fixture=synthetic_fixture_copy(row,personalization)
-    if not synthetic_fixture and (row.get('personalization_analysis_version')!='semantic-openai-v1' or int(row.get('personalization_version') or 0)<1):
-        reasons.append('Personalization is legacy, missing, or outdated; current semantic version required')
+    generic_template=is_generic_invitation_template(invitation_template)
+    if not generic_template:
+        if not synthetic_fixture and (row.get('personalization_analysis_version')!='semantic-openai-v1' or int(row.get('personalization_version') or 0)<1):
+            reasons.append('Personalization is legacy, missing, or outdated; current semantic version required')
     if row['suppressed']:reasons.append('Candidate suppressed or withdrawn')
     if row['website_status']!='VERIFIED':reasons.append('Official website not verified')
     if row['qualification'] not in {'ELIGIBLE','QUALIFIED'}:reasons.append('Candidate not qualified')
     has_prior=(row['id'] in lookup['confirmed_sent_candidate_ids'] if lookup is not None else
         bool(c.scalar(select(has_confirmed_sent_invitation(row['id'])))))
     if has_prior:reasons.append('A confirmed invitation was already sent to this company')
-    try:validate(personalization,row['website'],record=row)
-    except ValueError as e:reasons.append(str(e))
-    if not synthetic_fixture and row.get('personalization_quality_status')!='PASS':
-        reasons.append('Personalization quality is '+str(row.get('personalization_quality_status') or 'UNVERIFIED')+
-                       (': '+str(row.get('personalization_quality_errors') or 'quality audit required') if row.get('personalization_quality_errors') else ''))
+    if not generic_template:
+        try:validate(personalization,row['website'],record=row)
+        except ValueError as e:reasons.append(str(e))
+        if not synthetic_fixture and row.get('personalization_quality_status')!='PASS':
+            reasons.append('Personalization quality is '+str(row.get('personalization_quality_status') or 'UNVERIFIED')+
+                           (': '+str(row.get('personalization_quality_errors') or 'quality audit required') if row.get('personalization_quality_errors') else ''))
     saved_contacts=(lookup['contacts_by_candidate'].get(row['id'],[]) if lookup is not None else None)
     emails=authorized_contact_emails(c,row,contact_rows=saved_contacts,
         suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None)
@@ -1038,7 +1055,7 @@ def _preview_in_transaction(c,selection,context=None):
     from .template import host
     for row in rows:
         choice=(selection.get('recipient_choices') or {}).get(row['id'])
-        recipient,reasons=eligible_recipient(c,row,choice,lookup=lookup)
+        recipient,reasons=eligible_recipient(c,row,choice,lookup=lookup,invitation_template=invitation_template)
         if recipient in seen:reasons.append('Duplicate recipient within batch')
         if recipient and recipient.casefold() in lookup['confirmed_sent_recipients']:
             reasons.append('This recipient already has a confirmed sent invitation')
@@ -1175,6 +1192,10 @@ def batch_by_request_key(db,key):
 def dashboard(db):
     with db.transaction() as c:
         run=c.execute(select(worker_runs).order_by(worker_runs.c.started_at.desc()).limit(1)).mappings().first()
+        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
+            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
+            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+        require_personalization=not is_generic_invitation_template(active_template)
         invitation_counts={key:0 for key in INVITATION_STATES}
         for row in c.execute(select(invitation_state_expression().label('state'),func.count().label('count'))
                 .select_from(invitations.join(batches,invitations.c.batch_id==batches.c.id))
@@ -1184,7 +1205,8 @@ def dashboard(db):
             .where(invitation_generation_batches.c.status.in_(['FAILED','BLOCKED']))) or 0
         return {'companies':c.scalar(select(func.count()).select_from(candidates).where(candidates.c.kind=='company')),
                 'hotels':c.scalar(select(func.count()).select_from(candidates).where(candidates.c.kind=='hotel')),
-                'ready_to_invite':c.scalar(select(func.count()).select_from(candidates).where(invitation_readiness_expression())),
+                'ready_to_invite':c.scalar(select(func.count()).select_from(candidates).where(
+                    invitation_readiness_expression(require_personalization=require_personalization))),
                 'completed_personalization':c.scalar(select(func.count()).select_from(candidates).where(completed_personalization())),
                 'invitations_draft_generated':invitation_counts['INVITATION_DRAFT'],
                 'invitations_pending_review':invitation_counts['INVITATION_PENDING_REVIEW'],

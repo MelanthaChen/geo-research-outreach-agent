@@ -936,7 +936,7 @@ def create_app(database=None):
                 continue
             personalization=candidate.get('personalization') or {}
             samples.append({'candidate_id':ident,'sample_name':candidate['name'],
-                'recipient':saved['recipient'],'recipient_name':personalization.get('recipient_name'),
+                'recipient':saved['recipient'],
                 'company_name':saved['company_name'],'website':saved['website'],
                 'reference':saved['reference'],'form_url':saved['form_url']})
         return {'samples':samples,'selected_sample_id':samples[0]['candidate_id'] if samples else None}
@@ -1033,7 +1033,7 @@ def create_app(database=None):
             personalization=candidate.get('personalization') or {}
             recipient_copy=personalization.get('recipient_copy') or {}
             sample={'candidate_id':str(body['sample_id']),'sample_name':candidate['name'],
-                'recipient':saved['recipient'],'recipient_name':personalization.get('recipient_name'),
+                'recipient':saved['recipient'],
                 'company_name':saved['company_name'],'website':saved['website'],
                 'reference':saved['reference'],'form_url':saved['form_url'],
                 'personalization':personalization,'recipient_copy':recipient_copy}
@@ -1059,7 +1059,7 @@ def create_app(database=None):
             recipient_name=(sample or {}).get('recipient_name') if sample else body.get('recipient_name')
             personalization=(sample or {}).get('personalization') or {}
             recipient_copy=(sample or {}).get('recipient_copy') or {}
-            values={'label':'','recipient_name':str(recipient_name or ('Business representative' if sample else 'Alex Morgan')),
+            values={'label':'',
                 'company_name':company,'website':str((sample or {}).get('website') or body.get('website') or 'https://example.invalid'),
                 'business_summary':str(recipient_copy.get('business_summary') or body.get('business_summary') or '[Not available in sample record]' if sample else body.get('business_summary') or '[Business summary placeholder]'),
                 'distinctive_detail':str(recipient_copy.get('distinctive_detail') or body.get('distinctive_detail') or '[Not available in sample record]' if sample else body.get('distinctive_detail') or '[Distinctive detail placeholder]'),
@@ -1067,6 +1067,9 @@ def create_app(database=None):
                 'observation':'','form_url':form_url,'reference':(sample or {}).get('reference') or 'PREVIEW-NOT-SENDABLE',
                 'researcher_name':researcher_name,'university_affiliation':affiliation,
                 'reply_to':reply_to,'sender_name':sender_name}
+            if 'recipient_name' in re.findall(r'\{\{([a-z][a-z0-9_]*)\}\}',subject_template+'\n'+body_template):
+                values['recipient_name']=str((personalization.get('recipient_name') if sample else None)
+                    or recipient_name or ('Business representative' if sample else 'Alex Morgan'))
             from .template import validate_invitation_template
             validate_invitation_template(subject_template,body_template,sender=sender,
                 # The validator requires a non-empty identity field even when
@@ -1084,12 +1087,14 @@ def create_app(database=None):
             from .template import validate_report_template
             validate_report_template(subject_template,body_template,sender=template['sender'] or '',
                 reply_to=template['reply_to'] or '',sender_name=template.get('sender_name') or '')
+        rendered_sample=({'candidate_id':sample['candidate_id'],'sample_name':sample['sample_name'],
+            'recipient':sample['recipient'],'company_name':sample['company_name'],'form_url':sample['form_url'],
+            'reference':sample['reference']} if sample else None)
+        if sample and 'recipient_name' in re.findall(r'\{\{([a-z][a-z0-9_]*)\}\}',subject_template+'\n'+body_template):
+            rendered_sample['recipient_name']=personalization.get('recipient_name')
         return {'id':ident,'version':template['version'],'kind':template['template_kind'],'status':'REVIEW_PREVIEW_NOT_SENT',
             'subject':render_template(subject_template,values),'body':render_template(body_template,values),
-            'sample':({'candidate_id':sample['candidate_id'],'sample_name':sample['sample_name'],
-                'recipient':sample['recipient'],'recipient_name':sample['recipient_name'],
-                'company_name':sample['company_name'],'form_url':sample['form_url'],
-                'reference':sample['reference']} if sample else None),
+            'sample':rendered_sample,
             'sender':sender if template['template_kind']=='INVITATION' else template['sender'],
             'sender_name':values.get('sender_name') if template['template_kind']=='INVITATION' else template.get('sender_name'),
             'reply_to':values.get('reply_to') if template['template_kind']=='INVITATION' else template['reply_to'],

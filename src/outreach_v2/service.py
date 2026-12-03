@@ -342,16 +342,21 @@ def _invitation_state_from_records(invitation,batch,*,provider_confirmed=False,m
 def invitation_state_rows_query(batch_id=None):
     """Return one normalized state per invitation for portable aggregation.
 
-    The state expression contains correlated EXISTS predicates and bound CASE
-    values. Grouping by that expression makes PostgreSQL receive different
-    bind parameters in SELECT and GROUP BY, so the expressions are not
-    structurally identical. Aggregate the returned state strings in Python.
+    Keep the bound CASE expression in this inner query. PostgreSQL may reject
+    grouping the repeated CASE directly because its SELECT and GROUP BY bind
+    parameters are distinct. Aggregate by the selected state column outside.
     """
     query=select(invitation_state_expression().label('state')).select_from(
         invitations.join(batches,invitations.c.batch_id==batches.c.id))
     if batch_id is not None:
         query=query.where(invitations.c.batch_id==batch_id)
     return query
+
+def invitation_state_counts_query(batch_id=None):
+    """Count lifecycle states by the inner query's selected state column."""
+    states=invitation_state_rows_query(batch_id).subquery()
+    return select(states.c.state,func.count().label('count')).where(
+        states.c.state.is_not(None)).group_by(states.c.state)
 
 def invitation_state_counts(connection,batch_id=None):
     return Counter(state for state in connection.execute(
@@ -1197,9 +1202,7 @@ def dashboard(db):
             .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
         require_personalization=not is_generic_invitation_template(active_template)
         invitation_counts={key:0 for key in INVITATION_STATES}
-        for row in c.execute(select(invitation_state_expression().label('state'),func.count().label('count'))
-                .select_from(invitations.join(batches,invitations.c.batch_id==batches.c.id))
-                .group_by(invitation_state_expression())).all():
+        for row in c.execute(invitation_state_counts_query()).all():
             if row.state in invitation_counts:invitation_counts[row.state]=row.count
         failed_batches=c.scalar(select(func.count()).select_from(invitation_generation_batches)
             .where(invitation_generation_batches.c.status.in_(['FAILED','BLOCKED']))) or 0

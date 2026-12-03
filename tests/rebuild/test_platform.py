@@ -331,6 +331,23 @@ def test_generic_invitation_is_independent_of_personalization_completion(db):
     assert before==after
     assert count(db,invitations)==1 and count(db,batches)==1
 
+def test_dashboard_generic_readiness_count_does_not_require_personalization(db,monkeypatch):
+    from outreach_v2.service import invitation_readiness_expression
+    candidate(db,ident='dashboard-generic-ready',personalization=False)
+    candidate(db,ident='dashboard-generic-already-drafted')
+    invite(db,['dashboard-generic-already-drafted'],key='dashboard-generic-existing-draft')
+    with db.transaction() as c:
+        generic_count=c.scalar(select(func.count()).select_from(candidates).where(
+            invitation_readiness_expression(require_personalization=False)))
+        personalized_count=c.scalar(select(func.count()).select_from(candidates).where(
+            invitation_readiness_expression(require_personalization=True)))
+    assert generic_count==personalized_count+1
+    client,_=_invitation_api_client(db,monkeypatch)
+    response=client.get('/api/dashboard')
+    assert response.status_code==200
+    assert response.json()['ready_to_invite']==generic_count==2
+    assert response.json()['invitations_pending_review']==1
+
 def test_primary_business_statuses_are_derived_and_mutually_exclusive(db):
     candidate(db,'status-ready','ready@businessmail.org','https://ready.example.test','Ready Business',fixture=False)
     # Legacy READY is only a cache: complete semantic PASS plus valid contact is sufficient.
@@ -5175,6 +5192,36 @@ def test_postgres_lifecycle_status_queries_avoid_grouping_bound_case_expression(
     reconciliation=client.get('/api/admin/invitations/reconciliation')
     assert reconciliation.status_code==200
     assert reconciliation.json()['invitation_records']['INVITATION_PENDING_REVIEW']==1
+
+
+def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness(isolated_postgres_db,monkeypatch):
+    from outreach_v2.service import invitation_readiness_expression
+    import uuid
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Dashboard Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Dashboard Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','dashboard-test@example.org')
+    db=isolated_postgres_db
+    suffix=uuid.uuid4().hex
+    ready_id='pg-dashboard-generic-ready-'+suffix
+    drafted_id='pg-dashboard-existing-draft-'+suffix
+    candidate(db,ident=ready_id,email=f'general-{suffix}@pg-dashboard.org',
+        website=f'https://pg-dashboard-{suffix}.org',name='Dashboard Generic Ready',personalization=False)
+    candidate(db,ident=drafted_id,email=f'general-draft-{suffix}@pg-dashboard.org',
+        website=f'https://pg-dashboard-draft-{suffix}.org',name='Dashboard Existing Draft')
+    invite(db,[drafted_id],key='pg-dashboard-existing-draft-'+suffix)
+    with db.transaction() as c:
+        generic_count=c.scalar(select(func.count()).select_from(candidates).where(
+            invitation_readiness_expression(require_personalization=False)))
+        generic_candidate=c.scalar(select(invitation_readiness_expression(require_personalization=False)).where(
+            candidates.c.id==ready_id))
+        personalization_required_candidate=c.scalar(select(invitation_readiness_expression(require_personalization=True)).where(
+            candidates.c.id==ready_id))
+    assert generic_candidate is True and personalization_required_candidate is False
+    client,_=_invitation_api_client(db,monkeypatch)
+    response=client.get('/api/dashboard')
+    assert response.status_code==200
+    assert response.json()['ready_to_invite']==generic_count
+    assert response.json()['invitations_pending_review']>=1
 
 
 def test_legacy_manual_send_can_be_corrected_without_removing_original_audit(db, monkeypatch):

@@ -2656,6 +2656,9 @@ def test_generation_timeout_after_commit_reconciles_original_request_key(db,monk
     headers={'X-CSRF-Token':login.json()['csrf'],'Idempotency-Key':key}
     calls={'n':0};real_enqueue=invitation_generation.enqueue
     def commit_then_drop_response(database,payload,request_key):
+        import asyncio
+        with pytest.raises(RuntimeError, match='no running event loop'):
+            asyncio.get_running_loop()
         result=real_enqueue(database,payload,request_key);calls['n']+=1
         if calls['n']==1:raise OSError('simulated connection loss after durable enqueue')
         return result

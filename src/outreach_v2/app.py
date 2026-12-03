@@ -489,9 +489,12 @@ def create_app(database=None):
     @app.post('/api/batches')
     async def generate(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
+        body = await request.json()
+        return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'))
+
+    def prepare_batch(body, request_key):
         from .invitation_generation import enqueue
-        body=await request.json()
-        result=enqueue(db,body,request.headers.get('idempotency-key'))
+        result = enqueue(db, body, request_key)
         with db.transaction() as c:
             lifecycle=service.batch_invitation_state_summary(c,result['batch_id'])
         return result|{'review_status':'GENERATING' if result['generation_status'] not in {'COMPLETED','COMPLETED_WITH_EXCLUSIONS'} else 'PENDING_REVIEW',

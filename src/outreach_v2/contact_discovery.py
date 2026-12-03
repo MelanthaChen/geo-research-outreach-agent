@@ -564,7 +564,9 @@ def _persist_findings(db,campaign,item,candidate,result):
                         raw=dump({'method':finding['extraction_method'],'context':finding['context'],'source_domain':finding['source_domain']})))
                     finding['contact_id']=contact_id;status='PERSISTED';persisted+=1
             if status=='REVALIDATED':
-                c.execute(events.insert().values(id='contact-revalidated:'+hashlib.sha256((campaign+':'+item['id']+':'+finding['email']).encode()).hexdigest()[:32],
+                # One address may be independently confirmed on multiple official pages
+                # during the same item. Keep each source's audit event unique.
+                c.execute(events.insert().values(id='contact-revalidated:'+hashlib.sha256((campaign+':'+item['id']+':'+finding['email']+':'+finding['source_url']).encode()).hexdigest()[:32],
                     entity_id=candidate['id'],event='CONTACT_DISCOVERY_CONTACT_REVALIDATED',
                     detail=dump({'campaign_id':campaign,'item_id':item['id'],'contact_id':finding.get('contact_id'),
                         'source_url':finding['source_url'],'source_checksum':finding.get('source_checksum'),

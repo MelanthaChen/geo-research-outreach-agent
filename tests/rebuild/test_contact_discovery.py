@@ -157,6 +157,31 @@ def test_scope_c_revalidates_matching_historical_contact_with_append_only_histor
     assert event['detail']
 
 
+def test_scope_c_revalidation_records_same_email_from_multiple_official_pages(db,monkeypatch):
+    from outreach_v2.db import events
+    add_candidate(db,'multi-page',email='info@multi-page.example.com',contact_kind='CONTACT',purpose='Unknown legacy purpose')
+    monkeypatch.setenv('OUTREACH_CONTACT_DISCOVERY_ENABLED','true')
+    monkeypatch.setattr(discovery,'_public_address',lambda _url:None)
+    campaign=discovery.start_campaign(db,scope='C',candidate_limit=1,concurrency=1,domain_delay_seconds=2,actor='admin@example.edu',allow_sqlite=True)
+    def fetch(url):
+        if url.endswith('/contact') or url.endswith('/about'):
+            return url,'<main>For general business inquiries: info@multi-page.example.com</main>',False
+        return url,'<main><p>For general business inquiries: info@multi-page.example.com</p><a href="/contact">Contact</a><a href="/about">About</a></main>',False
+    discovery.tick(db,campaign_id=campaign['id'],fetcher=fetch,allow_sqlite=True)
+    status=discovery.campaign_status(db,campaign['id'])
+    assert status['existing_contacts_revalidated']==3
+    with db.transaction() as c:
+        findings=c.execute(select(contact_discovery_findings).where(
+            contact_discovery_findings.c.campaign_id==campaign['id'],
+            contact_discovery_findings.c.candidate_id=='multi-page')).mappings().all()
+        audit=c.execute(select(events).where(events.c.entity_id=='multi-page',
+            events.c.event=='CONTACT_DISCOVERY_CONTACT_REVALIDATED')).mappings().all()
+        item=c.execute(select(contact_discovery_items).where(contact_discovery_items.c.campaign_id==campaign['id'])).mappings().one()
+    assert len(findings)==3
+    assert len(audit)==3
+    assert item['status']=='EMAIL_FOUND'
+
+
 def test_purpose_rejected_address_is_preserved_for_review_but_never_added(db,monkeypatch):
     add_candidate(db,'purpose',page='https://purpose.example.com/contact')
     monkeypatch.setenv('OUTREACH_CONTACT_DISCOVERY_ENABLED','true')

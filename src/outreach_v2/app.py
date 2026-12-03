@@ -478,7 +478,10 @@ def create_app(database=None):
         started=time.perf_counter()
         logger.info('Recipient preview started all_matching=%s selected_ids=%s',
             bool(body.get('all_matching')),len(body.get('ids') or []))
-        result=service.preview_generation(db,body)
+        # Recipient previews can evaluate thousands of current contact and
+        # invitation records.  Keep this synchronous database work off the
+        # ASGI event loop so health checks and other requests remain responsive.
+        result=await run_in_threadpool(service.preview_generation,db,body)
         logger.info('Recipient preview finished selected=%s eligible=%s excluded=%s duration_ms=%.1f',
             result['selected_total'],result['valid_recipient_count'],result['excluded_count'],
             (time.perf_counter()-started)*1000)

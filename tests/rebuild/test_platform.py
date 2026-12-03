@@ -2464,6 +2464,33 @@ def test_recipient_preview_is_read_only_and_lists_contact_blockers(db):
     assert 'Candidate suppressed or withdrawn' in reasons['preview-suppressed']
     assert count(db,batches)==0 and count(db,invitations)==0
 
+def test_recipient_preview_database_work_runs_outside_asgi_event_loop(db,monkeypatch):
+    import asyncio
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2 import service
+    from outreach_v2.app import create_app
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-preview-test-password'))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    client=TestClient(create_app(db))
+    login=client.post('/api/auth/login',json={
+        'email':'chen.yuxuan9@northeastern.edu','password':'local-only-preview-test-password'})
+    assert login.status_code==200 and login.json()['role']=='ADMIN'
+    selection={'all_matching':True,'filters':{'primary_status':'PENDING'}}
+    def blocking_preview(database,received):
+        assert database is db and received==selection
+        try:asyncio.get_running_loop()
+        except RuntimeError:running_on_event_loop=False
+        else:running_on_event_loop=True
+        assert not running_on_event_loop
+        return {'selected_total':1,'valid_recipient_count':1,'excluded_count':0,'excluded':[],
+            'preview_sha256':'current-preview-hash'}
+    monkeypatch.setattr(service,'preview_generation',blocking_preview)
+    response=client.post('/api/batches/preview',json=selection,headers={'X-CSRF-Token':login.json()['csrf']})
+    assert response.status_code==200
+    assert response.json()['preview_sha256']=='current-preview-hash'
+    assert count(db,batches)==0 and count(db,invitations)==0
+
 def test_reviewed_generation_rechecks_suppression_and_first_party_contact_provenance(db):
     from outreach_v2.service import eligible_recipient,preview_generation
     from outreach_v2.db import suppressions

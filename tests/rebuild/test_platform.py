@@ -4433,6 +4433,9 @@ def _invitation_api_client(db, monkeypatch):
 
 
 def test_creation_approval_and_download_never_mark_invitation_sent(db, monkeypatch):
+    # Invitation export is a local package operation, independent of report
+    # delivery settings. Approval remains an exact-package, human-reviewed gate.
+    monkeypatch.setenv('OUTREACH_REPORT_DELIVERY_ENABLED', 'false')
     candidate(db, ident='lifecycle-draft', email='draft@lifecycle.org', website='https://lifecycle.example',
         name='Lifecycle Draft', fixture=False)
     batch = invite(db, ['lifecycle-draft'], key='lifecycle-create-approve-download')
@@ -4441,10 +4444,22 @@ def test_creation_approval_and_download_never_mark_invitation_sent(db, monkeypat
         assert invitation['send_status'] == 'DRAFT_GENERATED'
         assert invitation['exported_at'] is None
     client, headers = _invitation_api_client(db, monkeypatch)
+    pending = client.get('/api/batches?page=1&page_size=20').json()
+    pending_batch = next(row for row in pending['rows'] if row['id'] == batch['id'])
+    assert pending_batch['pilot_review_status'] == 'PENDING_REVIEW'
+    assert pending_batch['download_available'] is False
+    blocked = client.get(f"/api/batches/{batch['id']}/download")
+    assert blocked.status_code == 403
+    with db.transaction() as c:
+        assert c.scalar(select(batches.c.download_count).where(batches.c.id == batch['id'])) == 0
     review = client.get(f"/api/batches/{batch['id']}/review").json()
     approved = client.post(f"/api/batches/{batch['id']}/approve", headers=headers, json={
         'package_sha256': review['package_sha256'], 'confirm_reviewed': True})
     assert approved.status_code == 200 and approved.json()['sent'] is False
+    persisted = client.get('/api/batches?page=1&page_size=20').json()
+    approved_batch = next(row for row in persisted['rows'] if row['id'] == batch['id'])
+    assert approved_batch['pilot_review_status'] == 'APPROVED'
+    assert approved_batch['download_available'] is True
     with db.transaction() as c:
         invitation = c.execute(select(invitations).where(invitations.c.id == invitation['id'])).mappings().one()
         assert invitation['send_status'] == 'DRAFT_GENERATED'

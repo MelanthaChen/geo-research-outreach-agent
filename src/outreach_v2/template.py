@@ -14,7 +14,9 @@ INVITATION_TEMPLATE_FIELDS = frozenset({
     'research_relevance','observation','form_url','reference','researcher_name',
     'university_affiliation','reply_to','sender_name'
 })
-REQUIRED_INVITATION_BODY_FIELDS = frozenset({
+GENERIC_INVITATION_BODY_FIELDS = frozenset({'company_name','form_url','reference'})
+GENERIC_INVITATION_BODY_SEQUENCE = ('company_name','company_name','form_url','reference')
+HISTORICAL_INVITATION_BODY_FIELDS = frozenset({
     'recipient_name','company_name','form_url','reference'
 })
 LEGACY_INVITATION_BODY_FIELDS=frozenset({'company_name','business_summary','distinctive_detail',
@@ -29,7 +31,7 @@ LEGACY_DEFAULT_INVITATION_BODY=('{{label}}Hello,\n\n'
     'Questionnaire: {{form_url}}\nInvitation reference: {{reference}}\n\n'
     'Please answer the research interest and research authorization questions separately. We will begin only after reviewing your responses and confirming that the study applies to your website.\n\n'
     'Best regards\n{{researcher_name}}\n{{university_affiliation}}\nReply to: {{reply_to}}')
-DEFAULT_INVITATION_BODY=(
+PREVIOUS_PROFESSOR_INVITATION_BODY=(
     'Dear {{recipient_name}},\n\n'
     'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
     'As part of the study, participating companies will receive practical, research-based recommendations tailored to their public websites. These may include guidance on improving site structure and navigation, strengthening content and messaging, enhancing the user experience, addressing accessibility or technical issues, and identifying opportunities to improve engagement and conversions.\n\n'
@@ -40,6 +42,9 @@ DEFAULT_INVITATION_BODY=(
     'Thank you for considering participation in our study.\n\nBest regards,\n\n'
     'Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School\n\n'
     'Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\nD’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School')
+
+DEFAULT_INVITATION_BODY=PREVIOUS_PROFESSOR_INVITATION_BODY.replace(
+    'Dear {{recipient_name}},','Hello {{company_name}} Team,',1)
 
 def validate_invitation_template(subject, body, *, sender, sender_name, reply_to, researcher_name, university_affiliation):
     """Fail closed on missing identity, unknown substitutions, and generic templates."""
@@ -58,10 +63,15 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
             and subject.strip()!=DEFAULT_INVITATION_SUBJECT):
         raise ValueError('Invitation subject must include the company name variable or match the fixed professor-approved subject')
     body_variables=set(_TEMPLATE_VARIABLE.findall(body))
-    new_contract=REQUIRED_INVITATION_BODY_FIELDS.issubset(body_variables)
+    body_sequence=tuple(_TEMPLATE_VARIABLE.findall(body))
+    generic_contract=(body_sequence==GENERIC_INVITATION_BODY_SEQUENCE
+        and body.startswith('Hello {{company_name}} Team,'))
+    historical_contract=HISTORICAL_INVITATION_BODY_FIELDS.issubset(body_variables)
     legacy_contract=LEGACY_INVITATION_BODY_FIELDS.issubset(body_variables)
-    if not (new_contract or legacy_contract):
+    if not (generic_contract or historical_contract or legacy_contract):
         raise ValueError('Invitation body is missing required personalization or participation variables')
+    if generic_contract and subject.strip()!=DEFAULT_INVITATION_SUBJECT:
+        raise ValueError('The professor-approved generic invitation must use the fixed approved subject')
     if not EMAIL.fullmatch(str(sender or '').strip()) or not EMAIL.fullmatch(str(reply_to or '').strip()):
         raise ValueError('A valid invitation sender and reply-to address are required')
     resolved_sender_name=str(sender_name or '').strip()
@@ -71,10 +81,19 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
     if not str(researcher_name or '').strip() or not str(university_affiliation or '').strip():
         raise ValueError('Researcher identity and university affiliation are required')
     literal=re.sub(r'\{\{[a-z][a-z0-9_]*\}\}',' ',body).casefold()
-    if new_contract and 'participation form' not in literal:
+    if (generic_contract or historical_contract) and 'participation form' not in literal:
         raise ValueError('Invitation must include the participation form link')
-    if legacy_contract and not new_contract and not all(term in literal for term in ('research interest','research authorization','questionnaire')):
+    if legacy_contract and not generic_contract and not historical_contract and not all(term in literal for term in ('research interest','research authorization','questionnaire')):
         raise ValueError('Legacy invitation must preserve separate consent questions and the questionnaire link')
+
+def is_generic_invitation_template(template):
+    """Recognize the current no-AI, three-field invitation contract."""
+    template=template or {}
+    body=template.get('body') or DEFAULT_INVITATION_BODY
+    subject=template.get('subject') or DEFAULT_INVITATION_SUBJECT
+    return (tuple(_TEMPLATE_VARIABLE.findall(body))==GENERIC_INVITATION_BODY_SEQUENCE
+        and body.startswith('Hello {{company_name}} Team,')
+        and subject.strip()==DEFAULT_INVITATION_SUBJECT)
 
 def render_template(template, values):
     """Substitute only template-owned variables; inserted company text stays literal."""
@@ -150,9 +169,15 @@ def validate(personalization, website, record=None):
     return personalization
 
 def render(name, website, p, form_url, reference, record=None, identity=None, template_config=None, recipient_name=None):
-    validate(p,website,record=record)
     identity=identity or {}
     template_config=template_config or {}
+    subject_template=template_config.get('subject') or DEFAULT_INVITATION_SUBJECT
+    body_template=template_config.get('body') or DEFAULT_INVITATION_BODY
+    generic_contract=is_generic_invitation_template({'subject':subject_template,'body':body_template})
+    if generic_contract:
+        p=p if isinstance(p,dict) else {}
+    else:
+        validate(p,website,record=record)
     researcher=(identity.get('researcher_name') or template_config.get('researcher_name') or os.getenv('OUTREACH_RESEARCHER_NAME') or '').strip()
     affiliation=(identity.get('university_affiliation') or template_config.get('university_affiliation') or os.getenv('OUTREACH_UNIVERSITY_AFFILIATION') or '').strip()
     reply_to=(identity.get('reply_to') or template_config.get('reply_to') or os.getenv('OUTREACH_REPLY_TO') or '').strip()
@@ -176,8 +201,6 @@ def render(name, website, p, form_url, reference, record=None, identity=None, te
     observation=(f'One detail that stood out: {copy.get("supported_observation")}\n\n'
                  if copy.get('supported_observation') else
                  'No website observation is asserted for this synthetic test fixture.\n\n' if synthetic_fixture else '')
-    subject_template=template_config.get('subject') or DEFAULT_INVITATION_SUBJECT
-    body_template=template_config.get('body') or DEFAULT_INVITATION_BODY
     validate_invitation_template(subject_template,body_template,sender=sender,reply_to=reply_to,
         sender_name=sender_name,researcher_name=researcher,university_affiliation=affiliation)
     values={
@@ -202,10 +225,9 @@ def render(name, website, p, form_url, reference, record=None, identity=None, te
         body='OWNER-CONTROLLED STAGING TEST - NOT PRODUCTION OUTREACH\n\n'+body
     if synthetic_fixture:
         return subject,body
+    if generic_contract:
+        return subject,body
     from .quality import quality_decisions
-    # The approved generic study invitation intentionally does not append
-    # website-specific personalization. The preceding validate() still applies
-    # the evidence and recipient-copy quality gate to the saved analysis.
     decisions=quality_decisions(p)
     if not decisions['OUTREACH_REVIEW_READY']['passed']:
         raise ValueError('Rendered invitation is not review-ready: '+','.join(decisions['OUTREACH_REVIEW_READY']['reasons']))

@@ -26,8 +26,8 @@ def build_package(invitations,excluded,bulk_subject):
     columns=BASE+tuple(f'body_paragraph_{i:02}' for i in range(1,paragraphs+1))
     rows=[]
     for inv in invitations:
-        p=json.loads(inv['personalization']);row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
-            inv['subject'],bulk_subject,inv['body'],inv['reference'],inv['form_url'],p['business_description'],p['company_strength'],
+        p=json.loads(inv.get('personalization') or '{}');row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
+            inv['subject'],bulk_subject,inv['body'],inv['reference'],inv['form_url'],p.get('business_description',''),p.get('company_strength',''),
             inv.get('sender_name'),inv.get('sender_email'),inv.get('reply_to'),inv.get('researcher_name'),inv.get('university_affiliation')]))
         for i,value in enumerate(inv['body'].split('\n\n'),1):row[f'body_paragraph_{i:02}']=value
         if any(len(str(v))>32767 for v in row.values()):raise ValueError('Invitation exceeds Excel cell limit')

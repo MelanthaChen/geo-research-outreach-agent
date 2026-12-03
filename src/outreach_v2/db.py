@@ -226,7 +226,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     'invitation_generation_batches': {'last_heartbeat_at': 'TEXT'}
 }), (18, 'professor-research-invitation-template', {}),
     (19, 'activate-professor-template-over-known-legacy-copy', {}),
-    (20, 'remove-label-from-active-professor-template', {})]
+    (20, 'remove-label-from-active-professor-template', {}),
+    (21, 'generic-company-greeting-invitation-template', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -347,13 +348,16 @@ class Database:
                     continue
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
-                if version in (18, 19, 20):
+                if version in (18, 19, 20, 21):
                     # Preserve the versioned template history. Replace only the
                     # exact built-in legacy default; custom/admin-edited copy is
                     # left for an administrator to review and activate manually.
                     from .template import (DEFAULT_INVITATION_BODY, DEFAULT_INVITATION_SUBJECT,
-                        LEGACY_DEFAULT_INVITATION_BODY, LEGACY_DEFAULT_INVITATION_SUBJECT)
+                        PREVIOUS_PROFESSOR_INVITATION_BODY, LEGACY_DEFAULT_INVITATION_BODY,
+                        LEGACY_DEFAULT_INVITATION_SUBJECT)
                     import re, uuid
+                    migration_body=(DEFAULT_INVITATION_BODY if version==21
+                        else PREVIOUS_PROFESSOR_INVITATION_BODY)
                     active=c.execute(select(email_templates).where(
                         email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))).mappings().first()
                     normalize_copy=lambda value: re.sub(r'\s+',' ',value or '').strip()
@@ -369,17 +373,26 @@ class Database:
                             and re.sub(r'[^a-z0-9{} ]','',normalize_copy(active['body']).casefold()) in {
                                 re.sub(r'[^a-z0-9{} ]','',normalize_copy(value).casefold())
                                 for value in legacy_variants})
-                        labeled_professor_copy=('{{label}}'+DEFAULT_INVITATION_BODY)
+                        labeled_professor_copy=('{{label}}'+migration_body)
                         known_labeled_professor=(active and active['subject']==DEFAULT_INVITATION_SUBJECT
                             and active['body']==labeled_professor_copy)
                         should_activate=bool(normalized_legacy_copy or known_labeled_professor)
+                    if version==21:
+                        # Only replace the exact prior professor-approved V20
+                        # template. Preserve customized templates, all history,
+                        # candidate personalization records, and invitations.
+                        already_current=bool(active and active['subject']==DEFAULT_INVITATION_SUBJECT
+                            and active['body']==DEFAULT_INVITATION_BODY)
+                        should_activate=bool(not already_current and active
+                            and active['subject']==DEFAULT_INVITATION_SUBJECT
+                            and active['body']==PREVIOUS_PROFESSOR_INVITATION_BODY)
                     if should_activate:
                         next_version=(c.scalar(select(func.max(email_templates.c.version)).where(
                             email_templates.c.template_kind=='INVITATION')) or 0)+1
                         ident='email-template-'+uuid.uuid4().hex
                         c.execute(email_templates.update().where(email_templates.c.id==active['id']).values(active=False))
                         c.execute(email_templates.insert().values(id=ident,version=next_version,
-                            subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,
+                            subject=DEFAULT_INVITATION_SUBJECT,body=migration_body,
                             sender=active['sender'],sender_name=active['sender_name'],active=True,
                             created_by=f'system:migration-v{version}',created_at=now(),template_kind='INVITATION',
                             reply_to=active['reply_to'],researcher_name=active['researcher_name'],

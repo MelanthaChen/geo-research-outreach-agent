@@ -1044,7 +1044,12 @@ def create_app(database=None):
             form_url=((sample or {}).get('form_url') or __import__('outreach_agent.google_forms_integration',fromlist=['prefilled_form_url']).prefilled_form_url(
                 'PREVIEW-NOT-SENDABLE',form_url=form,entry_id=fields.get('invitation_reference_entry_id') or INVITATION_REFERENCE_ENTRY))
             sender=str(body.get('sender',template['sender']) or '').strip()
-            sender_name=str(body.get('sender_name',template.get('sender_name') or '') or '').strip()
+            selected_identity=next((choice for choice in invitation_choices
+                if choice['email'].casefold()==sender.casefold()),None)
+            # Resolve the display name from the same authorized record as the
+            # selected address. A client-supplied or template-default name can
+            # belong to a different mailbox, so it is never used for From.
+            sender_name=str((selected_identity or {}).get('display_name') or '').strip()
             reply_to=str(body.get('reply_to',template.get('reply_to') or '') or '').strip()
             researcher_name=str(body.get('researcher_name',template.get('researcher_name') or '') or '').strip()
             affiliation=str(body.get('university_affiliation',template.get('university_affiliation') or '') or '').strip()
@@ -1054,7 +1059,7 @@ def create_app(database=None):
             recipient_name=(sample or {}).get('recipient_name') if sample else body.get('recipient_name')
             personalization=(sample or {}).get('personalization') or {}
             recipient_copy=(sample or {}).get('recipient_copy') or {}
-            values={'label':'','recipient_name':str(recipient_name or ('[Recipient name unavailable in sample record]' if sample else 'Alex Morgan')),
+            values={'label':'','recipient_name':str(recipient_name or ('Business representative' if sample else 'Alex Morgan')),
                 'company_name':company,'website':str((sample or {}).get('website') or body.get('website') or 'https://example.invalid'),
                 'business_summary':str(recipient_copy.get('business_summary') or body.get('business_summary') or '[Not available in sample record]' if sample else body.get('business_summary') or '[Business summary placeholder]'),
                 'distinctive_detail':str(recipient_copy.get('distinctive_detail') or body.get('distinctive_detail') or '[Not available in sample record]' if sample else body.get('distinctive_detail') or '[Distinctive detail placeholder]'),
@@ -1063,7 +1068,12 @@ def create_app(database=None):
                 'researcher_name':researcher_name,'university_affiliation':affiliation,
                 'reply_to':reply_to,'sender_name':sender_name}
             from .template import validate_invitation_template
-            validate_invitation_template(subject_template,body_template,sender=sender,sender_name=values['sender_name'],
+            validate_invitation_template(subject_template,body_template,sender=sender,
+                # The validator requires a non-empty identity field even when
+                # this fixed professor template does not render sender_name.
+                # Use the address only for validation; keep the rendered value
+                # empty when the selected identity has no verified name.
+                sender_name=values['sender_name'] or sender,
                 reply_to=values['reply_to'],researcher_name=values['researcher_name'],university_affiliation=values['university_affiliation'])
         else:
             company=str(body.get('company_name') or 'Example business')

@@ -1413,7 +1413,7 @@ def test_template_preview_renders_current_template_with_existing_owner_invitatio
     assert result['sample']['reference']==saved['reference']
     assert result['sample']['form_url']==saved['form_url']
     assert result['subject']==saved['subject']
-    assert result['body'].startswith('Dear [Recipient name unavailable in sample record],\n\nA local draft edit.')
+    assert result['body'].startswith('Dear Business representative,\n\nA local draft edit.')
     assert saved['form_url'] in result['body'] and saved['reference'] in result['body']
     assert client.post(f"/api/admin/email-templates/{active['id']}/preview",headers=headers,json={
         'sample_id':'arbitrary-production-company','subject':DEFAULT_INVITATION_SUBJECT,
@@ -1619,12 +1619,33 @@ def test_email_template_sender_choices_include_active_admins_but_not_inactive_an
     assert preview.status_code==200
     rendered=preview.json()
     assert rendered['sender']=='g.shan@northeastern.edu' and rendered['reply_to']=='g.shan@northeastern.edu'
-    assert rendered['sender_name']=='G Shan' and rendered['delivery_authorized'] is False
+    assert rendered['sender_name']=='' and rendered['delivery_authorized'] is False
+    assert rendered['sender']=='g.shan@northeastern.edu'
+    assert rendered['body'].startswith('Hello Preview Business.')
+    assert 'G Shan <g.shan@northeastern.edu>' not in rendered['body']
     assert 'ADMIN identity only' in rendered['delivery_status']
     assert 'G Shan' in rendered['body'] and 'Yuxuan Chen' not in rendered['body']
     monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','gshan@hbs.edu')
     verified=client.get('/api/admin/email-templates').json()['authorized_senders']
     assert next(item for item in verified if item['email']=='gshan@hbs.edu')['delivery_authorized'] is True
+
+def test_email_template_composer_uses_shared_full_width_email_and_removes_advanced_panel():
+    from pathlib import Path
+    root=Path(__file__).parents[2]/'src/outreach_v2/static'
+    app=(root/'app.js').read_text()
+    css=(root/'style.css').read_text()
+    assert 'Advanced settings' not in app and 'template-advanced' not in app
+    assert "fields.subjectDisplay.textContent=result.subject" in app
+    assert "body.textContent=result.body" in app
+    assert 'template-full-width' in app and '.template-full-width{max-width:none;padding:20px 24px}' in css
+    assert '.email-document{width:100%;max-width:none' in css
+    assert '.rendered-body{width:100%;max-width:none' in css
+
+def test_fixed_professor_template_allows_email_only_sender_identity():
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,validate_invitation_template
+    validate_invitation_template(DEFAULT_INVITATION_SUBJECT,DEFAULT_INVITATION_BODY,
+        sender='g.shan@northeastern.edu',sender_name='',reply_to='reply@northeastern.edu',
+        researcher_name='Research team',university_affiliation='Northeastern University')
 
 def test_invitation_template_draft_preview_uses_canonical_renderer_without_persistence(db,monkeypatch):
     from argon2 import PasswordHasher

@@ -59,7 +59,7 @@
 .compose-footer button{padding:9px 15px;font-size:12px}
 .compose-footer .secondary{background:transparent;border:0;color:#53685c}
 .template-composer :focus-visible{outline:2px solid #337b5e;outline-offset:2px}
-.template-composer{max-width:1100px;margin:0 auto 32px}
+.template-composer{max-width:none;width:100%;margin:0 0 32px}
 .composer-heading{margin:8px 0 14px;font-size:24px}
 .composer-topline{margin-bottom:8px}
 .template-mode-switch{justify-content:flex-end;gap:10px;padding:0 0 12px;border:0;background:transparent}
@@ -69,23 +69,27 @@
 .compose-workspace{border-radius:9px;overflow:visible}
 .compose-headers{padding:12px 30px 0}
 .compose-field{grid-template-columns:92px minmax(0,1fr);min-height:54px}
-.compose-field select{width:min(100%,450px);border:1px solid #cbd9d0;border-radius:7px;background:#fff;padding:10px 38px 10px 12px;cursor:pointer;appearance:auto}
+.compose-field select{width:100%;max-width:none;border:1px solid #cbd9d0;border-radius:7px;background:#fff;padding:10px 38px 10px 12px;cursor:pointer;appearance:auto}
 .compose-field select:hover{border-color:#8eab98}
 .compose-field select:focus-visible{outline:2px solid #337b5e;outline-offset:1px}
 .compose-field input{padding:10px 12px;border:1px solid #b8ccbf;border-radius:6px;background:#fbfdfb}
 .compose-field input.read-only{border-color:transparent;background:transparent;padding-left:0}
 .compose-body-wrap{min-height:0}
 .email-editor-surface{height:auto;min-height:0;overflow:visible;border-top:1px solid #e5ebe7}
-.email-document{max-width:1040px;min-height:350px;margin:0 auto;padding:28px clamp(24px,5vw,64px) 36px;outline:0;background:#fff;color:#293e35;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;font:400 16px/1.65 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.email-document{width:100%;max-width:none;min-height:350px;margin:0;padding:28px clamp(24px,2vw,32px) 36px;outline:0;background:#fff;color:#293e35;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;font:400 16px/1.65 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 .email-document.is-editing{background:#fffefa;box-shadow:inset 0 0 0 2px rgba(27,100,75,.10)}
 .email-document[contenteditable="true"]{cursor:text}
 .template-token{display:inline-block;user-select:all;white-space:nowrap;vertical-align:baseline;padding:0 6px;margin:0 1px;border-radius:5px;background:#edf4ef;color:#315b48;box-shadow:inset 0 0 0 1px #dce9df;font-size:.9em;line-height:1.55;cursor:default}
 .rendered-email{min-height:0;padding:18px clamp(24px,5vw,64px) 36px}
-.rendered-body{max-width:1040px;margin:18px auto 0;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;font:400 16px/1.65 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.rendered-body{width:100%;max-width:none;margin:0;padding:28px clamp(24px,2vw,32px) 36px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 16px/1.65 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 .template-secondary{display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding:8px 2px;color:#375346}
 .template-secondary details{min-width:0;border-bottom:1px solid #dce5df;padding:12px 0}
 .template-secondary summary{font-size:13px;font-weight:600}
 .template-version{margin-left:auto}
+.template-full-width{max-width:none;padding:20px 24px}
+.template-full-width #other{width:100%;min-width:0}
+.template-full-width .template-composer,.template-full-width .personalized-fields,.template-full-width .template-secondary{width:100%;max-width:none;margin-left:0;margin-right:0}
+.preview-example-note{margin:0 0 8px}
 .personalized-fields{margin:16px 0 4px;padding:14px 18px;background:#f8faf8;border:1px solid #e0e8e2;border-radius:8px}
 .personalized-fields h3{margin:0 0 9px;font-size:13px;color:#38584a}
 .personalized-fields dl{display:grid;grid-template-columns:minmax(170px,220px) minmax(0,1fr);gap:6px 14px;margin:0;font-size:12px}
@@ -95,7 +99,7 @@
 .template-history-list{max-height:none;overflow:visible}
 .advanced-fields{grid-template-columns:repeat(2,minmax(200px,1fr))}
 .sender-delivery-note{color:#718078}
-@media(max-width:800px){.template-composer{max-width:none}.compose-headers{padding:6px 18px 0}.email-document,.rendered-body{font-size:15px}.email-document{min-height:300px;padding:22px 20px 30px}.personalized-fields dl{grid-template-columns:1fr;gap:2px}.personalized-fields dd{margin-bottom:7px}.advanced-fields{grid-template-columns:1fr}.compose-field select{width:min(100%,450px)}}
-@media(max-width:520px){.template-mode-switch{justify-content:flex-start;padding-inline:2px}.compose-field{grid-template-columns:64px minmax(0,1fr)}.compose-field select{padding:9px 30px 9px 9px;font-size:12px}.compose-headers{padding-inline:12px}.template-version{font-size:11px}.email-document,.rendered-body{font-size:14px}}
+@media(max-width:800px){.template-composer{max-width:none}.template-full-width{padding:16px}.compose-headers{padding:6px 18px 0}.email-document,.rendered-body{font-size:15px}.email-document,.rendered-body{min-height:300px;padding:22px 20px 30px}.personalized-fields dl{grid-template-columns:1fr;gap:2px}.personalized-fields dd{margin-bottom:7px}.compose-field select{width:100%;max-width:none}}
+@media(max-width:520px){.template-full-width{padding:14px}.template-mode-switch{justify-content:flex-start;padding-inline:2px}.compose-field{grid-template-columns:64px minmax(0,1fr)}.compose-field select{padding:9px 30px 9px 9px;font-size:12px}.compose-headers{padding-inline:12px}.template-version{font-size:11px}}
 @media(max-width:800px){.template-composer{margin-top:0}.compose-headers{padding:4px 16px 0}.compose-field{grid-template-columns:72px minmax(0,1fr);gap:8px}.compose-toolbar{padding:6px 12px;flex-wrap:wrap}.compose-toolbar select{max-width:170px}.email-editor-surface{height:68vh;min-height:440px}.email-editor-mirror,.email-editor-surface textarea,.rendered-email{padding-left:20px;padding-right:20px}.rendered-email{min-height:440px}.compose-body-wrap{min-height:440px}.template-secondary{gap:20px}.advanced-fields{grid-template-columns:1fr}.compose-footer{padding:10px}.composer-topline{margin-bottom:10px}}
 @media(max-width:520px){.template-mode-switch{padding-inline:16px}.compose-toolbar{gap:3px}.tool-button{padding:8px 6px}.compose-toolbar select{max-width:135px}.template-secondary{display:grid;gap:14px}.template-secondary details{min-width:0}.compose-footer button{padding:9px 10px}.save-state{font-size:10px}.email-editor-mirror,.email-editor-surface textarea,.rendered-email,.rendered-body{font-size:15px}}

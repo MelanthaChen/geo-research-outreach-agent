@@ -64,8 +64,10 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
         raise ValueError('Invitation body is missing required personalization or participation variables')
     if not EMAIL.fullmatch(str(sender or '').strip()) or not EMAIL.fullmatch(str(reply_to or '').strip()):
         raise ValueError('A valid invitation sender and reply-to address are required')
-    if not str(sender_name or '').strip() or len(str(sender_name))>120:
-        raise ValueError('A sender display name of 1 to 120 characters is required')
+    resolved_sender_name=str(sender_name or '').strip()
+    if (('sender_name' in _TEMPLATE_VARIABLE.findall(subject+body) and not resolved_sender_name)
+            or len(resolved_sender_name)>120):
+        raise ValueError('A sender display name is required when the template uses it and must not exceed 120 characters')
     if not str(researcher_name or '').strip() or not str(university_affiliation or '').strip():
         raise ValueError('Researcher identity and university affiliation are required')
     literal=re.sub(r'\{\{[a-z][a-z0-9_]*\}\}',' ',body).casefold()

@@ -5083,14 +5083,13 @@ def test_postgres_historical_1620_contact_route_and_legacy_kind_are_eligible(iso
 
 def test_incident_projection_keeps_review_counts_current_and_bounds_all_matching_preview(db):
     from outreach_v2.db import suppressions
-    from outreach_v2.service import backfill_contact_eligibility_cache,contact_readiness_counts,preview_generation
+    from outreach_v2.service import contact_readiness_counts,preview_generation
     candidate(db,'incident-review-ready',email='hello@incident-review.org',
         website='https://incident-review.org',name='Incident Review Ready',fixture=False)
     candidate(db,'incident-review-suppressed',email='hello@suppressed-review.org',
         website='https://suppressed-review.org',name='Incident Review Suppressed',fixture=False)
     with db.transaction() as c:
         c.execute(contacts.delete().where(contacts.c.candidate_id=='incident-review-suppressed'))
-    backfill_contact_eligibility_cache(db)
     before=contact_readiness_counts(db)
     assert before['eligible_for_invitation_drafting']==1
     selection={'all_matching':True,'filters':{'q':'Incident Review'}}
@@ -5121,8 +5120,8 @@ def test_incident_projection_keeps_review_counts_current_and_bounds_all_matching
 
 
 def test_postgres_incident_projection_triggers_and_review_path(isolated_postgres_db,monkeypatch):
-    from outreach_v2.db import suppressions
-    from outreach_v2.service import backfill_contact_eligibility_cache,contact_readiness_counts
+    from outreach_v2.db import contact_eligibility_state,suppressions
+    from outreach_v2.service import contact_readiness_counts
     from uuid import uuid4
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
@@ -5131,7 +5130,13 @@ def test_postgres_incident_projection_triggers_and_review_path(isolated_postgres
     email=f'hello-{token}@incident-review.org'
     candidate(isolated_postgres_db,ident,email=email,website='https://incident-review.org',
         name='Incident Review '+token,fixture=False)
-    backfill_contact_eligibility_cache(isolated_postgres_db)
+    with isolated_postgres_db.transaction() as c:
+        c.execute(contact_eligibility_state.update().where(contact_eligibility_state.c.id==1).values(
+            initialized=False,updated_at=now()))
+    isolated_postgres_db.initialize()
+    with isolated_postgres_db.transaction() as c:
+        assert c.scalar(select(contact_eligibility_state.c.initialized).where(
+            contact_eligibility_state.c.id==1)) is True
     before=contact_readiness_counts(isolated_postgres_db)['eligible_for_invitation_drafting']
     assert before>=1
     preview=preview_generation(isolated_postgres_db,{'all_matching':True,'filters':{'q':'Incident Review '+token}})

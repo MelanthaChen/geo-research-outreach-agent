@@ -455,6 +455,14 @@ class Database:
         with self.engine.begin() as c:
             self.upsert(c, contact_eligibility_state, [dict(id=1, initialized=False, updated_at=now())],
                 keys=('id',), update=False)
+            projection_initialized=bool(c.scalar(select(contact_eligibility_state.c.initialized).where(
+                contact_eligibility_state.c.id==1)))
+        if not projection_initialized:
+            # A new projection must be complete before this process starts
+            # serving UI eligibility reads. If startup is interrupted, the
+            # state remains false and the next process safely retries.
+            from .service import backfill_contact_eligibility_cache
+            backfill_contact_eligibility_cache(self)
 
     def _remove_unique_invitation_candidate(self, connection):
         """Allow immutable draft versions while retaining candidate lookup indexes."""

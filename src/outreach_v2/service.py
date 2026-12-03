@@ -269,9 +269,14 @@ def refresh_contact_eligibility_projection(connection):
     return True
 
 def backfill_contact_eligibility_cache(db):
-    """Explicit atomic projection rebuild; never called from a request path."""
+    """Atomically initialize the projection; used only during startup/recovery."""
     with db.transaction(serialized=True) as c:
         if c.dialect.name=='postgresql':c.exec_driver_sql('SELECT pg_advisory_xact_lock(824761936)')
+        initialized=c.execute(select(contact_eligibility_state.c.initialized).where(
+            contact_eligibility_state.c.id==1)).scalar_one_or_none()
+        if initialized:
+            refresh_contact_eligibility_projection(c)
+            return int(c.scalar(select(func.count()).select_from(contact_eligibility_cache)) or 0)
         ids=c.execute(select(contacts.c.candidate_id,func.lower(contacts.c.email)).select_from(
             contacts.join(candidates,candidates.c.id==contacts.c.candidate_id)).where(
                 invitation_contacts()).distinct()).all()

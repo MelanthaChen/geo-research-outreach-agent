@@ -717,6 +717,7 @@ def create_app(database=None):
         auth.require_role(request.state.session,'ADMIN','APPROVER')
         body=await request.json();provided=str(body.get('package_sha256') or '')
         if body.get('confirm_reviewed') is not True:raise ValueError('Reviewer must confirm the complete invitation batch was reviewed')
+        from .template import VERSION as DEFAULT_TEMPLATE_VERSION, is_generic_invitation_template, render
         with db.transaction(serialized=True) as c:
             batch=c.execute(select(batches).where(batches.c.id==ident)).mappings().first()
             if not batch:raise LookupError('Batch not found')
@@ -724,16 +725,42 @@ def create_app(database=None):
             digest=hashlib.sha256(batch['package'] or b'').hexdigest()
             if not provided or not hmac.compare_digest(provided,digest):raise ValueError('Approval must match the current complete package SHA-256')
             rows=c.execute(select(invitations.c.id,invitations.c.candidate_id,invitations.c.recipient,
-                invitations.c.website,invitations.c.personalization,
+                invitations.c.website,invitations.c.personalization,invitations.c.company_name,
+                invitations.c.subject,invitations.c.body,invitations.c.form_url,invitations.c.reference,
+                invitations.c.template_version,invitations.c.sender_name,invitations.c.sender_email,
+                invitations.c.reply_to,invitations.c.researcher_name,invitations.c.university_affiliation,
                 candidate_table.c.personalization_quality_status).select_from(invitations.join(candidate_table,
                 candidate_table.c.id==invitations.c.candidate_id)).where(invitations.c.batch_id==ident)).all()
             if not rows:raise ValueError('Empty invitation batch cannot be approved')
+            templates={}
             for row in rows:
                 candidate=c.execute(select(candidate_table).where(candidate_table.c.id==row.candidate_id)).mappings().one()
                 personalization=json.loads(row.personalization or '{}')
-                synthetic=service.validate_invitation_personalization(c,candidate,personalization,row.recipient)
-                if row.personalization_quality_status!='PASS' and not synthetic:
-                    raise ValueError('Every invitation must pass the current personalization quality gate')
+                template_version=row.template_version or DEFAULT_TEMPLATE_VERSION
+                if template_version not in templates:
+                    if template_version==DEFAULT_TEMPLATE_VERSION:
+                        from .template import DEFAULT_INVITATION_BODY, DEFAULT_INVITATION_SUBJECT
+                        template={'subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY}
+                    else:
+                        match=re.fullmatch(r'invitation-template-v(\d+)',template_version)
+                        saved=(c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+                            email_templates.c.version==int(match.group(1)))).mappings().first() if match else None)
+                        if not saved:
+                            raise ValueError(f'Invitation template version {template_version} is unavailable; approval is blocked until its historical template is restored')
+                        template=dict(saved)
+                    templates[template_version]=template
+                template=templates[template_version]
+                generic=is_generic_invitation_template(template)
+                if not generic:
+                    synthetic=service.validate_invitation_personalization(c,candidate,personalization,row.recipient)
+                    if row.personalization_quality_status!='PASS' and not synthetic:
+                        raise ValueError('Every invitation must pass the current personalization quality gate')
+                expected_subject,expected_body=render(row.company_name,row.website,personalization,row.form_url,
+                    row.reference,record=candidate,template_config=template,identity={
+                        'sender':row.sender_email,'sender_name':row.sender_name,'reply_to':row.reply_to,
+                        'researcher_name':row.researcher_name,'university_affiliation':row.university_affiliation})
+                if row.subject!=expected_subject or row.body!=expected_body:
+                    raise ValueError('An invitation no longer matches its saved template and substitutions; refresh the reviewed package before approval')
             stamp=now();actor=request.state.session['email']
             c.execute(batches.update().where(batches.c.id==ident).values(pilot_review_status='APPROVED',pilot_review_sha256=digest,
                 pilot_reviewed_by=actor,pilot_reviewed_at=stamp))

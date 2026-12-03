@@ -5081,6 +5081,76 @@ def test_postgres_historical_1620_contact_route_and_legacy_kind_are_eligible(iso
     assert projected['eligible'] is True
 
 
+def test_incident_projection_keeps_review_counts_current_and_bounds_all_matching_preview(db):
+    from outreach_v2.db import suppressions
+    from outreach_v2.service import backfill_contact_eligibility_cache,contact_readiness_counts,preview_generation
+    candidate(db,'incident-review-ready',email='hello@incident-review.org',
+        website='https://incident-review.org',name='Incident Review Ready',fixture=False)
+    candidate(db,'incident-review-suppressed',email='hello@suppressed-review.org',
+        website='https://suppressed-review.org',name='Incident Review Suppressed',fixture=False)
+    with db.transaction() as c:
+        c.execute(contacts.delete().where(contacts.c.candidate_id=='incident-review-suppressed'))
+    backfill_contact_eligibility_cache(db)
+    before=contact_readiness_counts(db)
+    assert before['eligible_for_invitation_drafting']==1
+    selection={'all_matching':True,'filters':{'q':'Incident Review'}}
+    preview=preview_generation(db,selection)
+    assert preview['selected_total']==1
+    assert preview['valid_recipient_count']==1
+    assert preview['excluded_count']==0
+    explicit=preview_generation(db,{'ids':['incident-review-suppressed']})
+    assert explicit['selected_total']==1 and explicit['valid_recipient_count']==0
+    assert explicit['excluded_count']==1
+    with db.transaction() as c:
+        c.execute(suppressions.insert().values(email='hello@incident-review.org',
+            reason='incident projection invalidation',recorded_at=now()))
+    after=contact_readiness_counts(db)
+    assert after['eligible_for_invitation_drafting']==0
+    suppressed_preview=preview_generation(db,{'ids':['incident-review-ready']})
+    assert suppressed_preview['selected_total']==1 and suppressed_preview['valid_recipient_count']==0
+    assert suppressed_preview['excluded_count']==1
+    with db.transaction() as c:
+        c.execute(suppressions.delete().where(suppressions.c.email=='hello@incident-review.org'))
+    restored=contact_readiness_counts(db)
+    assert restored['eligible_for_invitation_drafting']==1
+    with db.transaction() as c:
+        c.execute(candidates.update().where(candidates.c.id=='incident-review-ready').values(
+            website='https://changed-incident-review.example',domain='changed-incident-review.example'))
+    changed=contact_readiness_counts(db)
+    assert changed['eligible_for_invitation_drafting']==0
+
+
+def test_postgres_incident_projection_triggers_and_review_path(isolated_postgres_db,monkeypatch):
+    from outreach_v2.db import suppressions
+    from outreach_v2.service import backfill_contact_eligibility_cache,contact_readiness_counts
+    from uuid import uuid4
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
+    token=uuid4().hex[:10];ident='pg-incident-review-'+token
+    email=f'hello-{token}@incident-review.org'
+    candidate(isolated_postgres_db,ident,email=email,website='https://incident-review.org',
+        name='Incident Review '+token,fixture=False)
+    backfill_contact_eligibility_cache(isolated_postgres_db)
+    before=contact_readiness_counts(isolated_postgres_db)['eligible_for_invitation_drafting']
+    assert before>=1
+    preview=preview_generation(isolated_postgres_db,{'all_matching':True,'filters':{'q':'Incident Review '+token}})
+    assert preview['selected_total']==1 and preview['valid_recipient_count']==1
+    with isolated_postgres_db.transaction() as c:
+        c.execute(suppressions.insert().values(email=email,reason='projection test',recorded_at=now()))
+    assert contact_readiness_counts(isolated_postgres_db)['eligible_for_invitation_drafting']==before-1
+    rejected=preview_generation(isolated_postgres_db,{'ids':[ident]})
+    assert rejected['selected_total']==1 and rejected['valid_recipient_count']==0
+    assert rejected['excluded_count']==1
+    with isolated_postgres_db.transaction() as c:
+        c.execute(suppressions.delete().where(suppressions.c.email==email))
+    assert contact_readiness_counts(isolated_postgres_db)['eligible_for_invitation_drafting']==before
+    with isolated_postgres_db.transaction() as c:
+        c.execute(candidates.update().where(candidates.c.id==ident).values(
+            website='https://changed-incident-review.org',domain='changed-incident-review.org'))
+    assert contact_readiness_counts(isolated_postgres_db)['eligible_for_invitation_drafting']==before-1
+
+
 def test_postgres_compact_batch_summary_uses_bounded_queries(isolated_postgres_db,monkeypatch):
     from time import perf_counter
     from sqlalchemy import event

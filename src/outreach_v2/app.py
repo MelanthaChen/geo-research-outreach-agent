@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio,hmac,json,os,uuid,hashlib,secrets,re,csv,io
+import asyncio,hmac,json,os,uuid,hashlib,secrets,re,csv,io,time,logging
 from collections import Counter
 from contextlib import asynccontextmanager
 import unicodedata
@@ -25,6 +25,7 @@ from outreach_agent.google_forms_integration import FORM_VIEW_URL,INVITATION_REF
 STATIC=Path(__file__).parent/'static'
 COOKIE='outreach_v2_session';CSRF='outreach_v2_csrf'
 EMAIL_RE=re.compile(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
+logger=logging.getLogger(__name__)
 HISTORICAL_CAMPAIGN_ID='screened-v2-a429c6055896ef7a'
 HISTORICAL_AUTHORIZATION_ID='personalization-auth-3deb7a626ac14f67bd7d31a060c6e4e6'
 HISTORICAL_EXECUTION_MANIFEST_SHA256='ff3bee5be6fe8370b5484eb4472e8a9d3d88be721b180d2eb2038599dcb7c0c1'
@@ -328,6 +329,8 @@ def create_app(database=None):
     @app.middleware('http')
     async def protect(request,call_next):
         path=request.url.path
+        started=time.perf_counter()
+        watched=path in {'/api/candidates','/api/admin/contact-readiness','/api/batches/preview'}
         try:
             if path.startswith('/api/') and path not in {'/api/auth/login','/api/auth/session','/api/internal/worker-tick','/api/internal/invitation-generation-tick','/api/internal/personalization-batch-tick','/api/internal/historical-screening-recovery-tick','/api/admin/invites/accept'}:
                 current=auth.session(db,request.cookies.get(COOKIE))
@@ -340,9 +343,13 @@ def create_app(database=None):
                 expected=os.environ.get('OUTREACH_PUBLIC_ORIGIN') or str(request.base_url).rstrip('/')
                 if origin and origin!=expected:return JSONResponse({'error':'Origin is not allowed'},403)
             response=await call_next(request)
-        except Exception:
+        except Exception as exc:
             # Do not leak SQL parameters, credentials or company data in failures.
+            if watched:logger.error('Request failed method=%s path=%s exception=%s duration_ms=%.1f',
+                request.method,path,type(exc).__name__,(time.perf_counter()-started)*1000)
             response=JSONResponse({'error':'Service unavailable. Check the configured database and server logs.'},503)
+        if watched:logger.info('Request complete method=%s path=%s status=%s duration_ms=%.1f',
+            request.method,path,response.status_code,(time.perf_counter()-started)*1000)
         response.headers['Cache-Control']='no-store'
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['Referrer-Policy']='same-origin'
@@ -468,7 +475,14 @@ def create_app(database=None):
     async def preview_invitation_batch(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
         body=await request.json()
-        return service.preview_generation(db,body)
+        started=time.perf_counter()
+        logger.info('Recipient preview started all_matching=%s selected_ids=%s',
+            bool(body.get('all_matching')),len(body.get('ids') or []))
+        result=service.preview_generation(db,body)
+        logger.info('Recipient preview finished selected=%s eligible=%s excluded=%s duration_ms=%.1f',
+            result['selected_total'],result['valid_recipient_count'],result['excluded_count'],
+            (time.perf_counter()-started)*1000)
+        return result
     @app.post('/api/batches')
     async def generate(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')

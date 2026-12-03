@@ -17,7 +17,7 @@ from .package import build_package
 from .template import BULK_SUBJECT, host, render
 from outreach_agent.google_forms_integration import prefilled_form_url
 
-MAX_ITEMS = 1000
+MAX_ITEMS = 3_055
 DEFAULT_CHUNK_SIZE = 25
 MAX_BATCH_ATTEMPTS = 8
 HEARTBEAT_STALE_AFTER = timedelta(minutes=2)
@@ -46,7 +46,7 @@ def _fingerprint(row):
 
 
 def enqueue(db, selection, request_key):
-    """Validate the reviewed preview and durably snapshot at most 1000 candidates."""
+    """Validate the reviewed preview and durably snapshot the eligible candidates."""
     if not isinstance(request_key, str) or not 16 <= len(request_key) <= 128:
         raise ValueError('A stable request key is required')
     if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256'}:
@@ -104,12 +104,16 @@ def enqueue(db, selection, request_key):
                 'candidate_id': row['id'], 'candidate_snapshot': dump({'row': frozen,
                     'fingerprint': _fingerprint(frozen), 'recipient_choice': choices.get(row['id'])}),
                 'recipient': recipient, 'status': 'PENDING', 'created_at': stamp})
-        c.execute(invitation_generation_items.insert(), items)
+            if len(items) == 100:
+                c.execute(invitation_generation_items.insert(), items)
+                items.clear()
+        if items:
+            c.execute(invitation_generation_items.insert(), items)
         c.execute(events.insert().values(id=uuid.uuid4().hex, entity_id=batch_id,
             event='INVITATION_BATCH_QUEUED', detail=dump({'selected_total': review['selected_total'],
-                'eligible_total': len(items), 'excluded_total': len(review['excluded']),
+                'eligible_total': len(eligible), 'excluded_total': len(review['excluded']),
                 'preview_sha256': review['preview_sha256'], 'chunk_size': DEFAULT_CHUNK_SIZE}), created_at=stamp))
-        return {'batch_id': batch_id, 'generation_status': 'QUEUED', 'total_items': len(items),
+        return {'batch_id': batch_id, 'generation_status': 'QUEUED', 'total_items': len(eligible),
                 'completed_items': 0, 'invitation_count': None, 'idempotent_replay': False}
 
 

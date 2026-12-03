@@ -5,15 +5,89 @@ on:
     branches: [codex/outreach-platform-rebuild]
 jobs:
   report-quality:
+    # Keep this job name stable because it is used as the required PR check.
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      frontend: ${{ steps.changed.outputs.frontend }}
+      report: ${{ steps.changed.outputs.report }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+        with:
+          fetch-depth: 0
+      - name: Detect relevant changes
+        id: changed
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            changed_files=$(git diff --name-only "$PR_BASE_SHA...$GITHUB_SHA")
+          elif [[ -n "${PUSH_BEFORE_SHA:-}" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            changed_files=$(git diff --name-only "$PUSH_BEFORE_SHA" "$GITHUB_SHA")
+          else
+            changed_files=$(git diff-tree --root --no-commit-id --name-only -r "$GITHUB_SHA")
+          fi
+
+          frontend=false
+          report=false
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            case "$file" in
+              src/outreach_v2/static/*|tests/rebuild/test_sidebar_cleanup.py)
+                frontend=true
+                ;;
+              .github/workflows/report-quality.yml)
+                # Workflow maintenance alone should not trigger DOCX tooling.
+                ;;
+              src/*|scripts/*|tests/*|templates/*|config/*|pyproject.toml|uv.lock|requirements*.txt)
+                # Backend, report code, report tests, and their dependencies
+                # retain the complete report-quality validation.
+                report=true
+                ;;
+              *)
+                # Documentation and unrelated assets do not need these checks.
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+          echo "Detected frontend=$frontend report=$report"
+
+      - name: Set up Python for frontend validation
+        if: steps.changed.outputs.frontend == 'true'
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sudo apt-get update && sudo apt-get install -y libreoffice-writer poppler-utils
-      - run: python -m pip install -e '.[dev]'
-      - run: python -m pytest tests/test_report_versioning.py tests/test_report_content_quality.py -q
-      - run: python scripts/build_report_qa_fixture.py
-      - run: python scripts/docx_report_qa.py /tmp/geo-report-qa-fixture.docx
+      - name: Install lightweight frontend test dependency
+        if: steps.changed.outputs.frontend == 'true'
+        run: python -m pip install pytest 'SQLAlchemy>=2,<3'
+      - name: Validate Outreach frontend
+        if: steps.changed.outputs.frontend == 'true'
+        run: |
+          python -m pytest tests/rebuild/test_sidebar_cleanup.py -q
+          node --check src/outreach_v2/static/app.js
+
+      - name: Set up Python for report validation
+        if: steps.changed.outputs.report == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install DOCX report tooling
+        if: steps.changed.outputs.report == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libreoffice-writer poppler-utils
+      - name: Install project dependencies
+        if: steps.changed.outputs.report == 'true'
+        run: python -m pip install -e '.[dev]'
+      - name: Run report-quality tests
+        if: steps.changed.outputs.report == 'true'
+        run: python -m pytest tests/test_report_versioning.py tests/test_report_content_quality.py -q
+      - name: Build report QA fixture
+        if: steps.changed.outputs.report == 'true'
+        run: python scripts/build_report_qa_fixture.py
+      - name: Check generated report quality
+        if: steps.changed.outputs.report == 'true'
+        run: python scripts/docx_report_qa.py /tmp/geo-report-qa-fixture.docx

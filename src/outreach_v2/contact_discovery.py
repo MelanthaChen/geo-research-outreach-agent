@@ -20,7 +20,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -40,7 +40,10 @@ from .service import (EMAIL_CONTACT_KINDS, EMAIL, exact_email_in_evidence,
 
 log=logging.getLogger(__name__)
 EMAIL_RE=re.compile(r"(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w-])",re.I)
-CONTACT_PATH_RE=re.compile(r"(?:^|/)(?:contact(?:us|[-_][a-z0-9-]+)?|about|locations?)(?:/|$)",re.I)
+CONTACT_PATH_RE=re.compile(
+    r"(?:^|/)(?:contact(?:us|[-_][a-z0-9-]+)?|about(?:[-_][a-z0-9-]+)?|"
+    r"locations?|business[-_]?(?:inquir(?:y|ies)|contact)|(?:corporate|organiz(?:ation|ational)|organisation)"
+    r"(?:[-_](?:contact|inquir(?:y|ies)|team))?)(?:/|$)",re.I)
 TERMINAL={'EMAIL_FOUND','NO_PUBLIC_EMAIL_FOUND','CONTACT_FORM_ONLY','ACCESS_BLOCKED','ROBOTS_DENIED',
     'RATE_LIMITED','FETCH_FAILED','EXTRACTION_FAILED','PURPOSE_REJECTED','EVIDENCE_REJECTED','MANUAL_REVIEW_REQUIRED'}
 ACTIVE={'QUEUED','PROCESSING','RETRY_PENDING'}
@@ -84,10 +87,13 @@ def _scope_query(scope):
     if scope=='A':selection=and_(known_page,~stored_email)
     elif scope=='B':selection=and_(~known_page,~stored_email)
     else:selection=and_(contact_exists,stored_email)
+    prior_or_active=exists(select(1).select_from(items.join(campaigns,
+        items.c.campaign_id==campaigns.c.id)).where(items.c.candidate_id==candidates.c.id,
+            or_(items.c.attempts>0,campaigns.c.status.in_(['RUNNING','PAUSED']))))
     return select(candidates).where(candidates.c.kind.in_(['company','hotel']),
         candidates.c.website.is_not(None),func.trim(candidates.c.website)!='',
         candidates.c.website_status=='VERIFIED',candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
-        ~_candidate_ineligible(candidates),selection,~ready_contact if scope=='C' else True)
+        ~_candidate_ineligible(candidates),~prior_or_active,selection,~ready_contact if scope=='C' else True)
 
 
 def preview(db):
@@ -371,8 +377,12 @@ def _extract(markup,url):
     for link in soup.select('a[href]'):
         href=html.unescape(link.get('href','')).strip()
         if href.casefold().startswith('mailto:'):
-            email=href[7:].split('?',1)[0].strip();label=' '.join(link.stripped_strings)
-            add(email,'MAILTO',f'mailto:{email} visible link text: {label}',label)
+            encoded_email=href[7:].split('?',1)[0].strip()
+            email=unquote(encoded_email,errors='replace').strip()
+            label=' '.join(link.stripped_strings)
+            context_node=link.find_parent(['p','li','address','td','dd','dt','section']) or link.parent
+            context=' '.join(context_node.stripped_strings) if context_node else label
+            add(email,'MAILTO',f'mailto:{encoded_email} decoded address: {email} visible link text: {label}',context)
     for email,fragment in _jsonld(soup):add(email,'PUBLIC_JSON_LD',fragment,fragment)
     return list(by_email.values()),visible_soup,text,soup
 
@@ -394,7 +404,14 @@ def _find_contact_links(soup,page_url,website):
         if not same_site(website,target):continue
         if not CONTACT_PATH_RE.search(urlparse(target).path or '/') and not re.search(r'contact|about|location',' '.join(link.stripped_strings),re.I):continue
         if target not in urls:urls.append(target)
-    return urls
+    def priority(target):
+        path=urlparse(target).path.casefold().replace('_','-')
+        if re.search(r'(?:^|/)contact(?:-us|-[a-z0-9-]+)?(?:/|$)',path):return 0
+        if re.search(r'(?:^|/)about(?:-[a-z0-9-]+)?(?:/|$)',path):return 1
+        if re.search(r'(?:^|/)business-?(?:inquiry|inquiries|contact)(?:/|$)',path):return 2
+        if re.search(r'(?:^|/)(?:corporate|organiz(?:ation|ational)|organisation)(?:-?(?:contact|inquiries|team))?(?:/|$)',path):return 3
+        return 4
+    return sorted(urls,key=priority)
 
 
 def _discovery_result(candidate,contact_rows,*,fetcher=None,request_pacer=None):

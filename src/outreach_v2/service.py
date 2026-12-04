@@ -4,7 +4,7 @@ from collections import Counter
 import re
 from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
-from sqlalchemy import select,func,and_,or_,exists,case,true
+from sqlalchemy import select,func,and_,or_,exists,case,true,union_all,literal
 from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
 from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site,is_generic_invitation_template
 from .migrate import dump,parse,sha,unpack
@@ -224,17 +224,23 @@ def contact_readiness_counts(db):
 def authorized_email_count():
     return select(func.count(func.distinct(func.lower(contacts.c.email)))).where(invitation_contacts()).correlate(candidates).scalar_subquery()
 
-def has_authorized_email():
-    """Use the maintained contact projection for UI reads, with a live fallback."""
-    cached=exists(select(contact_eligibility_cache.c.candidate_id).where(
-        contact_eligibility_cache.c.candidate_id==candidates.c.id,
-        ~has_confirmed_sent_recipient(contact_eligibility_cache.c.email)).correlate(candidates))
+def eligible_contact_population():
+    """Use the projection for reads, with an authoritative fallback before backfill."""
     initialized=func.coalesce(select(contact_eligibility_state.c.initialized).where(
         contact_eligibility_state.c.id==1).scalar_subquery(),False)
-    authoritative=exists(select(contacts.c.id).where(
-        contacts.c.candidate_id==candidates.c.id,invitation_contacts(),
-        ~has_confirmed_sent_recipient(contacts.c.email)).correlate(candidates))
-    return case((initialized,cached),else_=authoritative)
+    cached=select(contact_eligibility_cache.c.candidate_id.label('candidate_id'),
+        contact_eligibility_cache.c.email.label('email')).where(initialized)
+    live=select(contacts.c.candidate_id.label('candidate_id'),
+        func.lower(contacts.c.email).label('email')).select_from(
+            contacts.join(candidates,candidates.c.id==contacts.c.candidate_id)).where(
+                ~initialized,invitation_contacts())
+    return union_all(cached,live).subquery()
+
+def has_authorized_email():
+    contact_rows=eligible_contact_population()
+    return exists(select(contact_rows.c.candidate_id).where(
+        contact_rows.c.candidate_id==candidates.c.id,
+        contact_rows.c.email.not_in(confirmed_sent_recipients())).correlate(candidates))
 
 def refresh_contact_eligibility_projection(connection):
     """Atomically refresh contact eligibility invalidations before UI reads."""
@@ -308,14 +314,13 @@ def has_confirmed_sent_invitation(candidate_id=candidates.c.id):
             sent_invitation.c.candidate_id==candidate_id,
             invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES)))
 
-def has_confirmed_sent_recipient(recipient):
-    """A confirmed send to the same address prevents cross-company duplicate sends."""
-    sent_invitation=invitations.alias('sent_recipient_invitation')
-    sent_batch=batches.alias('sent_recipient_batch')
-    return exists(select(sent_invitation.c.id).select_from(
+def confirmed_sent_recipients():
+    sent_invitation=invitations.alias('sent_recipient_set_invitation')
+    sent_batch=batches.alias('sent_recipient_set_batch')
+    return select(func.lower(sent_invitation.c.recipient)).select_from(
         sent_invitation.join(sent_batch,sent_invitation.c.batch_id==sent_batch.c.id)).where(
-            func.lower(sent_invitation.c.recipient)==func.lower(recipient),
-            invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES)))
+            sent_invitation.c.recipient.is_not(None),
+            invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES))
 
 def verified_accepted_consent(invitation=invitations):
     """Consent accepted only by the persisted verified YES+YES ingestion path."""
@@ -544,11 +549,19 @@ def candidate_filter_predicates(filters, *, invitation_template=None):
     This keeps the table total and Select All population aligned with the bulk
     recipient preview while leaving other status views unchanged.
     """
-    clauses=predicates(filters)
-    if (filters or {}).get('primary_status')=='PENDING':
+    pending=(filters or {}).get('primary_status')=='PENDING'
+    base_filters={key:value for key,value in (filters or {}).items() if not (pending and key=='primary_status')}
+    clauses=predicates(base_filters)
+    if pending:
         ready=invitation_readiness_expression(
             require_personalization=not is_generic_invitation_template(invitation_template))
-        clauses.append(ready)
+        accepted=exists(select(invitations.c.id).where(
+            invitations.c.candidate_id==candidates.c.id,verified_accepted_consent(invitations)))
+        declined=exists(select(invitations.c.id).where(
+            invitations.c.candidate_id==candidates.c.id,explicit_declined_consent(invitations)))
+        # READY already excludes confirmed sends and candidates without an
+        # authorized email; only explicit participation outcomes remain.
+        clauses.extend((~accepted,~declined,ready))
         # Use the same canonical (lowest normalized address) recipient that
         # generation uses, and keep only one candidate per recipient in a
         # bulk Pending selection. The projection has a live SQL fallback until
@@ -557,21 +570,17 @@ def candidate_filter_predicates(filters, *, invitation_template=None):
             return case(*[(func.lower(email).like(alias+'@%'),rank)
                 for rank,alias in enumerate(GENERAL_RECIPIENT_MAILBOXES)],
                 else_=len(GENERAL_RECIPIENT_MAILBOXES))
-        projected_email=select(contact_eligibility_cache.c.email).where(
-            contact_eligibility_cache.c.candidate_id==candidates.c.id,
-            ~has_confirmed_sent_recipient(contact_eligibility_cache.c.email)).order_by(
-                recipient_priority(contact_eligibility_cache.c.email),contact_eligibility_cache.c.email).limit(1).correlate(candidates).scalar_subquery()
-        live_email=select(func.lower(contacts.c.email)).where(
-            contacts.c.candidate_id==candidates.c.id,invitation_contacts(),
-            ~has_confirmed_sent_recipient(contacts.c.email)).order_by(
-                recipient_priority(contacts.c.email),func.lower(contacts.c.email)).limit(1).correlate(candidates).scalar_subquery()
-        initialized=func.coalesce(select(contact_eligibility_state.c.initialized).where(
-            contact_eligibility_state.c.id==1).scalar_subquery(),False)
-        recipient=case((initialized,projected_email),else_=live_email)
-        population=select(candidates.c.id.label('candidate_id'),recipient.label('recipient')).where(*clauses).subquery()
+        contact_rows=eligible_contact_population()
+        contact_ranked=select(contact_rows.c.candidate_id,contact_rows.c.email.label('recipient'),
+            func.row_number().over(partition_by=contact_rows.c.candidate_id,
+                order_by=(recipient_priority(contact_rows.c.email),contact_rows.c.email)).label('contact_rank')).where(
+                    contact_rows.c.email.not_in(confirmed_sent_recipients())).subquery()
+        best_recipient=select(contact_ranked.c.candidate_id,contact_ranked.c.recipient).where(
+            contact_ranked.c.contact_rank==1).subquery()
+        population=select(candidates.c.id.label('candidate_id'),best_recipient.c.recipient).select_from(
+            candidates.join(best_recipient,best_recipient.c.candidate_id==candidates.c.id)).where(*clauses).subquery()
         ranked=select(population.c.candidate_id,func.row_number().over(
-            partition_by=population.c.recipient,order_by=population.c.candidate_id).label('recipient_rank')).where(
-                population.c.recipient.is_not(None)).subquery()
+            partition_by=population.c.recipient,order_by=population.c.candidate_id).label('recipient_rank')).subquery()
         clauses.append(candidates.c.id.in_(select(ranked.c.candidate_id).where(ranked.c.recipient_rank==1)))
     return clauses
 
@@ -598,15 +607,22 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
             .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
         require_personalization=not is_generic_invitation_template(active_template)
         clauses=candidate_filter_predicates(filters,invitation_template=active_template)
-        status=primary_status_expression()
-        grouped=c.execute(select(status.label('status'),func.count().label('count'))
-            .select_from(candidates).where(*clauses).group_by(status)).all()
         status_counts={key:0 for key in STATUS_LABELS}
-        for item in grouped:
-            if item.status in status_counts:status_counts[item.status]=item.count
-        total=sum(status_counts.values())
-        ready_expr=invitation_readiness_expression(require_personalization=require_personalization)
-        eligible=c.scalar(select(func.count()).select_from(candidates).where(*clauses,ready_expr)) or 0
+        if filters.get('primary_status')=='PENDING':
+            total=c.scalar(select(func.count()).select_from(candidates).where(*clauses)) or 0
+            status_counts['PENDING']=total
+            eligible=total
+            status=literal('PENDING')
+            ready_expr=true()
+        else:
+            status=primary_status_expression()
+            grouped=c.execute(select(status.label('status'),func.count().label('count'))
+                .select_from(candidates).where(*clauses).group_by(status)).all()
+            for item in grouped:
+                if item.status in status_counts:status_counts[item.status]=item.count
+            total=sum(status_counts.values())
+            ready_expr=invitation_readiness_expression(require_personalization=require_personalization)
+            eligible=c.scalar(select(func.count()).select_from(candidates).where(*clauses,ready_expr)) or 0
         completed_count=c.scalar(select(func.count()).select_from(candidates).where(completed_personalization()))
         projected=[column for column in candidates.c if column.name!='personalization']
         query=select(*projected,status.label('primary_status'),ready_expr.label('invitation_ready')).where(*clauses).order_by(candidates.c.name,candidates.c.id)
@@ -1129,7 +1145,8 @@ def _recipient_review_rows(c,selection,invitation_template):
         # Count the whole selection and fetch only candidates passing the
         # existing bulk eligibility gate, from the same database snapshot.
         population=select(func.count().label('matching_total')).select_from(candidates).where(*clauses).subquery()
-        reviewable=select(candidates).where(*clauses,ready).subquery()
+        reviewable_clauses=clauses if (selection.get('filters') or {}).get('primary_status')=='PENDING' else [*clauses,ready]
+        reviewable=select(candidates).where(*reviewable_clauses).subquery()
         result=c.execute(select(population.c.matching_total,*reviewable.c).select_from(
             population.outerjoin(reviewable,true())).order_by(reviewable.c.id)).mappings()
         selected_total=0

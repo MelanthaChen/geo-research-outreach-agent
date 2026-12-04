@@ -291,17 +291,8 @@ def create_app(database=None):
         app.state.invitation_generation_runner_task=None
         app.state.contact_discovery_runner_status='DISABLED'
         app.state.contact_discovery_runner_task=None
-        from .invitation_generation_runner import enabled,interval_seconds,poll_loop
-        if enabled() and not db.postgres:
-            app.state.invitation_generation_runner_status='UNAVAILABLE_DATABASE_LOCKING'
-        elif enabled():
-            try:interval=interval_seconds()
-            except ValueError:app.state.invitation_generation_runner_status='INVALID_CONFIGURATION'
-            else:
-                stop=asyncio.Event();app.state.invitation_generation_runner_stop=stop
-                app.state.invitation_generation_runner_task=asyncio.create_task(
-                    poll_loop(db,stop,interval=interval))
-                app.state.invitation_generation_runner_status='RUNNING'
+        from .invitation_generation_runner import ensure_started
+        app.state.invitation_generation_runner_status=ensure_started(app,db)
         from . import contact_discovery
         if contact_discovery.enabled() and not db.postgres:
             app.state.contact_discovery_runner_status='UNAVAILABLE_DATABASE_LOCKING'
@@ -546,6 +537,7 @@ def create_app(database=None):
                             send_blocked_counts[row.batch_id]+=1
             from .invitation_generation import generation_display_status
             from .invitation_generation_runner import available as generation_runner_available
+            generation_task=getattr(request.app.state,'invitation_generation_runner_task',None)
             for item in rows:
                 counts=state_counts[item['id']]
                 item['invitation_counts']={key:int(counts[key]) for key in service.INVITATION_STATES if counts.get(key,0)}
@@ -565,6 +557,7 @@ def create_app(database=None):
                     'updated_at':item.get('generation_checkpoint_at'),
                     'created_at':item.get('created_at')}) if item.get('generation_status') else 'COMPLETED'
                 item['generation_runner_enabled']=generation_runner_available(db)
+                item['generation_runner_task_active']=bool(generation_task and not generation_task.done())
                 item['generation_pending_count']=generation_item_counts[item['id']].get('PENDING',0)
                 item['generation_processing_count']=generation_item_counts[item['id']].get('PROCESSING',0)
                 item['generation_generated_count']=generation_item_counts[item['id']].get('GENERATED',0)
@@ -581,7 +574,10 @@ def create_app(database=None):
         auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
         from .invitation_generation import progress
         from .invitation_generation_runner import available as generation_runner_available
-        return progress(db,ident)|{'runner_enabled':generation_runner_available(db)}
+        task=getattr(request.app.state,'invitation_generation_runner_task',None)
+        return progress(db,ident)|{'runner_enabled':generation_runner_available(db),
+            'runner_task_active':bool(task and not task.done()),
+            'runner_status':getattr(request.app.state,'invitation_generation_runner_status','DISABLED')}
     @app.post('/api/batches/{ident}/resume-generation')
     async def resume_invitation_generation(ident:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
@@ -590,6 +586,17 @@ def create_app(database=None):
             raise ValueError('Explicit confirmation is required to resume the same invitation snapshot')
         from .invitation_generation import resume
         return resume(db,ident)
+    @app.post('/api/batches/{ident}/recover-finalization')
+    async def recover_invitation_finalization(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN','OPERATOR')
+        body=await request.json()
+        if not isinstance(body,dict) or body!={'confirm_finalization_recovery':True}:
+            raise ValueError('Explicit confirmation is required to recover finalization from saved invitation results')
+        from .invitation_generation import recover_finalization
+        result=recover_finalization(db,ident,request.state.session['email'])
+        from .invitation_generation_runner import ensure_started
+        request.app.state.invitation_generation_runner_status=ensure_started(request.app,db)
+        return result|{'runner_status':request.app.state.invitation_generation_runner_status}
     @app.get('/api/batches/by-request-key/{key}')
     def batch_by_request_key(key:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')

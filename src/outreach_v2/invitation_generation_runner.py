@@ -51,6 +51,20 @@ def available(db) -> bool:
     return True
 
 
+def ensure_started(app,db) -> str:
+    """Start or restore the lifespan poller if it was not running."""
+    if not enabled():return 'DISABLED'
+    if not db.postgres:return 'UNAVAILABLE_DATABASE_LOCKING'
+    task=getattr(app.state,'invitation_generation_runner_task',None)
+    if task is not None and not task.done():return 'RUNNING'
+    try:delay=interval_seconds()
+    except ValueError:return 'INVALID_CONFIGURATION'
+    stop=asyncio.Event()
+    app.state.invitation_generation_runner_stop=stop
+    app.state.invitation_generation_runner_task=asyncio.create_task(poll_loop(db,stop,interval=delay))
+    return 'RUNNING'
+
+
 def run_once(db, *, allow_sqlite=False):
     """Claim and process durable work using the same PostgreSQL lock as API ticks."""
     if not enabled() or (not db.postgres and not allow_sqlite):

@@ -263,7 +263,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     (24, 'case-insensitive-contact-email-invalidation-index', {}),
     (25, 'case-insensitive-suppression-email-lookup-index', {}),
     (26, 'simplified-public-business-invitation-eligibility', {}),
-    (27, 'invitation-sending-groups', {'invitations': {'sending_group': 'INTEGER'}})]
+    (27, 'invitation-sending-groups', {'invitations': {'sending_group': 'INTEGER'}}),
+    (28, 'universal-invitation-greeting', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -444,6 +445,23 @@ class Database:
                             event='EMAIL_TEMPLATE_VERSION_ACTIVATED',
                             detail='{"kind":"INVITATION","version":%d,"created_by":"system:migration-v%d"}'%(next_version,version),
                             created_at=now()))
+                if version==28:
+                    from .template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+                    import uuid
+                    prior_body=DEFAULT_INVITATION_BODY.replace('Hi there,','Hello {{company_name}} Team,',1)
+                    active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
+                        email_templates.c.active.is_(True))).mappings().first()
+                    if active and active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==prior_body:
+                        next_version=(c.scalar(select(func.max(email_templates.c.version)).where(
+                            email_templates.c.template_kind=='INVITATION')) or 0)+1
+                        ident='email-template-'+uuid.uuid4().hex
+                        c.execute(email_templates.update().where(email_templates.c.id==active['id']).values(active=False))
+                        c.execute(email_templates.insert().values(id=ident,version=next_version,subject=active['subject'],body=DEFAULT_INVITATION_BODY,
+                            sender=active['sender'],sender_name=active['sender_name'],active=True,created_by='system:migration-v28',created_at=now(),
+                            template_kind='INVITATION',reply_to=active['reply_to'],researcher_name=active['researcher_name'],
+                            university_affiliation=active['university_affiliation']))
+                        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='EMAIL_TEMPLATE_VERSION_ACTIVATED',
+                            detail='{"kind":"INVITATION","created_by":"system:migration-v28","reason":"universal-greeting"}',created_at=now()))
                 c.execute(schema_migrations.insert().values(version=version, name=name, applied_at=now()))
         if self.postgres:
             self._apply_online_candidate_index_migration()

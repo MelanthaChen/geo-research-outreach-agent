@@ -45,7 +45,7 @@ def _fingerprint(row):
     return sha(dump({key: row.get(key) for key in fields}))
 
 
-def enqueue(db, selection, request_key):
+def enqueue(db, selection, request_key, sender_identity=None):
     """Validate the reviewed preview and durably snapshot the eligible candidates."""
     if not isinstance(request_key, str) or not 16 <= len(request_key) <= 128:
         raise ValueError('A stable request key is required')
@@ -83,12 +83,25 @@ def enqueue(db, selection, request_key):
 
         questionnaire = context.get('questionnaire')
         template = context.get('invitation_template')
+        if template:template=dict(template)
+        else:
+            from .template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+            import os
+            template={'subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY,
+                'reply_to':os.environ.get('OUTREACH_REPLY_TO',''),
+                'researcher_name':os.environ.get('OUTREACH_RESEARCHER_NAME',''),
+                'university_affiliation':os.environ.get('OUTREACH_UNIVERSITY_AFFILIATION','')}
+        import os
+        fallback_email=(sender_identity or {}).get('email') or os.environ.get('OUTREACH_INVITATION_SENDER') or os.environ.get('OUTREACH_REPLY_TO')
+        fallback_name=(sender_identity or {}).get('full_name') or os.environ.get('OUTREACH_RESEARCHER_NAME','')
+        if not template.get('sender'):template['sender']=fallback_email
+        if not template.get('sender_name'):template['sender_name']=fallback_name
         batch_id = 'batch-' + uuid.uuid4().hex
         stamp = now()
         snapshot = {
             'selection_hash': selection_hash,
             'questionnaire': dict(questionnaire) if questionnaire else None,
-            'template': dict(template) if template else None,
+            'template': template,
             'bulk_subject': BULK_SUBJECT,
             'recipients_per_file': recipients_per_file,
             'selection': selection_core,
@@ -146,7 +159,7 @@ def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
     env = __import__('os').environ
     return dict(id=invitation_id, candidate_id=row['id'], batch_id=None, reference=reference,
         recipient=recipient, website=row['website'], company_name=row['name'], subject=subject, body=body,
-        form_url=url, template_version=(f"invitation-template-v{template['version']}" if template else service.VERSION),
+        form_url=url, template_version=(f"invitation-template-v{template['version']}" if template and template.get('version') else service.VERSION),
         questionnaire_id=questionnaire['id'] if questionnaire else None,
         researcher_name=(template['researcher_name'] if template else env.get('OUTREACH_RESEARCHER_NAME')),
         university_affiliation=(template['university_affiliation'] if template else env.get('OUTREACH_UNIVERSITY_AFFILIATION')),

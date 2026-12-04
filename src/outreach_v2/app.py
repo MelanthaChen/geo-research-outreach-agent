@@ -76,6 +76,9 @@ def _invitation_sender_choices(connection):
         admin_users.c.role=='ADMIN',admin_users.c.status=='ACTIVE').order_by(admin_users.c.email)).scalars().all()
     choices=[];seen=set();verified=_verified_invitation_senders()
     identities=[(configured,'CONFIGURED_INVITATION_SENDER'),*((email,'ACTIVE_ADMIN') for email in admins)]
+    fallback_admin=os.environ.get('OUTREACH_ADMIN_EMAIL','chen.yuxuan9@northeastern.edu').strip()
+    if fallback_admin and fallback_admin.casefold() not in {str(email).casefold() for email in admins}:
+        identities.append((fallback_admin,'ACTIVE_ADMIN'))
     for address,source in identities:
         address=str(address or '').strip();key=address.casefold()
         if not address or key in seen:continue
@@ -473,11 +476,15 @@ def create_app(database=None):
     async def generate(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
         body = await request.json()
-        return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'))
+        sender_identity={'email':request.state.session['email'],
+            'full_name':(os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
+                if request.state.session['email'].casefold()==os.environ.get('OUTREACH_INVITATION_SENDER','').strip().casefold()
+                else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()}
+        return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'),sender_identity)
 
-    def prepare_batch(body, request_key):
+    def prepare_batch(body, request_key, sender_identity):
         from .invitation_generation import enqueue
-        result = enqueue(db, body, request_key)
+        result = enqueue(db, body, request_key, sender_identity=sender_identity)
         with db.transaction() as c:
             lifecycle=service.batch_invitation_state_summary(c,result['batch_id'])
         return result|{'review_status':'GENERATING' if result['generation_status'] not in {'COMPLETED','COMPLETED_WITH_EXCLUSIONS'} else 'PENDING_REVIEW',
@@ -1126,12 +1133,18 @@ def create_app(database=None):
         with db.transaction() as c:
             invitation_choices=_invitation_sender_choices(c)
             rows=[dict(r) for r in c.execute(select(email_templates).order_by(email_templates.c.version.desc())).mappings()]
+        active_invitation=next((r for r in rows if r['template_kind']=='INVITATION' and r['active']),None)
+        effective_sender=(active_invitation or {}).get('sender') or request.state.session['email']
+        effective_name=(active_invitation or {}).get('sender_name') or (os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip() if effective_sender.casefold()==invitation_sender.casefold() else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()
+        for choice in invitation_choices:
+            if choice['email'].casefold()==effective_sender.casefold() and effective_name:choice['display_name']=effective_name
         senders.extend(invitation_choices)
         if report_sender and graph_ready:
             senders.append({'kind':'REPORT','email':report_sender,'display_name':'','authorization':'Configured Microsoft Graph report sender',
                 'identity_source':'REPORT_CONFIGURATION','selectable':True,'delivery_authorized':True,
                 'delivery_status':'Configured Microsoft Graph report sender'})
-        return {'rows':rows,'authorized_senders':senders,
+        return {'rows':rows,'authorized_senders':senders,'sender_configuration':{'email':effective_sender,'full_name':effective_name,
+            'delivery_authorized':effective_sender.casefold() in _verified_invitation_senders()},
             'defaults':{'INVITATION':{'subject':__import__('outreach_v2.template',fromlist=['DEFAULT_INVITATION_SUBJECT']).DEFAULT_INVITATION_SUBJECT,
                 'body':__import__('outreach_v2.template',fromlist=['DEFAULT_INVITATION_BODY']).DEFAULT_INVITATION_BODY,
                 'sender':invitation_sender,'sender_name':os.environ.get('OUTREACH_INVITATION_SENDER_NAME',''),
@@ -1166,10 +1179,40 @@ def create_app(database=None):
     @app.post('/api/admin/email-templates')
     async def save_email_template(request:Request):
         auth.require_role(request.state.session,'ADMIN')
-        body=await request.json();subject=str(body.get('subject') or '');content=str(body.get('body') or '')
+        body=await request.json();sender_only=bool(body.get('sender_only'));subject=str(body.get('subject') or '');content=str(body.get('body') or '')
         sender=str(body.get('sender') or '').strip()
         kind=str(body.get('kind') or 'REPORT').strip().upper()
         if kind not in {'REPORT','INVITATION'}:raise ValueError('Template kind must be REPORT or INVITATION')
+        if sender_only:
+            if kind!='INVITATION':raise ValueError('Sender-only save applies to invitation mail')
+            with db.transaction() as c:
+                active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))).mappings().first()
+                base=dict(active) if active else {}
+            if not base:
+                from .template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+                base={'subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY,'reply_to':os.environ.get('OUTREACH_REPLY_TO',''),
+                    'researcher_name':os.environ.get('OUTREACH_RESEARCHER_NAME',''),'university_affiliation':os.environ.get('OUTREACH_UNIVERSITY_AFFILIATION','')}
+            sender_name=str(body.get('sender_name') or '').strip()
+            if not sender_name:raise ValueError('Enter the sender’s full name as well as the From email address')
+            from .template import validate_invitation_template
+            validate_invitation_template(base['subject'],base['body'],sender=sender,sender_name=sender_name,reply_to=base.get('reply_to'),
+                researcher_name=base.get('researcher_name'),university_affiliation=base.get('university_affiliation'))
+            with db.transaction(serialized=True) as c:
+                if not _invitation_sender_allowed(c,sender):raise ValueError('Invitation sender must be the configured sender or an ACTIVE ADMIN identity')
+                configured_sender=os.environ.get('OUTREACH_INVITATION_SENDER','').strip()
+                configured_name=os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
+                if sender.casefold()==configured_sender.casefold() and configured_name and sender_name.casefold()!=configured_name.casefold():
+                    raise ValueError('Sender full name must match the configured researcher identity')
+                version=(c.scalar(select(func.max(email_templates.c.version)).where(email_templates.c.template_kind=='INVITATION')) or 0)+1
+                ident='email-template-'+uuid.uuid4().hex
+                c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION').values(active=False))
+                c.execute(email_templates.insert().values(id=ident,version=version,subject=base['subject'],body=base['body'],sender=sender,
+                    sender_name=sender_name or None,active=True,created_by=request.state.session['email'],created_at=now(),template_kind='INVITATION',
+                    reply_to=base.get('reply_to'),researcher_name=base.get('researcher_name'),university_affiliation=base.get('university_affiliation')))
+                c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_SENDER_CONFIGURATION_SAVED',
+                    detail=json.dumps({'sender':sender,'sender_name':sender_name,'created_by':request.state.session['email']},sort_keys=True),created_at=now()))
+            return {'id':ident,'version':version,'kind':'INVITATION','active':True,'sender':sender,'sender_name':sender_name,
+                'delivery_authorized':sender.casefold() in _verified_invitation_senders()}
         reply_to=str(body.get('reply_to') or '').strip()
         sender_name=str(body.get('sender_name') or '').strip()
         researcher_name=str(body.get('researcher_name') or '').strip()

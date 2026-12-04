@@ -1208,7 +1208,7 @@ def test_admin_can_version_existing_questionnaire_and_email_preset(db,monkeypatc
     report_preview=client.post(f"/api/admin/email-templates/{saved.json()['id']}/preview",headers=headers,json={'company_name':'Sample Company'})
     assert report_preview.status_code==200 and report_preview.json()['status']=='REVIEW_PREVIEW_NOT_SENT'
     assert report_preview.json()['subject']=='Sample Company research report' and report_preview.json()['sent'] is False
-    assert client.post(f"/api/admin/email-templates/{saved.json()['id']}/activate",headers=headers,json={}).status_code==200
+    assert client.post(f"/api/admin/email-templates/{saved.json()['id']}/activate",headers=headers,json={}).status_code==404
     candidate(db,ident='questionnaire-check',email='check@external-example.org',website='https://check.external-example.org',
         name='Questionnaire Check',fixture=False)
     package=invite(db,['questionnaire-check'],key='questionnaire-versioned-package-123')
@@ -1217,7 +1217,7 @@ def test_admin_can_version_existing_questionnaire_and_email_preset(db,monkeypatc
     assert saved['questionnaire_id']==second.json()['id']
     assert 'entry.123456' in saved['form_url'] and form.split('/viewform')[0] in saved['form_url']
 
-def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_subject(db,monkeypatch):
+def test_invitation_template_edits_active_record_without_history_and_keeps_shared_bulk_subject(db,monkeypatch):
     from argon2 import PasswordHasher
     from fastapi.testclient import TestClient
     from outreach_v2.app import create_app
@@ -1242,6 +1242,7 @@ def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_s
     second=client.post('/api/admin/email-templates',headers=headers,json=template)
     assert first.status_code==second.status_code==200
     assert first.json()['active'] is True and second.json()['active'] is True
+    assert first.json()['id']==second.json()['id'] and 'version' not in second.json()
     preview=client.post(f"/api/admin/email-templates/{second.json()['id']}/preview",headers=headers,json={'company_name':'Preview Company'})
     assert preview.status_code==200 and preview.json()['status']=='REVIEW_PREVIEW_NOT_SENT'
     assert preview.json()['reference']=='PREVIEW-NOT-SENDABLE' and preview.json()['sent'] is False
@@ -1249,15 +1250,16 @@ def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_s
     assert any(s['kind']=='INVITATION' and s['email']=='researcher@northeastern.edu' for s in versions_response['authorized_senders'])
     versions=versions_response['rows']
     invitation_versions=[row for row in versions if row['template_kind']=='INVITATION']
-    assert len(invitation_versions)==2 and invitation_versions[0]['active'] is True and invitation_versions[1]['active'] is False
+    assert len(invitation_versions)==1 and invitation_versions[0]['active'] is True
     assert invitation_versions[0]['body']==template['body']
-    assert all(row['sender']=='researcher@northeastern.edu' and row['reply_to']=='reply@northeastern.edu' for row in invitation_versions)
+    assert invitation_versions[0]['sender']=='researcher@northeastern.edu' and invitation_versions[0]['reply_to']=='reply@northeastern.edu'
+    assert 'version' not in invitation_versions[0] and 'created_at' not in invitation_versions[0]
     candidate(db,ident='templated',email='contact@templated.org',website='https://templated.example',
         name='Templated Company',fixture=False)
     batch=invite(db,['templated'],key='versioned-template-stable-request')
     with db.transaction() as c:
         saved=c.execute(select(invitations).where(invitations.c.candidate_id=='templated')).mappings().one()
-    assert saved['template_version']==f"invitation-template-v{second.json()['version']}"
+    assert saved['template_version']=='invitation-template-v1'
     assert saved['subject']=='Templated Company research invitation'
     assert saved['sender_email']=='researcher@northeastern.edu' and saved['reply_to']=='reply@northeastern.edu'
     assert saved['body'].startswith('Hi there,') and 'Click here' in saved['body']
@@ -1294,6 +1296,8 @@ def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_s
         still_original=c.execute(select(invitations).where(invitations.c.candidate_id=='templated')).mappings().one()
     assert still_original['template_version']==saved['template_version'] and still_original['subject']==saved['subject']
     assert still_original['body']==saved['body'] and still_original['sender_name']=='Yuxuan Chen'
+    assert third.json()['id']==second.json()['id']
+    assert len([row for row in refreshed if row['template_kind']=='INVITATION'])==1
 
 def test_email_template_sender_choices_include_active_admins_but_not_inactive_and_preview_selected_identity(db,monkeypatch):
     from argon2 import PasswordHasher
@@ -1365,8 +1369,9 @@ def test_email_template_composer_uses_shared_full_width_email_and_removes_advanc
     assert '.rendered-body{width:100%;max-width:none' in css
     assert "const keys=[...new Set(expectedTokens)]" in app
     assert "['company_name','company_name','form_url','reference']" in app
-    assert "personalizedValues.recipient_name" in app  # only for explicitly opened historical versions
+    assert "mergeFieldValues.recipient_name" in app
     assert "recipient_name:values.recipient_name" not in app
+    assert "Version history" not in app and "Restore this version" not in app
 
 def test_fixed_professor_template_allows_email_only_sender_identity():
     from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,validate_invitation_template

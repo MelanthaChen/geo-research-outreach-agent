@@ -846,7 +846,10 @@ def create_app(database=None):
         senders=[]
         with db.transaction() as c:
             invitation_choices=_invitation_sender_choices(c)
-            rows=[dict(r) for r in c.execute(select(email_templates).order_by(email_templates.c.version.desc())).mappings()]
+            rows=[]
+            for record in c.execute(select(email_templates).where(email_templates.c.active.is_(True))
+                    .order_by(email_templates.c.version.desc())).mappings():
+                row=dict(record);row.pop('version',None);row.pop('created_at',None);rows.append(row)
         active_invitation=next((r for r in rows if r['template_kind']=='INVITATION' and r['active']),None)
         effective_sender=(active_invitation or {}).get('sender') or request.state.session['email']
         effective_name=(active_invitation or {}).get('sender_name') or (os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip() if effective_sender.casefold()==invitation_sender.casefold() else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()
@@ -916,15 +919,20 @@ def create_app(database=None):
                 configured_name=os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
                 if sender.casefold()==configured_sender.casefold() and configured_name and sender_name.casefold()!=configured_name.casefold():
                     raise ValueError('Sender full name must match the configured researcher identity')
-                version=(c.scalar(select(func.max(email_templates.c.version)).where(email_templates.c.template_kind=='INVITATION')) or 0)+1
-                ident='email-template-'+uuid.uuid4().hex
-                c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION').values(active=False))
-                c.execute(email_templates.insert().values(id=ident,version=version,subject=base['subject'],body=base['body'],sender=sender,
-                    sender_name=sender_name or None,active=True,created_by=request.state.session['email'],created_at=now(),template_kind='INVITATION',
-                    reply_to=base.get('reply_to'),researcher_name=base.get('researcher_name'),university_affiliation=base.get('university_affiliation')))
+                if active:
+                    ident,version=active['id'],active['version']
+                    c.execute(email_templates.update().where(email_templates.c.id==ident).values(sender=sender,
+                        sender_name=sender_name,created_by=request.state.session['email']))
+                else:
+                    ident='email-template-'+uuid.uuid4().hex
+                    version=(c.scalar(select(func.max(email_templates.c.version)).where(email_templates.c.template_kind=='INVITATION')) or 0)+1
+                    c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION').values(active=False))
+                    c.execute(email_templates.insert().values(id=ident,version=version,subject=base['subject'],body=base['body'],sender=sender,
+                        sender_name=sender_name,active=True,created_by=request.state.session['email'],created_at=now(),template_kind='INVITATION',
+                        reply_to=base.get('reply_to'),researcher_name=base.get('researcher_name'),university_affiliation=base.get('university_affiliation')))
                 c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_SENDER_CONFIGURATION_SAVED',
                     detail=json.dumps({'sender':sender,'sender_name':sender_name,'created_by':request.state.session['email']},sort_keys=True),created_at=now()))
-            return {'id':ident,'version':version,'kind':'INVITATION','active':True,'sender':sender,'sender_name':sender_name,
+            return {'id':ident,'kind':'INVITATION','active':True,'sender':sender,'sender_name':sender_name,
                 'delivery_authorized':sender.casefold() in _verified_invitation_senders()}
         reply_to=str(body.get('reply_to') or '').strip()
         sender_name=str(body.get('sender_name') or '').strip()
@@ -952,39 +960,28 @@ def create_app(database=None):
         with db.transaction(serialized=True) as c:
             if kind=='INVITATION' and not _invitation_sender_allowed(c,sender):
                 raise ValueError('Invitation sender is no longer an ACTIVE authorized template identity')
-            version=(c.scalar(select(func.max(email_templates.c.version)).where(email_templates.c.template_kind==kind)) or 0)+1
-            ident='email-template-'+uuid.uuid4().hex
-            c.execute(email_templates.update().where(email_templates.c.template_kind==kind).values(active=False))
-            c.execute(email_templates.insert().values(id=ident,version=version,subject=subject,body=content,sender=sender or None,sender_name=sender_name or None,
-                active=True,created_by=request.state.session['email'],created_at=now(),template_kind=kind,
-                reply_to=reply_to or None,researcher_name=researcher_name or None,university_affiliation=affiliation or None))
-            c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='EMAIL_TEMPLATE_VERSION_ACTIVATED',
-                detail=json.dumps({'kind':kind,'version':version,'created_by':request.state.session['email']},sort_keys=True),created_at=now()))
-        return {'id':ident,'version':version,'kind':kind,'active':True,
+            active=c.execute(select(email_templates).where(email_templates.c.template_kind==kind,
+                email_templates.c.active.is_(True)).order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+            if active:
+                ident,version=active['id'],active['version']
+                c.execute(email_templates.update().where(email_templates.c.id==ident).values(subject=subject,body=content,
+                    sender=sender or None,sender_name=sender_name or None,reply_to=reply_to or None,
+                    researcher_name=researcher_name or None,university_affiliation=affiliation or None,
+                    created_by=request.state.session['email']))
+                c.execute(email_templates.update().where(email_templates.c.template_kind==kind,
+                    email_templates.c.id!=ident,email_templates.c.active.is_(True)).values(active=False))
+            else:
+                version=(c.scalar(select(func.max(email_templates.c.version)).where(email_templates.c.template_kind==kind)) or 0)+1
+                ident='email-template-'+uuid.uuid4().hex
+                c.execute(email_templates.update().where(email_templates.c.template_kind==kind).values(active=False))
+                c.execute(email_templates.insert().values(id=ident,version=version,subject=subject,body=content,sender=sender or None,
+                    sender_name=sender_name or None,active=True,created_by=request.state.session['email'],created_at=now(),template_kind=kind,
+                    reply_to=reply_to or None,researcher_name=researcher_name or None,university_affiliation=affiliation or None))
+            c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='EMAIL_TEMPLATE_SAVED',
+                detail=json.dumps({'kind':kind,'actor':request.state.session['email']},sort_keys=True),created_at=now()))
+        return {'id':ident,'kind':kind,'active':True,
             'sender_configured':bool(configured_sender and sender.lower()==configured_sender.lower()),
             'delivery_authorized':delivery_authorized if kind=='INVITATION' else True}
-
-    @app.post('/api/admin/email-templates/{ident}/activate')
-    async def activate_email_template(ident:str,request:Request):
-        auth.require_role(request.state.session,'ADMIN')
-        with db.transaction(serialized=True) as c:
-            row=c.execute(select(email_templates).where(email_templates.c.id==ident)).mappings().first()
-            if not row:raise LookupError('Email template version not found')
-            if row['template_kind']=='INVITATION':
-                if not _invitation_sender_allowed(c,row['sender']):
-                    raise ValueError('This sender is no longer the configured sender or an ACTIVE ADMIN identity')
-                from .template import validate_invitation_template
-                validate_invitation_template(row['subject'],row['body'],sender=row['sender'],sender_name=row.get('sender_name'),
-                    reply_to=row['reply_to'],researcher_name=row['researcher_name'],university_affiliation=row['university_affiliation'])
-            else:
-                from .template import validate_report_template
-                validate_report_template(row['subject'],row['body'],sender=row['sender'] or '',
-                    reply_to=row['reply_to'] or '',sender_name=row.get('sender_name') or '')
-            c.execute(email_templates.update().where(email_templates.c.template_kind==row['template_kind']).values(active=False))
-            c.execute(email_templates.update().where(email_templates.c.id==ident).values(active=True))
-            c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='EMAIL_TEMPLATE_ACTIVATED',
-                detail=json.dumps({'kind':row['template_kind'],'version':row['version'],'actor':request.state.session['email']},sort_keys=True),created_at=now()))
-        return {'id':ident,'kind':row['template_kind'],'version':row['version'],'active':True}
 
     @app.post('/api/admin/email-templates/{ident}/preview')
     async def preview_email_template(ident:str,request:Request):
@@ -1056,7 +1053,7 @@ def create_app(database=None):
         rendered_sample=({'candidate_id':sample['candidate_id'],'sample_name':sample['sample_name'],
             'recipient':sample['recipient'],'company_name':sample['company_name'],'form_url':sample['form_url'],
             'reference':sample['reference']} if sample else None)
-        return {'id':ident,'version':template['version'],'kind':template['template_kind'],'status':'REVIEW_PREVIEW_NOT_SENT',
+        return {'id':ident,'kind':template['template_kind'],'status':'REVIEW_PREVIEW_NOT_SENT',
             'subject':render_template(subject_template,values),'body':render_template(body_template,values),
             'sample':rendered_sample,
             'sender':sender if template['template_kind']=='INVITATION' else template['sender'],

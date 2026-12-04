@@ -857,7 +857,7 @@ def add_contact_from_first_party_page(db,ident,email,source_url,fetcher=None):
         'verification':'VERIFIED','purpose':verified['purpose_classification'],**verified}
 
 def recover_saved_first_party_contacts(db,limit=25,fetcher=None):
-    """Recheck saved, provenance-backed emails for a bounded personalized scope.
+    """Recheck saved, provenance-backed emails for a bounded candidate scope.
 
     No address is guessed or discovered from scratch. The exact saved address
     and source URL must first match preserved evidence and checksums, then the

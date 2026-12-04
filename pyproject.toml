@@ -11,10 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
   "beautifulsoup4>=4.12,<5",
   "httpx>=0.27,<1",
-  "pydantic>=2.8,<3",
-  "PyYAML>=6.0,<7",
   "SQLAlchemy>=2.0,<3",
-  "typer>=0.12,<1",
   "python-docx>=1.1,<2",
   "openpyxl>=3.1,<4",
   "argon2-cffi>=23.1,<26",
@@ -25,7 +22,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0,<9"]
-crawl4ai = ["crawl4ai==0.9.4"]
 contact_browser = ["playwright>=1.48,<2"]
 gmail = [
   "google-api-python-client>=2.0,<3",
@@ -33,20 +29,13 @@ gmail = [
   "google-auth-oauthlib>=1.0,<2",
   "keyring>=25,<27",
 ]
-microsoft_graph = ["msal>=1.30,<2"]
-mail_merge = ["openpyxl>=3.1,<4"]
 cloud = ["psycopg[binary]>=3.2,<4"]
-openstreetmap = ["osmium>=4.0,<5"]
-
-[project.scripts]
-outreach-agent = "outreach_agent.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-outreach_agent = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js"]
-outreach_v2 = ["static/*.html", "static/*.css", "static/*.js", "templates/*", "demo_data/*.json"]
+outreach_v2 = ["static/*.html", "static/*.css", "static/*.js", "templates/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

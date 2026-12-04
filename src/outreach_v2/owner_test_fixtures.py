@@ -8,10 +8,6 @@ OWNER_TEST_FIXTURES = {
         'website': 'https://geo-ai-resume.vercel.app',
         'recipient': 'yuxuan.chen.1031@outlook.com',
     },
-    'whisker-haven-owner-demo-20261023-v1': {
-        'website': 'https://whisker-haven-demo.vercel.app/',
-        'recipient': 'yuxaun.chen.1031@outlook.com',
-    },
 }
 
 

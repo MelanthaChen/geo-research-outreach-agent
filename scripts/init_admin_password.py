@@ -12,7 +12,7 @@ import getpass
 import os
 from pathlib import Path
 
-from outreach_agent.admin_auth import hash_password
+from argon2 import PasswordHasher
 
 
 def main() -> None:
@@ -23,7 +23,9 @@ def main() -> None:
     second = getpass.getpass("Repeat administrator password: ")
     if first != second:
         raise SystemExit("Passwords do not match")
-    value = hash_password(first) + "\n"
+    if len(first) < 12:
+        raise SystemExit("Administrator password must be at least 12 characters")
+    value = PasswordHasher().hash(first) + "\n"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(value, encoding="utf-8")
     os.chmod(args.output, 0o600)

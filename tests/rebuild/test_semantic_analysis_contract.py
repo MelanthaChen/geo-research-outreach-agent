@@ -153,17 +153,17 @@ def test_authorized_model_adapter_is_injectable_and_receives_grounding_contract(
 
 def test_deterministic_baseline_preserves_old_claim_but_refuses_to_call_it_semantically_verified():
     profile = {
-        "business_description": "Lagoon is a concept store, gallery, and creation space.",
+        "business_description": "Example Company is a concept store, gallery, and creation space.",
         "company_strength": "Its custom design service lets clients tailor a garment.",
         "claim_support": {"business_description": ["f1"], "company_strength": ["f1"]},
-        "evidence_profile": {"pages": [{"url": "https://lagoon.example/about"}],
-            "facts": [{"id": "f1", "statement": "Lagoon is a concept store, gallery, and creation space.",
-                       "evidence_excerpt": "Lagoon is a concept store, gallery, and creation space.",
-                       "source_urls": ["https://lagoon.example/about"],
+        "evidence_profile": {"pages": [{"url": "https://example-company.test/about"}],
+            "facts": [{"id": "f1", "statement": "Example Company is a concept store, gallery, and creation space.",
+                       "evidence_excerpt": "Example Company is a concept store, gallery, and creation space.",
+                       "source_urls": ["https://example-company.test/about"],
                        "attribution": "COMPANY_STATED"}]},
         "assessment": {"limitations": []}, "retrieved_at": "2026-10-28T12:00:00Z",
     }
-    result = DeterministicBaseline().analyze(company_name="Lagoon", website="https://lagoon.example/",
+    result = DeterministicBaseline().analyze(company_name="Example Company", website="https://example-company.test/",
                                              personalization=profile)
     assert result.claim_reviews[0].status is SupportStatus.NOT_VERIFIABLE_FROM_SAMPLE
     assert result.recommendation_decision == "ABSTAIN_NO_SEMANTIC_REVIEW"

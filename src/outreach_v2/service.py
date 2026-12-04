@@ -5,10 +5,10 @@ import re
 from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
 from sqlalchemy import select,func,and_,or_,exists,case,true,union_all,literal
-from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
-from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site
+from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
+from .template import render,VERSION,BULK_SUBJECT,EMAIL,same_site
 from .migrate import dump,parse,sha,unpack
-from .owner_test_fixtures import OWNER_TEST_FIXTURES, SYNTHETIC_CLASSIFICATION, synthetic_fixture_copy
+from .owner_test_fixtures import OWNER_TEST_FIXTURES
 from .contact_purpose import (GENERAL_LABEL, SPECIFIC_LABEL, UNCLASSIFIED_LABEL,
     RESTRICTED_LOCALPARTS,
     PLACEHOLDER_HOSTS, CONTACT_PATH_PATTERN, CONTACT_PATH_RE, GENERAL_CONTEXT_PATTERN, RESTRICTED_CONTEXT_PATTERN,
@@ -16,7 +16,7 @@ from .contact_purpose import (GENERAL_LABEL, SPECIFIC_LABEL, UNCLASSIFIED_LABEL,
     classify_public_contact_purpose)
 from outreach_agent.google_forms_integration import prefilled_form_url
 
-FILTERS={'kind','industry','location','contact','primary_status','completed_personalization','q'}
+FILTERS={'kind','industry','location','contact','primary_status','q'}
 CONTACT_VERIFICATION_MAX_AGE=timedelta(days=180)
 GENERAL_RECIPIENT_MAILBOXES=('info','contact','general','office','hello','business','inquiries','inquiry','enquiries','enquiry')
 INVITATION_BLOCKED_LOCALPARTS=('press','media','pr','newsletter','subscribe','career','careers','recruit','jobs',
@@ -92,13 +92,16 @@ def contact_block_reasons_for(contact,row,*,suppressed=False):
     verification=(contact.get('verification') or 'UNKNOWN').strip().upper()
     if verification in {'INVALID','REJECTED','SUPPRESSED'}:reasons.append('Contact has an explicitly blocked verification status')
     if contact.get('suppressed') or suppressed:reasons.append('Contact is suppressed')
-    if not INVITATION_EMAIL.fullmatch(email):reasons.append('Email address is syntactically invalid')
+    if not EMAIL.fullmatch(email):reasons.append('Email address is syntactically invalid')
     if not exact_email_in_evidence(email,contact.get('evidence')):reasons.append('Exact address is absent from preserved first-party evidence')
     if not same_official_business_site(row.get('website'),contact.get('source_url')):reasons.append('Source is not the candidate website')
     return reasons
 
 def _sql_email_pattern():
-    return func.replace(func.replace(func.lower(func.trim(contacts.c.email)),'.',r'\.'),'+',r'\+')
+    escaped=func.lower(func.trim(contacts.c.email))
+    for char in r'.^$*+?(){}[]|':
+        escaped=func.replace(escaped,char,'\\'+char)
+    return escaped
 
 def _sql_evidence_matches_contact():
     pattern=(r'(^|[^a-z0-9_.+-])' + _sql_email_pattern() + r'($|[^a-z0-9_.-]|[.](?:$|[\s,;:!?)]))')
@@ -189,7 +192,7 @@ def invitation_contacts():
         (email.like('%@'+host),email.like('%@%.'+host))],
         *[email.like('%@%.'+suffix) for suffix in ('example','test','invalid','localhost')])
     public_contact=and_(contacts.c.candidate_id==candidates.c.id,first_party,
-        email.regexp_match(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'),
+        email.regexp_match(r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$'),
         contacts.c.suppressed.is_(False),
         ~func.upper(func.coalesce(contacts.c.verification,'UNKNOWN')).in_(['INVALID','REJECTED','SUPPRESSED']),
         ~blocked_local,~blocked_path,~placeholder,_sql_evidence_matches_contact(),
@@ -205,12 +208,6 @@ def invitation_contacts():
 def email_contacts():
     """Shared public-evidence contact predicate for outreach workflows."""
     return invitation_contacts()
-
-def completed_personalization():
-    """The persisted semantic quality result is authoritative; legacy READY is a cache."""
-    return and_(candidates.c.personalization_quality_status=='PASS',
-        candidates.c.personalization_analysis_version=='semantic-openai-v1',
-        candidates.c.personalization_version>0,candidates.c.fixture.is_(False))
 
 def contact_readiness_counts(db):
     """Count actionable business candidates under the shared invitation rule."""
@@ -330,11 +327,11 @@ def confirmed_sent_recipients():
             invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES))
 
 def verified_accepted_consent(invitation=invitations):
-    """Consent accepted only by the persisted verified YES+YES ingestion path."""
+    """Consent accepted by verified historical YES+YES or current authorization YES."""
     return exists(select(submissions.c.id).where(
         submissions.c.invitation_id==invitation.c.id,
         submissions.c.status=='AUTHORIZED',
-        submissions.c.interest=='YES',submissions.c.authorization=='YES',
+        submissions.c.interest.in_(['YES','NOT_ASKED']),submissions.c.authorization=='YES',
         submissions.c.identity_provider=='GOOGLE_FORMS_VERIFIED',
         func.length(func.trim(func.coalesce(submissions.c.identity_verified_email,'')))>0,
         func.length(func.trim(func.coalesce(submissions.c.identity_reference,'')))>0,
@@ -363,7 +360,6 @@ def invitation_readiness_expression():
 INVITATION_STATES={
     'INVITATION_DRAFT':'Draft Generated',
     'INVITATION_PENDING_REVIEW':'Pending Review',
-    'INVITATION_EXPORTED':'Exported',
     'INVITATION_MANUALLY_SENT':'Sent (Manually Confirmed)',
     'INVITATION_PROVIDER_SENT':'Sent (Provider Confirmed)',
     'INVITATION_DISCARDED':'Discarded',
@@ -395,7 +391,6 @@ def invitation_state_expression(invitation=invitations,batch=batches):
         (and_(is_invitation,provider),'INVITATION_PROVIDER_SENT'),
         (and_(is_invitation,batch.c.discarded_at.is_not(None)),'INVITATION_DISCARDED'),
         (and_(is_invitation,batch.c.pilot_review_status.in_(['PENDING_REVIEW','BLOCKED_INCOMPLETE'])),'INVITATION_PENDING_REVIEW'),
-        (and_(is_invitation,batch.c.first_downloaded_at.is_not(None)),'INVITATION_EXPORTED'),
         (is_invitation,'INVITATION_DRAFT'),
         else_=None)
 
@@ -407,7 +402,6 @@ def invitation_status_payload(invitation,batch,*,state=None):
         'INVITATION_MANUALLY_SENT','INVITATION_PROVIDER_SENT'}
     return {'lifecycle_status':state,'status_label':INVITATION_STATES.get(state,'Draft Generated'),
         'send_status':state,'legacy_send_status_unsubstantiated':legacy_unsubstantiated,
-        'downloaded_at':batch.get('first_downloaded_at'),'download_count':int(batch.get('download_count') or 0),
         'discarded_at':batch.get('discarded_at'),'discarded_by':batch.get('discarded_by')}
 
 def _invitation_state_from_records(invitation,batch,*,provider_confirmed=False,manual_legacy=False):
@@ -419,7 +413,6 @@ def _invitation_state_from_records(invitation,batch,*,provider_confirmed=False,m
         return 'INVITATION_PROVIDER_SENT'
     if batch and batch.get('discarded_at'):return 'INVITATION_DISCARDED'
     if batch and batch.get('pilot_review_status') in {'PENDING_REVIEW','BLOCKED_INCOMPLETE'}:return 'INVITATION_PENDING_REVIEW'
-    if batch and batch.get('first_downloaded_at'):return 'INVITATION_EXPORTED'
     return 'INVITATION_DRAFT'
 
 def invitation_state_rows_query(batch_id=None):
@@ -454,7 +447,6 @@ def batch_state_from_counts(counts):
     if counts.get('INVITATION_MANUALLY_SENT',0)==total:return 'INVITATION_MANUALLY_SENT'
     if counts.get('INVITATION_PROVIDER_SENT',0)==total:return 'INVITATION_PROVIDER_SENT'
     if counts.get('INVITATION_DISCARDED',0)==total:return 'INVITATION_DISCARDED'
-    if counts.get('INVITATION_EXPORTED',0):return 'INVITATION_EXPORTED'
     if counts.get('INVITATION_PENDING_REVIEW',0):return 'INVITATION_PENDING_REVIEW'
     return 'INVITATION_DRAFT'
 
@@ -491,8 +483,8 @@ def status_reason(row, status):
     return {
         'PENDING':'No verified participation response is recorded.',
         'INVITED':'A genuine manual send confirmation or provider send record exists.',
-        'ACCEPTED':'Verified Google respondent identity and explicit YES+YES authorization are recorded.',
-        'REJECTED':'An explicit NO response to participation or authorization is recorded.',
+        'ACCEPTED':'Verified Google respondent identity and explicit research authorization YES are recorded.',
+        'REJECTED':'An explicit NO response to research authorization is recorded.',
         'NO_CONTACT':'No eligible, unsuppressed, first-party business email is available.',
     }[status]
 
@@ -516,18 +508,6 @@ def owner_test_recipient_authorized(c, row, recipient, *, saved_contacts=None, s
     return not bool(c.scalar(select(suppressions.c.email).where(
         func.lower(suppressions.c.email)==fixture['recipient'].casefold())))
 
-def validate_invitation_personalization(c, row, personalization, recipient=None):
-    """Apply the ordinary quality gate except for a verified exact owner fixture."""
-    synthetic=synthetic_fixture_copy(row,personalization)
-    if synthetic and recipient is not None and not owner_test_recipient_authorized(c,row,recipient):
-        raise ValueError('Synthetic test copy requires its exact unsuppressed OWNER_AUTHORIZED fixture recipient')
-    validate(personalization,row['website'],record=row)
-    if not synthetic and row.get('personalization_quality_status')!='PASS':
-        raise ValueError('Personalization quality is '+str(row.get('personalization_quality_status') or 'UNVERIFIED')+
-            (': '+str(row.get('personalization_quality_errors') or 'quality audit required')
-             if row.get('personalization_quality_errors') else ''))
-    return synthetic
-
 def predicates(filters):
     unknown=set(filters)-FILTERS
     if unknown:raise ValueError('Unknown filters: '+','.join(sorted(unknown)))
@@ -546,7 +526,6 @@ def predicates(filters):
         elif key=='primary_status':
             if value not in STATUS_LABELS: raise ValueError('Unknown primary status')
             clauses.append(primary_status_expression()==value)
-        elif key=='completed_personalization' and value=='1':clauses.append(completed_personalization())
     return clauses
 
 def candidate_filter_predicates(filters):
@@ -621,9 +600,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
             total=sum(status_counts.values())
             ready_expr=invitation_readiness_expression()
             eligible=c.scalar(select(func.count()).select_from(candidates).where(*clauses,ready_expr)) or 0
-        completed_count=c.scalar(select(func.count()).select_from(candidates).where(completed_personalization()))
-        projected=[column for column in candidates.c if column.name!='personalization']
-        query=select(*projected,status.label('primary_status'),ready_expr.label('invitation_ready')).where(*clauses).order_by(candidates.c.name,candidates.c.id)
+        query=select(*candidates.c,status.label('primary_status'),ready_expr.label('invitation_ready')).where(*clauses).order_by(candidates.c.name,candidates.c.id)
         if cursor_name is not None:
             query=query.where(or_(candidates.c.name>cursor_name,
                 and_(candidates.c.name==cursor_name,candidates.c.id>cursor_id)))
@@ -646,7 +623,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
             for related in c.execute(select(invitations.c.id,invitations.c.candidate_id,
                     invitations.c.consent_status,invitations.c.recipient,invitations.c.reference,
                     batches.c.id.label('batch_id'),batches.c.pilot_review_status,
-                    batches.c.first_downloaded_at,batches.c.download_count,batches.c.discarded_at,
+                    batches.c.discarded_at,
                     batches.c.discarded_by,invitation_state_expression().label('lifecycle_status'))
                     .select_from(invitations.join(batches,invitations.c.batch_id==batches.c.id))
                     .where(invitations.c.candidate_id.in_(ids))).mappings():
@@ -687,7 +664,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
         if has_more and rows:
             payload=json.dumps([rows[-1]['name'],rows[-1]['id']],separators=(',',':')).encode()
             next_cursor=base64.urlsafe_b64encode(payload).decode().rstrip('=')
-        return {'rows':rows,'total':total,'eligible_matching':eligible,'completed_personalization_count':completed_count,
+        return {'rows':rows,'total':total,'eligible_matching':eligible,
             'status_counts':status_counts,'page':page,'page_size':page_size,'next_cursor':next_cursor}
 
 def detail(db,ident):
@@ -695,7 +672,7 @@ def detail(db,ident):
         refresh_contact_eligibility_projection(c)
         row=c.execute(select(candidates).where(candidates.c.id==ident)).mappings().first()
         if not row:raise LookupError('Candidate not found')
-        row=dict(row);row['personalization']=parse(row['personalization'])
+        row=dict(row)
         # The exact same derived status expression powers the table, filters, and detail view.
         row['primary_status']=c.scalar(select(primary_status_expression()).where(candidates.c.id==ident))
         row['status_label']=STATUS_LABELS[row['primary_status']]
@@ -724,7 +701,6 @@ def detail(db,ident):
                     'source_path':row.get('source'),'source_archive_row_ref':row.get('source_ref'),
                     'source_row_checksum':row.get('source_checksum'),'website':row.get('website'),
                     'website_status':row.get('website_status'),'qualification':row.get('qualification'),
-                    'personalization_sources':row['personalization'].get('source_urls',[]),
                     'contacts':[{'source_ref':x.get('source_ref'),'source_checksum':x.get('source_checksum'),
                         'source_url':x.get('source_url'),'evidence':x.get('evidence'),
                         'verification':x.get('verification')} for x in row['contacts']]})}]
@@ -743,7 +719,7 @@ def saved_owner_fixture_invitation(db,ident):
         saved=c.execute(select(invitations.c.id,invitations.c.candidate_id,invitations.c.reference,
             invitations.c.recipient,invitations.c.website,invitations.c.company_name,
             invitations.c.subject,invitations.c.body,invitations.c.form_url,
-            invitations.c.template_version,invitations.c.personalization,invitations.c.generated_at
+            invitations.c.template_version,invitations.c.generated_at
         ).where(invitations.c.candidate_id==ident).order_by(invitations.c.generated_at.desc()).limit(1)).mappings().first()
         if not saved:
             raise LookupError('No saved invitation exists for this owner-controlled sample')
@@ -802,7 +778,7 @@ def _inspect_first_party_contact_page(email,website,source_url,fetcher=None):
     """Verify one saved address against a bounded live official-site page."""
     import html as html_lib
     from bs4 import BeautifulSoup
-    from .personalization import fetch_page
+    from .contact_discovery import fetch_page
     fetcher=fetcher or fetch_page
     normalized=(email or '').strip().casefold()
     if not EMAIL.fullmatch(normalized):raise ValueError('A valid email address is required')
@@ -881,7 +857,7 @@ def add_contact_from_first_party_page(db,ident,email,source_url,fetcher=None):
         'verification':'VERIFIED','purpose':verified['purpose_classification'],**verified}
 
 def recover_saved_first_party_contacts(db,limit=25,fetcher=None):
-    """Recheck saved, provenance-backed emails for a bounded personalized scope.
+    """Recheck saved, provenance-backed emails for a bounded candidate scope.
 
     No address is guessed or discovered from scratch. The exact saved address
     and source URL must first match preserved evidence and checksums, then the
@@ -892,8 +868,7 @@ def recover_saved_first_party_contacts(db,limit=25,fetcher=None):
         raise ValueError('Contact recovery is bounded to 1–25 candidates per invocation')
     scope=and_(candidates.c.kind.in_(['company','hotel']),candidates.c.fixture.is_(False),
         candidates.c.website_status=='VERIFIED',candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
-        candidates.c.suppressed.is_(False),candidates.c.personalization_quality_status=='PASS',
-        candidates.c.personalization_analysis_version=='semantic-openai-v1',candidates.c.personalization_version>0,
+        candidates.c.suppressed.is_(False),
         ~exists(select(invitations.c.id).where(invitations.c.candidate_id==candidates.c.id)))
     # Verification recheck is optional coverage enrichment, not eligibility.
     # Keep already-current contacts out of the refresh queue while allowing
@@ -932,8 +907,6 @@ def recover_saved_first_party_contacts(db,limit=25,fetcher=None):
                 if (not candidate_row or not contact_row or candidate_row['fixture'] or candidate_row['suppressed']
                     or candidate_row['website_status']!='VERIFIED'
                     or candidate_row['qualification'] not in {'ELIGIBLE','QUALIFIED'}
-                    or candidate_row['personalization_quality_status']!='PASS'
-                    or candidate_row['personalization_analysis_version']!='semantic-openai-v1'
                     or c.scalar(select(func.count()).select_from(invitations).where(
                         invitations.c.candidate_id==saved['candidate_id']))):
                     raise ValueError('Candidate left the bounded contact-recovery scope during verification')
@@ -984,7 +957,7 @@ def recover_saved_first_party_contacts(db,limit=25,fetcher=None):
         'pending':sum(item['status']=='PENDING_VERIFICATION' for item in outcomes),'outcomes':outcomes}
 
 def contact_readiness(c,row,*,contact_rows=None,suppressed_emails=None):
-    """An invitation-contact check independent from semantic personalization."""
+    """An invitation-contact check based on first-party evidence."""
     emails=authorized_contact_emails(c,row,contact_rows=contact_rows,suppressed_emails=suppressed_emails)
     if not emails:return {'contact_readiness':'MISSING_OR_UNAUTHORIZED','contact_readiness_reason':'No valid, unsuppressed email with exact evidence on the candidate website.'}
     return {'contact_readiness':'READY','contact_readiness_reason':'An exact, valid, unsuppressed email is supported by the candidate website.'}
@@ -998,9 +971,7 @@ def recipient_selection_key(email):
 
 def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
     reasons=[]
-    personalization=parse(row['personalization'])
-    synthetic_fixture=synthetic_fixture_copy(row,personalization)
-    if (row.get('fixture') and not synthetic_fixture) or row.get('kind') not in {'company','hotel'}:
+    if row.get('fixture') or row.get('kind') not in {'company','hotel'}:
         reasons.append('Candidate is not a real company or hotel')
     if not re.match(r'^https?://[^/\s]+\.[a-zA-Z]{2,}(/|$)',row.get('website') or ''):
         reasons.append('Candidate does not have a plausible official website URL')
@@ -1027,14 +998,6 @@ def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
         reasons.append('No single valid first-party business email')
         reasons.extend(contact_block_reasons(c,row,saved_contacts=saved_contacts,
             suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None))
-    if synthetic_fixture:
-        expected=OWNER_TEST_FIXTURES[row['id']]['recipient']
-        if len(emails)==1 and next(iter(emails))!=expected:
-            reasons.append('Synthetic test copy is restricted to its exact owner-authorized recipient')
-        elif len(emails)==1 and not owner_test_recipient_authorized(c,row,next(iter(emails)),
-                saved_contacts=saved_contacts,
-                suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None):
-            reasons.append('Synthetic test copy requires its exact unsuppressed OWNER_AUTHORIZED fixture recipient')
     return recipient,reasons
 
 def _recipient_review_rows(c,selection):
@@ -1142,13 +1105,13 @@ def _preview_in_transaction(c,selection,context=None):
                     contact_rows=lookup['contacts_by_candidate'].get(row['id'],[]),
                     suppressed_emails=lookup['suppressed_emails'])
             excluded.append(item);continue
-        p=parse(row['personalization']);reference='GEO-PREVIEW'
+        reference='GEO-PREVIEW'
         url=prefilled_form_url(reference,form_url=configured_form,entry_id=reference_entry)
         try:
-            render(row['name'],row['website'],p,url,reference,record=row,template_config=invitation_template)
+            render(row['name'],url,reference,template_config=invitation_template)
         except ValueError as exc:
             excluded.append({'candidate_id':row['id'],'company':row['name'],
-                'reasons':['Invalid invitation personalization: '+str(exc)]});continue
+                'reasons':['Invalid invitation template or sender configuration: '+str(exc)]});continue
         eligible_ids.append(row['id']);seen.add(recipient)
         if context is not None:context.setdefault('eligible',[]).append((row,recipient))
     for ident in requested:
@@ -1196,15 +1159,12 @@ def dashboard(db):
                 'hotels':c.scalar(select(func.count()).select_from(candidates).where(candidates.c.kind=='hotel')),
                 'ready_to_invite':c.scalar(select(func.count()).select_from(candidates).where(
                     *candidate_filter_predicates({'primary_status':'PENDING'}))),
-                'completed_personalization':c.scalar(select(func.count()).select_from(candidates).where(completed_personalization())),
                 'invitations_draft_generated':invitation_counts['INVITATION_DRAFT'],
                 'invitations_pending_review':invitation_counts['INVITATION_PENDING_REVIEW'],
-                'invitations_exported_unconfirmed':invitation_counts['INVITATION_EXPORTED'],
                 'invitations_sent_manually_confirmed':invitation_counts['INVITATION_MANUALLY_SENT'],
                 'invitations_sent_provider_confirmed':invitation_counts['INVITATION_PROVIDER_SENT'],
                 'invitations_discarded':invitation_counts['INVITATION_DISCARDED'],
                 'invitation_generation_failures':failed_batches,
-                'invitation_packages_downloaded':c.scalar(select(func.coalesce(func.sum(batches.c.download_count),0))),
                 'form_responses':c.scalar(select(func.count()).select_from(submissions)),
                 'authorized_jobs':c.scalar(select(func.count()).select_from(jobs)),
                 'research_completed':c.scalar(select(func.count()).select_from(jobs).where(jobs.c.completed_at.is_not(None))),
@@ -1216,9 +1176,8 @@ def dashboard(db):
 def invitation_history_reconciliation(db):
     """Read-only mutually exclusive invitation and batch lifecycle counts.
 
-    Legacy exported_at/EXPORTED and SENT/READY_TO_SEND column values are not
-    treated as proof. Only new download records, explicit operator attestation,
-    or provider acceptance evidence qualify.
+    Historical export labels are not proof. Only explicit operator attestation
+    or provider acceptance evidence qualifies.
     """
     with db.transaction() as c:
         invitations_by_state={key:0 for key in INVITATION_STATES}
@@ -1227,10 +1186,10 @@ def invitation_history_reconciliation(db):
             if state in invitations_by_state:invitations_by_state[state]=count
         batch_rows=c.execute(select(batches.c.id,batches.c.send_status,batches.c.send_evidence,
             batches.c.send_recorded_at,batches.c.pilot_review_status,batches.c.discarded_at,
-            batches.c.first_downloaded_at,invitation_generation_batches.c.status.label('generation_status'))
+            invitation_generation_batches.c.status.label('generation_status'))
             .select_from(batches.outerjoin(invitation_generation_batches,
                 invitation_generation_batches.c.batch_id==batches.c.id))).mappings().all()
-        batch_status={'INVITATION_DRAFT':0,'INVITATION_PENDING_REVIEW':0,'INVITATION_EXPORTED':0,
+        batch_status={'INVITATION_DRAFT':0,'INVITATION_PENDING_REVIEW':0,
             'INVITATION_MANUALLY_SENT':0,'INVITATION_PROVIDER_SENT':0,'INVITATION_DISCARDED':0,'FAILED':0,'PARTIALLY_SENT':0}
         for batch in batch_rows:
             if batch['generation_status'] in {'FAILED','BLOCKED'}:
@@ -1250,82 +1209,4 @@ def invitation_history_reconciliation(db):
             .where(invitation_generation_items.c.status=='FAILED')) or 0
         return {'invitation_records':invitations_by_state,'batches':batch_status,
             'failed_generation_items':int(failed_items),
-            'interpretation':'Legacy stored SENT/EXPORTED labels without a matching manual/provider event or package-download record are normalized to draft/review state; original fields and audit rows are preserved.'}
-
-def create_invitation_correction(db, invitation_id, actor, *, attest_not_sent):
-    """Save a new immutable correction version; original exported invitation stays unchanged."""
-    if attest_not_sent is not True: raise ValueError('Explicit not-sent attestation is required')
-    stamp=now()
-    with db.transaction(serialized=True) as c:
-        inv=c.execute(select(invitations).where(invitations.c.id==invitation_id)).mappings().first()
-        if not inv: raise LookupError('Invitation not found')
-        batch=c.execute(select(batches).where(batches.c.id==inv['batch_id'])).mappings().one()
-        lifecycle=c.scalar(select(invitation_state_expression()).select_from(
-            invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(invitations.c.id==invitation_id))
-        if lifecycle in {'INVITATION_MANUALLY_SENT','INVITATION_PROVIDER_SENT','INVITATION_DISCARDED'}:
-            raise ValueError('Sent or discarded invitations cannot be corrected as an active draft')
-        if inv['consent_status']!='NOT_RECEIVED' or c.scalar(select(submissions.c.id).where(submissions.c.invitation_id==invitation_id)) or c.scalar(select(jobs.c.id).where(jobs.c.invitation_id==invitation_id)):
-            raise ValueError('Invitation has consent or research activity and cannot be corrected as unsent')
-        candidate=c.execute(select(candidates).where(candidates.c.id==inv['candidate_id'])).mappings().one()
-        p=parse(candidate['personalization'])
-        try: validate_invitation_personalization(c,candidate,p,inv['recipient'])
-        except ValueError as exc: raise ValueError('Current personalization does not pass quality validation: '+str(exc)) from exc
-        invitation_template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
-            email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        subject,body=render(inv['company_name'],inv['website'],p,inv['form_url'],inv['reference'],record=candidate,
-            template_config=invitation_template)
-        current_version=c.scalar(select(func.max(invitation_corrections.c.version)).where(invitation_corrections.c.invitation_id==invitation_id)) or 1
-        source_hash=hashlib.sha256((str(inv['subject'])+'\0'+str(inv['body'])).encode()).hexdigest()
-        proposed_hash=hashlib.sha256((subject+'\0'+body).encode()).hexdigest()
-        ident='inv-correction-'+uuid.uuid4().hex
-        evidence=dump({'personalization':p,'source_urls':p.get('source_urls',[]),'quality_status':candidate['personalization_quality_status'],
-            'quality_errors':parse(candidate['personalization_quality_errors'],[]),'source_invitation_id':invitation_id,
-            'source_invitation_reference':inv['reference'],'source_invitation_version':inv['template_version']})
-        c.execute(invitation_corrections.insert().values(id=ident,invitation_id=invitation_id,version=current_version+1,
-            source_sha256=source_hash,proposed_sha256=proposed_hash,subject=subject,body=body,recipient=inv['recipient'],
-            evidence=evidence,status='PENDING_REVIEW',created_by=actor,created_at=stamp))
-        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=invitation_id,event='CORRECTION_VERSION_PROPOSED',
-            detail=dump({'correction_id':ident,'version':current_version+1,'source_sha256':source_hash,'proposed_sha256':proposed_hash}),created_at=stamp))
-        return {'id':ident,'invitation_id':invitation_id,'version':current_version+1,'status':'PENDING_REVIEW',
-            'subject':subject,'body':body,'recipient':inv['recipient'],'evidence':evidence,'sha256':proposed_hash}
-
-def approve_invitation_correction(db, correction_id, actor, expected_sha256):
-    """Approve and package one exact corrected draft without replacing its source invitation."""
-    import io, zipfile
-    from .package import build_package
-    with db.transaction(serialized=True) as c:
-        correction=c.execute(select(invitation_corrections).where(invitation_corrections.c.id==correction_id)).mappings().first()
-        if not correction: raise LookupError('Invitation correction not found')
-        if correction['status']!='PENDING_REVIEW' or correction['proposed_sha256']!=expected_sha256:
-            raise ValueError('Correction is not pending review or its exact content hash does not match')
-        inv=c.execute(select(invitations).where(invitations.c.id==correction['invitation_id'])).mappings().one()
-        batch=c.execute(select(batches).where(batches.c.id==inv['batch_id'])).mappings().one()
-        lifecycle=c.scalar(select(invitation_state_expression()).select_from(
-            invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(invitations.c.id==inv['id']))
-        if lifecycle in {'INVITATION_MANUALLY_SENT','INVITATION_PROVIDER_SENT','INVITATION_DISCARDED'} or inv['consent_status']!='NOT_RECEIVED':
-            raise ValueError('Source invitation is no longer an active, unconsented draft')
-        if c.scalar(select(submissions.c.id).where(submissions.c.invitation_id==inv['id'])) or c.scalar(select(jobs.c.id).where(jobs.c.invitation_id==inv['id'])):
-            raise ValueError('Source invitation has consent or research activity')
-        source_hash=hashlib.sha256((str(inv['subject'])+'\0'+str(inv['body'])).encode()).hexdigest()
-        if source_hash!=correction['source_sha256']:
-            raise ValueError('Source invitation changed since this correction was prepared')
-        corrected_hash=hashlib.sha256((str(correction['subject'])+'\0'+str(correction['body'])).encode()).hexdigest()
-        if corrected_hash!=correction['proposed_sha256'] or corrected_hash!=expected_sha256:
-            raise ValueError('Correction contents changed since this version was reviewed')
-        evidence=parse(correction['evidence']);p=evidence.get('personalization') or {}
-        candidate=c.execute(select(candidates).where(candidates.c.id==inv['candidate_id'])).mappings().one()
-        validate_invitation_personalization(c,candidate,p,inv['recipient'])
-        item={**dict(inv),'subject':correction['subject'],'body':correction['body'],'personalization':dump(p),
-            'template_version':(inv['template_version'] or VERSION)+'+quality-correction-v1'}
-        package=build_package([item],[],BULK_SUBJECT)
-        package_buffer=io.BytesIO(package)
-        with zipfile.ZipFile(package_buffer,'a',zipfile.ZIP_DEFLATED) as z:
-            z.writestr('correction-version.json',dump({'correction_id':correction_id,'invitation_id':inv['id'],
-                'invitation_reference':inv['reference'],'version':correction['version'],'source_sha256':source_hash,
-                'corrected_sha256':correction['proposed_sha256'],'status':'APPROVED_VERSIONED_COPY'}))
-        package=package_buffer.getvalue()
-        c.execute(invitation_corrections.update().where(invitation_corrections.c.id==correction_id).values(
-            status='APPROVED',approved_by=actor,approved_at=now(),package=package))
-        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=inv['id'],event='CORRECTION_VERSION_APPROVED',
-            detail=dump({'correction_id':correction_id,'version':correction['version'],'sha256':correction['proposed_sha256'],'reviewer':actor}),created_at=now()))
-        return {'id':correction_id,'version':correction['version'],'package':package,'sha256':correction['proposed_sha256']}
+            'interpretation':'Legacy stored SENT/EXPORTED labels without a matching manual/provider event are normalized to draft/review state; original fields and audit rows are preserved.'}

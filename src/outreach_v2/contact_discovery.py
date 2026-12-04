@@ -1,6 +1,6 @@
 """Disabled-by-default, durable deterministic contact discovery.
 
-This workflow is separate from personalization, invitations and research. A
+This workflow is separate from invitations and research. A
 finding is preserved independently; only a newly discovered, source-backed
 general business email can be inserted as a new contact. Historical contacts
 are never overwritten by recovery.
@@ -46,6 +46,8 @@ TERMINAL={'EMAIL_FOUND','NO_PUBLIC_EMAIL_FOUND','CONTACT_FORM_ONLY','ACCESS_BLOC
     'INVITATION_INELIGIBLE','MANUAL_REVIEW_REQUIRED'}
 ACTIVE={'QUEUED','PROCESSING','RETRY_PENDING'}
 MAX_BODY_BYTES=512_000
+MAX_PAGE_BYTES=512_000
+MAX_REDIRECTS_PER_PAGE=5
 MAX_PAGES_PER_CANDIDATE=4
 MAX_BROWSER_REQUESTS_PER_PAGE=24
 LEASE_SECONDS=300
@@ -226,6 +228,96 @@ def campaign_items(db,ident,*,page=1,page_size=50,status=None,finding_status=Non
         return {'page':page,'page_size':page_size,'total':int(total),'rows':output}
 
 
+def public_url(url):
+    p = urlparse(url)
+    if p.scheme not in {'https', 'http'} or not p.hostname or p.username or p.password:
+        raise ValueError('Invalid public website URL')
+    addresses = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == 'https' else 80), type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(r[4][0]).is_global for r in addresses):
+        raise ValueError('Website resolves to a non-public address')
+
+
+def fetch_page(url, *, request_observer=None, max_redirects=MAX_REDIRECTS_PER_PAGE):
+    if not isinstance(max_redirects,int) or not 0<=max_redirects<=MAX_REDIRECTS_PER_PAGE:
+        raise ValueError('Invalid page redirect bound')
+    with httpx.Client(timeout=5, follow_redirects=False, trust_env=False,
+                       headers={'User-Agent': 'GEOResearchOutreach/2.0 (bounded invitation evidence)'}) as client:
+        from urllib.robotparser import RobotFileParser
+        def robots_allows(target):
+            public_url(target)
+            parsed = urlparse(target)
+            origin = f'{parsed.scheme}://{parsed.netloc}'
+            robots_url = origin + '/robots.txt'
+            visited_robots = set()
+            for redirect_count in range(max_redirects + 1):
+                if robots_url in visited_robots:
+                    raise ValueError('Website robots redirect loop detected')
+                visited_robots.add(robots_url)
+                public_url(robots_url)
+                if request_observer:request_observer(robots_url)
+                robots = client.get(robots_url)
+                if robots.is_redirect:
+                    location = robots.headers.get('location')
+                    if not location or redirect_count == max_redirects:
+                        raise ValueError('Website robots policy could not be checked')
+                    robots_url = urljoin(robots_url, location)
+                    public_url(robots_url)
+                    continue
+                break
+            if robots.status_code == 200:
+                rules = RobotFileParser()
+                rules.parse(robots.text.splitlines())
+                if not rules.can_fetch('GEOResearchOutreach', target):
+                    raise ValueError('Website robots rules disallow this page')
+            elif robots.status_code not in {404, 410}:
+                # Never follow robots redirects or treat an unknown policy as
+                # permission; retain HTTP errors for bounded transient retry.
+                robots.raise_for_status()
+                raise ValueError('Website robots policy could not be checked')
+        target = url
+        visited = set()
+        for hop in range(max_redirects + 1):
+            if target in visited:
+                raise ValueError('Website redirect loop detected')
+            visited.add(target)
+            if not same_site(url, target):
+                raise ValueError('Redirect leaves the verified website')
+            robots_allows(target)
+            public_url(target)
+            if request_observer:request_observer(target)
+            with client.stream('GET', target) as response:
+                if response.is_redirect:
+                    new = urljoin(target, response.headers.get('location', ''))
+                    if not same_site(url, new):
+                        raise ValueError('Redirect leaves the verified website')
+                    public_url(new)
+                    if hop == max_redirects:
+                        raise ValueError('Website redirect limit exceeded')
+                    target = new
+                    continue
+                response.raise_for_status()
+                if not same_site(url, str(response.url)):
+                    raise ValueError('Final response leaves the verified website')
+                if 'text/html' not in response.headers.get('content-type', ''):
+                    raise ValueError('Website did not return HTML')
+                chunks, size, truncated = [], 0, False
+                for chunk in response.iter_bytes():
+                    remaining = MAX_PAGE_BYTES - size
+                    if remaining <= 0:
+                        truncated = True
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(chunk[:remaining])
+                        size += remaining
+                        truncated = True
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                return target, b''.join(chunks).decode(response.encoding or 'utf-8', errors='replace'), truncated
+        raise ValueError('Website redirect limit exceeded')
+
+
+
 def _public_address(url):
     parsed=urlparse(url)
     if parsed.scheme not in {'https','http'} or not parsed.hostname or parsed.username or parsed.password:raise ValueError('UNSAFE_URL')
@@ -396,7 +488,6 @@ def _find_contact_links(soup,page_url,website):
 
 
 def _discovery_result(candidate,contact_rows,*,fetcher=None,request_pacer=None):
-    from .personalization import fetch_page
     use_default_fetcher=fetcher is None
     fetcher=fetcher or fetch_page
     page_urls=_page_urls(candidate,'A',contact_rows)

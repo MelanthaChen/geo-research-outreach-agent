@@ -22,6 +22,7 @@ CONTACT_VERIFICATION_MAX_AGE=timedelta(days=180)
 # Accept the canonical legacy general-business type alongside normalized EMAIL;
 # other role-specific types remain subject to their own explicit restrictions.
 EMAIL_CONTACT_KINDS=frozenset({'EMAIL','GENERAL_BUSINESS_EMAIL'})
+GENERAL_RECIPIENT_MAILBOXES=('info','contact','general','office','hello','business','inquiries','inquiry','enquiries','enquiry')
 def exact_email_in_evidence(email,evidence):
     email=(email or '').strip().casefold()
     if not EMAIL.fullmatch(email) or not isinstance(evidence,str):return False
@@ -535,12 +536,51 @@ def predicates(filters):
         elif key=='completed_personalization' and value=='1':clauses.append(completed_personalization())
     return clauses
 
+def candidate_filter_predicates(filters, *, invitation_template=None):
+    """Apply the same current invitation gate when users filter to Pending.
+
+    Participation status remains independent from invitation lifecycle, but the
+    actionable Pending view is the subset that can currently enter generation.
+    This keeps the table total and Select All population aligned with the bulk
+    recipient preview while leaving other status views unchanged.
+    """
+    clauses=predicates(filters)
+    if (filters or {}).get('primary_status')=='PENDING':
+        ready=invitation_readiness_expression(
+            require_personalization=not is_generic_invitation_template(invitation_template))
+        clauses.append(ready)
+        # Use the same canonical (lowest normalized address) recipient that
+        # generation uses, and keep only one candidate per recipient in a
+        # bulk Pending selection. The projection has a live SQL fallback until
+        # its initial backfill completes.
+        def recipient_priority(email):
+            return case(*[(func.lower(email).like(alias+'@%'),rank)
+                for rank,alias in enumerate(GENERAL_RECIPIENT_MAILBOXES)],
+                else_=len(GENERAL_RECIPIENT_MAILBOXES))
+        projected_email=select(contact_eligibility_cache.c.email).where(
+            contact_eligibility_cache.c.candidate_id==candidates.c.id,
+            ~has_confirmed_sent_recipient(contact_eligibility_cache.c.email)).order_by(
+                recipient_priority(contact_eligibility_cache.c.email),contact_eligibility_cache.c.email).limit(1).correlate(candidates).scalar_subquery()
+        live_email=select(func.lower(contacts.c.email)).where(
+            contacts.c.candidate_id==candidates.c.id,invitation_contacts(),
+            ~has_confirmed_sent_recipient(contacts.c.email)).order_by(
+                recipient_priority(contacts.c.email),func.lower(contacts.c.email)).limit(1).correlate(candidates).scalar_subquery()
+        initialized=func.coalesce(select(contact_eligibility_state.c.initialized).where(
+            contact_eligibility_state.c.id==1).scalar_subquery(),False)
+        recipient=case((initialized,projected_email),else_=live_email)
+        population=select(candidates.c.id.label('candidate_id'),recipient.label('recipient')).where(*clauses).subquery()
+        ranked=select(population.c.candidate_id,func.row_number().over(
+            partition_by=population.c.recipient,order_by=population.c.candidate_id).label('recipient_rank')).where(
+                population.c.recipient.is_not(None)).subquery()
+        clauses.append(candidates.c.id.in_(select(ranked.c.candidate_id).where(ranked.c.recipient_rank==1)))
+    return clauses
+
 def _chunks(values,size=5000):
     for start in range(0,len(values),size):
         yield values[start:start+size]
 
 def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
-    filters=filters or {};page=max(1,page);page_size=max(1,min(page_size,100));clauses=predicates(filters)
+    filters=filters or {};page=max(1,page);page_size=max(1,min(page_size,100))
     cursor_name=cursor_id=None
     if cursor:
         try:
@@ -557,6 +597,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
             email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
             .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
         require_personalization=not is_generic_invitation_template(active_template)
+        clauses=candidate_filter_predicates(filters,invitation_template=active_template)
         status=primary_status_expression()
         grouped=c.execute(select(status.label('status'),func.count().label('count'))
             .select_from(candidates).where(*clauses).group_by(status)).all()
@@ -943,8 +984,14 @@ def contact_readiness(c,row,*,contact_rows=None,suppressed_emails=None):
     """An invitation-contact check independent from semantic personalization."""
     emails=authorized_contact_emails(c,row,contact_rows=contact_rows,suppressed_emails=suppressed_emails)
     if not emails:return {'contact_readiness':'MISSING_OR_UNAUTHORIZED','contact_readiness_reason':'No usable first-party business email; review contact evidence, purpose, and suppression.'}
-    if len(emails)>1:return {'contact_readiness':'MANUAL_RECIPIENT_SELECTION','contact_readiness_reason':'Multiple authorized first-party contacts; choose a recipient for this invitation.'}
-    return {'contact_readiness':'READY','contact_readiness_reason':'An exact, valid, purpose-appropriate address is supported by the official website.'}
+    return {'contact_readiness':'READY','contact_readiness_reason':'An exact, valid, purpose-appropriate address is supported by the official website; the invitation uses a deterministic authorized recipient.'}
+
+def recipient_selection_key(email):
+    normalized=(email or '').strip().casefold()
+    local=normalized.partition('@')[0]
+    try:priority=GENERAL_RECIPIENT_MAILBOXES.index(local)
+    except ValueError:priority=len(GENERAL_RECIPIENT_MAILBOXES)
+    return priority,normalized
 
 def eligible_recipient(c,row,recipient_choice=None,*,lookup=None,invitation_template=None):
     reasons=[]
@@ -971,12 +1018,13 @@ def eligible_recipient(c,row,recipient_choice=None,*,lookup=None,invitation_temp
         suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None)
     chosen=(recipient_choice or '').strip().casefold()
     if chosen and chosen not in emails:reasons.append('Selected recipient is not a currently authorized first-party business contact')
-    if len(emails)==1:recipient=next(iter(emails))
-    elif len(emails)>1 and chosen in emails:recipient=chosen
-    else:
-        recipient=None
-        reasons.append('Multiple recipient emails; choose an authorized first-party recipient' if emails else 'No single valid first-party business email')
-        if not emails:reasons.extend(contact_block_reasons(c,row,saved_contacts=saved_contacts,
+    # Multiple addresses have already passed the same exact-evidence, purpose,
+    # official-site, contact-kind, and suppression checks. Honor an explicit
+    # valid choice; otherwise choose the same canonical address every time.
+    recipient=chosen if chosen in emails else (min(emails,key=recipient_selection_key) if emails else None)
+    if not emails:
+        reasons.append('No single valid first-party business email')
+        reasons.extend(contact_block_reasons(c,row,saved_contacts=saved_contacts,
             suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None))
     if synthetic_fixture:
         expected=OWNER_TEST_FIXTURES[row['id']]['recipient']
@@ -1075,7 +1123,7 @@ OWNER_BINDINGS={
 
 def _recipient_review_rows(c,selection,invitation_template):
     if selection.get('all_matching'):
-        clauses=predicates(selection.get('filters') or {})
+        clauses=candidate_filter_predicates(selection.get('filters') or {},invitation_template=invitation_template)
         ready=invitation_readiness_expression(
             require_personalization=not is_generic_invitation_template(invitation_template))
         # Count the whole selection and fetch only candidates passing the
@@ -1093,7 +1141,7 @@ def _recipient_review_rows(c,selection,invitation_template):
                 rows.append(row)
         return rows,selected_total
 
-    ids=selection.get('ids') or []
+    ids=list(dict.fromkeys(selection.get('ids') or []))
     if not ids:raise ValueError('Select at least one company')
     if len(ids)>100000:raise ValueError('Selection too large')
     rows=c.execute(select(candidates).where(candidates.c.id.in_(ids)).order_by(candidates.c.id)).mappings()

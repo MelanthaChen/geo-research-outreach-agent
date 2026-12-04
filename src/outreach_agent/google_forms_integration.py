@@ -18,7 +18,8 @@ RESPONSE_SPREADSHEET_ID = "1CqJ3abpAci7hBbGYULNpyvkjkmjn6E8uyOoSrUMOHps"
 FORM_VIEW_URL = "https://docs.google.com/forms/d/e/1FAIpQLSe_a-Dg-qahIGMNfnjH8x3kYfn_R_e9lFaO4_fQPBIPIfLq-w/viewform"
 INVITATION_REFERENCE_ENTRY = "entry.1505759718"
 FORM_ENTRY_VERSION = "google-form-entry/v1"
-CURRENT_INTEREST_HEADER = "Would you like to participate in this research study?"
+CURRENT_AUTHORIZATION_HEADER = "Does your company authorize our research team to conduct the research described above?"
+CURRENT_INTEREST_HEADER = "Would you like to participate in this research study?"  # Historical form alias.
 
 
 def make_invitation_reference(profile_id: str, *, nonce: str) -> str:
@@ -53,7 +54,7 @@ class SheetResponse:
 
     @property
     def consent(self) -> str:
-        return self.research_interest
+        return self.research_authorization
 
 
 def parse_sheet_row(
@@ -73,22 +74,24 @@ def parse_sheet_row(
     def value(header: str) -> str:
         return str(row.get(header, "") or "").strip()
 
-    interest = (value(interest_header) or value("Is your company interested in participating in this research?")).casefold()
+    interest_value = value(interest_header) or value("Is your company interested in participating in this research?")
+    single_authorization_form = authorization_header in row and not interest_value
+    interest = interest_value.casefold()
     authorization = value(authorization_header).casefold()
-    representative_name = value(name_header)
+    representative_name = value(name_header) or value("Your full name")
     # The existing response sheet predates the current form question title.
     # Treat its equivalent field as the same canonical job-title value.
-    representative_role = value(role_header) or value("Your Role / Position")
+    representative_role = value(role_header) or value("Your job title") or value("Your Role / Position")
     # The current Form already has this exact question; retain the former
     # short header as an export compatibility alias.
-    email = value(email_header) or value("Business Email Address")
+    email = value(email_header) or value("Your business email address") or value("Business Email Address")
     if not any(key in row for key in (interest_header, "Is your company interested in participating in this research?", authorization_header, name_header, role_header, email_header)):
         legacy_row = True
         legacy_consent = value(legacy_consent_header).casefold()
         interest = legacy_consent if legacy_consent in {"yes", "no"} else "needs_review"
         # Historical four-question records never had the separate
         # authorization answer. Keep them in manual review; only the current
-        # interest-only Form is explicitly represented as NOT_ASKED.
+        # authorization-only Form is explicitly represented as NOT_ASKED.
         authorization = ""
         legacy_identity = value(legacy_name_header)
         if " / " in legacy_identity:
@@ -98,14 +101,18 @@ def parse_sheet_row(
         email = value(legacy_email_header)
     else:
         legacy_row = False
-    if interest.startswith("yes"):
+    if single_authorization_form:
+        # The current form intentionally asks only for explicit research
+        # authorization. Keep the absent interest answer absent.
+        interest = "not_asked"
+    elif interest.startswith("yes"):
         interest="yes"
     elif interest.startswith("no"):
         interest="no"
-    if interest not in {"yes", "no"}:
+    if not single_authorization_form and interest not in {"yes", "no"}:
         interest = "needs_review"
     if authorization not in {"yes", "no"}:
-        authorization = "needs_review" if legacy_row or value(authorization_header) else "not_asked"
+        authorization = "needs_review" if legacy_row or single_authorization_form or value(authorization_header) else "not_asked"
     return SheetResponse(value(reference_header), interest.upper(), authorization.upper(), representative_name, representative_role, email, value("Timestamp"), dict(row))
 
 

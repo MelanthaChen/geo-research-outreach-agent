@@ -39,9 +39,7 @@ def worker_limits():
 
 def _fingerprint(row):
     fields = ('id', 'kind', 'name', 'website', 'domain', 'industry', 'location', 'suppressed',
-              'website_status', 'qualification', 'fixture', 'personalization',
-              'personalization_status', 'personalization_quality_status', 'personalization_quality_errors',
-              'personalization_version', 'personalization_analysis_version', 'personalization_fingerprint')
+              'website_status', 'qualification', 'fixture')
     return sha(dump({key: row.get(key) for key in fields}))
 
 
@@ -115,10 +113,9 @@ def enqueue(db, selection, request_key, sender_identity=None):
         items = []
         choices = selection_core.get('recipient_choices') or {}
         for ordinal, (row, recipient) in enumerate(eligible):
-            frozen = dict(row)
             items.append({'id': f'{batch_id}-item-{ordinal:04d}', 'batch_id': batch_id, 'ordinal': ordinal,
-                'candidate_id': row['id'], 'candidate_snapshot': dump({'row': frozen,
-                    'fingerprint': _fingerprint(frozen), 'recipient_choice': choices.get(row['id'])}),
+                'candidate_id': row['id'], 'candidate_snapshot': dump({
+                    'fingerprint': _fingerprint(row), 'recipient_choice': choices.get(row['id'])}),
                 'recipient': recipient, 'status': 'PENDING', 'created_at': stamp})
             if len(items) == 100:
                 c.execute(invitation_generation_items.insert(), items)
@@ -134,14 +131,13 @@ def enqueue(db, selection, request_key, sender_identity=None):
 
 
 def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
-    p = parse(row['personalization'])
     fields = parse(questionnaire['field_map']) if questionnaire else {}
     form_url = questionnaire['form_url'] if questionnaire else None
     entry_id = fields.get('invitation_reference_entry_id') if questionnaire else None
     invitation_id = 'inv-' + uuid.uuid4().hex
     reference = 'GEO-' + secrets.token_hex(16).upper()
     url = prefilled_form_url(reference, form_url=form_url, entry_id=entry_id)
-    subject, body = render(row['name'], row['website'], p, url, reference, record=row, template_config=template)
+    subject, body = render(row['name'], url, reference, template_config=template)
     if not saved_contact or (saved_contact.get('email') or '').strip().casefold() != recipient.strip().casefold():
         raise ValueError('Selected recipient contact disappeared while preparing the draft')
     authority = {'method': 'PUBLIC_FIRST_PARTY_EVIDENCE', 'website': row['website'],
@@ -166,7 +162,7 @@ def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
         reply_to=(template['reply_to'] if template else env.get('OUTREACH_REPLY_TO')),
         sender_name=(template.get('sender_name') if template else (env.get('OUTREACH_INVITATION_SENDER_NAME') or env.get('OUTREACH_RESEARCHER_NAME'))),
         sender_email=(template['sender'] if template else (env.get('OUTREACH_INVITATION_SENDER') or env.get('OUTREACH_REPLY_TO'))),
-        personalization=dump(p), generated_at=now(), exported_at=None, send_status='DRAFT_GENERATED',
+        generated_at=now(), send_status='DRAFT_GENERATED',
         consent_status='NOT_RECEIVED', authority=dump(authority))
 
 
@@ -313,7 +309,9 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             invitation_generation_batches.c.lease_token==lease_token,
             invitation_generation_batches.c.status=='FINALIZING').values(
                 status=final_status,lease_token=None,lease_until=None,updated_at=now(),
-                last_heartbeat_at=now(),error=None))
+                last_heartbeat_at=now(),error=None,selection_snapshot='{}',excluded_snapshot='[]'))
+        c.execute(invitation_generation_items.delete().where(
+            invitation_generation_items.c.batch_id==batch_id))
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',
             detail=dump({'count':len(package_rows),'excluded':service.recipient_exclusion_count(excluded),'package_sha256':digest}),created_at=now()))
     return {'batch_id':batch_id,'status':final_status,'completed_items':total_items,

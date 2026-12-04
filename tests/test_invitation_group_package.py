@@ -17,7 +17,7 @@ def test_split_package_preserves_group_membership_and_form_references():
                 'company_name': f'Company {index:04}', 'recipient': f'contact{index}@example.org',
                 'subject': 'Subject', 'body': 'Dear company,\n\nStudy invitation.',
                 'reference': f'GEO-{index:032}', 'form_url': f'https://forms.example/?ref=GEO-{index:032}',
-                'personalization': '{}', 'sending_group': group,
+                'sending_group': group,
             })
 
     payload = build_package(recipients, [], 'Bulk subject', recipients_per_file=250)
@@ -43,30 +43,20 @@ def test_split_package_preserves_group_membership_and_form_references():
         assert manifest['count'] == 575
 
 
-def test_split_package_sanitizes_only_xml_forbidden_text_and_preserves_link_context():
-    url='https://forms.example/viewform?entry.1505759718=GEO-REFERENCE-01'
-    body=f'Keep\tthis punctuation — café\n\nBefore the form: {url} — after it.'
-    recipients=[{'id':'inv-1','candidate_id':'company-1','company_name':'Valid\x01 Company\x0b North',
-        'recipient':'contact@example.org','subject':'Subject','body':body.replace('punctuation','punctuation\x02'),
-        'reference':'GEO-REFERENCE-01','form_url':url,'personalization':'{}','sending_group':1}]
-    payload=build_package(recipients,[],'Bulk subject',recipients_per_file=250)
+def test_split_word_template_uses_recipient_specific_clickable_questionnaire_url():
+    invitation={'id':'inv-1','candidate_id':'company-1','company_name':'Company 1','recipient':'owner@example.org',
+        'subject':'Subject','body':'Hi there,\n\nPlease review the form: Click here when convenient. Thanks.',
+        'reference':'GEO-REF-1','form_url':'https://forms.example/view?entry.177=GEO-REF-1',
+        'sending_group':1}
+    payload=build_package([invitation],[],'Bulk subject',recipients_per_file=250)
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-        assert set(archive.namelist())=={'Invitation_Template.docx','Part_01.xlsx','manifest.json','READ-ME.txt'}
+        template=archive.read('Invitation_Template.docx')
         sheet=load_workbook(io.BytesIO(archive.read('Part_01.xlsx')),read_only=True,data_only=True)['Invitations']
-        values=list(sheet.iter_rows(values_only=True));columns=list(values[0]);row=dict(zip(columns,values[1]))
-        assert row['company_name']=='Valid Company North'
-        assert row['email_body']=='Keep\tthis punctuation — café\n\nBefore the form: Click here — after it.'
-        assert row['questionnaire_link_prefix']=='Before the form: '
-        assert row['questionnaire_link_suffix']==' — after it.'
-        xml=zipfile.ZipFile(io.BytesIO(archive.read('Invitation_Template.docx'))).read('word/document.xml').decode()
-        assert 'MERGEFIELD questionnaire_link_prefix' in xml
-        assert 'MERGEFIELD questionnaire_link_suffix' in xml
-        assert 'MERGEFIELD questionnaire_url' in xml and 'HYPERLINK' in xml
-
-
-def test_legacy_package_retains_optional_csv_and_word_previews():
-    recipient={'id':'inv-legacy','candidate_id':'company-legacy','company_name':'Legacy Company',
-        'recipient':'legacy@example.org','subject':'Subject','body':'Hi there,\n\nStudy invitation.',
-        'reference':'GEO-LEGACY','form_url':'','personalization':'{}'}
-    with zipfile.ZipFile(io.BytesIO(build_package([recipient],[],'Bulk subject'))) as archive:
-        assert {'invitation-mail-merge.docx','invitations.xlsx','invitations.csv','personalized-previews.docx'} <= set(archive.namelist())
+        rows=list(sheet.iter_rows(values_only=True));headers=rows[0];row=dict(zip(headers,rows[1]))
+        assert row['body_paragraph_02_prefix']=='Please review the form: '
+        assert row['body_paragraph_02_suffix']==' when convenient. Thanks.'
+        assert row['questionnaire_url']==invitation['form_url']
+        with zipfile.ZipFile(io.BytesIO(template)) as docx:
+            xml=docx.read('word/document.xml').decode()
+        assert 'HYPERLINK &quot;{ MERGEFIELD questionnaire_url }&quot;' in xml or 'HYPERLINK "{ MERGEFIELD questionnaire_url }"' in xml
+        assert 'body_paragraph_02_prefix' in xml and 'body_paragraph_02_suffix' in xml

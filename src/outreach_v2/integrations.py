@@ -8,7 +8,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 import httpx
 from .consent import CURRENT_FORM_HEADERS,REQUIRED_HEADERS
-from outreach_agent.google_forms_integration import FORM_ID,RESPONSE_SPREADSHEET_ID
+from outreach_agent.google_forms_integration import FORM_ID,RESPONSE_SPREADSHEET_ID,CURRENT_AUTHORIZATION_HEADER
 
 class ConfigurationBlocked(RuntimeError):pass
 class OutcomeUncertain(RuntimeError):pass
@@ -74,7 +74,7 @@ def _answer_value(answer):
         if values:return ', '.join(str(v.get('value','')) for v in values if v.get('value') is not None)
     return ''
 
-def verified_form_rows(form,responses,sheet_headers):
+def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezone='UTC'):
     """Convert only API-authenticated, VERIFIED Forms responses into consent rows."""
     collection=(form.get('settings') or {}).get('emailCollectionType')
     from .consent import REQUIRED_HEADERS
@@ -89,14 +89,17 @@ def verified_form_rows(form,responses,sheet_headers):
     legacy_contract=required_questions.issubset(title_values) and REQUIRED_HEADERS.issubset(header_values)
     current_contract=current_questions.issubset(title_values) and CURRENT_FORM_HEADERS.issubset(header_values)
     if not (legacy_contract or current_contract):
-        raise ConfigurationBlocked('Google Form questions and response-sheet headers match neither the legacy nor current participation contract')
-    if current_contract and not legacy_contract:
-        # The current form intentionally does not collect verified email.
-        # Sheet rows are timestamp-matched in Sheets.read and YES remains
-        # blocked until independent authorization is provided.
-        return []
+        raise ConfigurationBlocked('Google Form questions and response-sheet headers match neither the historical nor current authorization contract')
     if collection!='VERIFIED':
-        raise ConfigurationBlocked('Legacy consent forms must collect VERIFIED respondent email')
+        raise ConfigurationBlocked('Google Forms must collect VERIFIED respondent email before authorization can be accepted')
+    historical_interest_headers={canonical_header('Is your company interested in participating in this research?'),
+        canonical_header('Would you like to participate in this research study?')}
+    sheet_interest_by_timestamp={}
+    for sheet_row in sheet_rows:
+        key=_sheet_timestamp_key(sheet_row.get('Timestamp'),sheet_timezone)
+        if key and key not in sheet_interest_by_timestamp:
+            sheet_interest_by_timestamp[key]=next((str(value or '').strip() for name,value in sheet_row.items()
+                if canonical_header(name) in historical_interest_headers and str(value or '').strip()),'')
     output=[]
     for response in responses:
         submitted=_utc_datetime(response.get('lastSubmittedTime') or response.get('createTime'))
@@ -111,6 +114,14 @@ def verified_form_rows(form,responses,sheet_headers):
             if title not in row or not row[title]:row[title]=value
             elif value and row[title]!=value:row[title]=''
         row['Timestamp']=str(response.get('lastSubmittedTime') or response.get('createTime') or '')
+        # The Form API no longer exposes a deleted question's title. Recover a
+        # nonblank historical answer from its timestamp-matched response-sheet
+        # row so old responses retain their original two-question semantics.
+        archived_interest=sheet_interest_by_timestamp.get(_response_timestamp_key(response),'')
+        if archived_interest:
+            row['Is your company interested in participating in this research?']=archived_interest
+        if current_contract:
+            row.setdefault(CURRENT_AUTHORIZATION_HEADER,'')
         if not row.get('Invitation Reference'):continue
         output.append(VerifiedFormResponse(row,{'provider':'GOOGLE_FORMS_VERIFIED','email':respondent,
             'response_id':str(response.get('responseId') or ''),'email_collection_type':'VERIFIED'}))
@@ -160,10 +171,11 @@ class Sheets:
                 payload=result.json();responses.extend(payload.get('responses') or [])
                 page_token=payload.get('nextPageToken')
                 if not page_token:break
-            legacy_questions={str(item.get('title') or '').strip() for item in form.get('items') or []}
-            legacy_verified=verified and (REQUIRED_HEADERS-{'Timestamp'}).issubset(legacy_questions) and REQUIRED_HEADERS.issubset(header_set)
-            if legacy_verified:
-                verified_rows=verified_form_rows(form,responses,rows[0])
+            form_questions={canonical_header(str(item.get('title') or '').strip()) for item in form.get('items') or []}
+            historical_verified=verified and (REQUIRED_HEADERS-{'Timestamp'}).issubset(form_questions) and REQUIRED_HEADERS.issubset(header_set)
+            current_verified=verified and (CURRENT_FORM_HEADERS-{'Timestamp'}).issubset(form_questions) and CURRENT_FORM_HEADERS.issubset(header_set)
+            if historical_verified or current_verified:
+                verified_rows=verified_form_rows(form,responses,rows[0],sheet_rows=all_sheet_rows,sheet_timezone=sheet_timezone)
                 if response_id:
                     verified_rows=[r for r in verified_rows if r.identity.get('response_id')==response_id]
                 if response_reference:

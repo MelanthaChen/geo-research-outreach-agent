@@ -450,6 +450,7 @@ def test_primary_business_statuses_are_derived_and_mutually_exclusive(db):
     candidate(db,'status-invited','invited@businessmail.org','https://invited.example.test','Invited Business',fixture=False)
     invite(db,['status-invited'],'status-invited-idempotency-key')
     candidate(db,'status-pending','pending@businessmail.org','https://pending.example.test','Pending Business',fixture=False,personalization=False)
+    candidate(db,'status-duplicate-recipient','pending@businessmail.org','https://duplicate.example.test','Duplicate Recipient Business',fixture=False)
     candidate(db,'status-blocked','blocked@businessmail.org','https://blocked.example.test','Blocked Business',fixture=False,suppressed=True)
     with db.transaction() as c:
         c.execute(contacts.delete().where(contacts.c.candidate_id=='status-no-contact'))
@@ -465,13 +466,19 @@ def test_primary_business_statuses_are_derived_and_mutually_exclusive(db):
         'status-ready':'PENDING','status-no-contact':'NO_CONTACT',
         'status-invited':'PENDING','status-pending':'PENDING','status-blocked':'PENDING'}
     assert by_id['status-ready']['eligible'] is True
-    assert listed['completed_personalization_count']==3
-    assert sum(listed['status_counts'].values())==5
-    assert list_candidates(db,{'primary_status':'PENDING'})['total']==4
+    assert listed['completed_personalization_count']==4
+    assert sum(listed['status_counts'].values())==6
+    pending=list_candidates(db,{'primary_status':'PENDING'})
+    assert pending['total']==3 and pending['eligible_matching']==3
+    assert {row['id'] for row in pending['rows']}=={'status-ready','status-invited','status-duplicate-recipient'}
+    from outreach_v2.service import preview_generation
+    preview=preview_generation(db,{'all_matching':True,'filters':{'primary_status':'PENDING'}})
+    assert preview['selected_total']==pending['total']
+    assert preview['valid_recipient_count']==pending['total'] and preview['excluded_count']==0
     assert list_candidates(db,{'primary_status':'NO_CONTACT'})['total']==1
     with pytest.raises(ValueError,match='Unknown primary status'):
         list_candidates(db,{'primary_status':'INVITATION_PENDING_REVIEW'})
-    assert list_candidates(db,{'completed_personalization':'1'})['total']==3
+    assert list_candidates(db,{'completed_personalization':'1'})['total']==4
 
 
 def test_company_participation_status_uses_consent_and_send_evidence_not_batch_lifecycle(db):
@@ -2793,25 +2800,32 @@ def test_reviewed_generation_rechecks_suppression_and_first_party_contact_proven
         reviewed_generate(db,{'ids':['contact-guard']},'suppressed-contact-review-key')
     assert count(db,invitations)==0
 
-def test_multiple_authorized_contacts_are_ready_but_require_explicit_recipient_choice(db):
-    from outreach_v2.service import preview_generation
+def test_multiple_authorized_contacts_use_deterministic_recipient_and_allow_valid_override(db):
+    from outreach_v2.service import eligible_recipient,preview_generation
     candidate(db,'multi-contact','first@businessmail.org',website='https://example.org',name='Example Company',fixture=False)
     with db.transaction() as c:
         c.execute(contacts.insert().values(id='contact-second',candidate_id='multi-contact',kind='EMAIL',
-            email='second@businessmail.org',source_url='https://example.org/contact',evidence='For general business inquiries, contact second@businessmail.org.',
+            email='info@businessmail.org',source_url='https://example.org/contact',evidence='For general business inquiries, contact info@businessmail.org.',
             verification='VERIFIED',purpose='general business',verified_at=now(),verification_reason='fresh',
             authorization_reason='Exact address in first-party evidence; general business purpose.',suppressed=False))
     row=list_candidates(db,{'q':'Example Company'})['rows'][0]
-    assert row['primary_status']=='PENDING' and row['eligible'] is True and row['contact_readiness']=='MANUAL_RECIPIENT_SELECTION'
+    assert row['primary_status']=='PENDING' and row['eligible'] is True and row['contact_readiness']=='READY'
+    with db.transaction() as c:
+        saved=c.execute(select(candidates).where(candidates.c.id=='multi-contact')).mappings().one()
+        template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
+            email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
+        recipient,reasons=eligible_recipient(c,saved,invitation_template=template)
+    assert recipient=='info@businessmail.org' and reasons==[]
     selection={'ids':['multi-contact']};preview=preview_generation(db,selection)
-    assert preview['valid_recipient_count']==0 and preview['excluded'][0]['recipient_options']==['first@businessmail.org','second@businessmail.org']
-    chosen={**selection,'recipient_choices':{'multi-contact':'second@businessmail.org'}}
+    assert preview['valid_recipient_count']==1 and preview['excluded_count']==0
+    chosen={**selection,'recipient_choices':{'multi-contact':'first@businessmail.org'}}
     approved=preview_generation(db,chosen)
     assert approved['valid_recipient_count']==1 and approved['excluded_count']==0
     generated=generate(db,{**chosen,'preview_sha256':approved['preview_sha256']},'manual-recipient-choice-key')
     assert count(db,invitations)==1
     with db.transaction() as c:
-        assert c.scalar(select(invitations.c.recipient).where(invitations.c.candidate_id=='multi-contact'))=='second@businessmail.org'
+        recipients=set(c.execute(select(invitations.c.recipient).where(invitations.c.candidate_id=='multi-contact')).scalars())
+        assert recipients=={'first@businessmail.org'}
 
 @pytest.mark.parametrize('state',['PENDING','UNKNOWN'])
 def test_pending_and_unknown_public_contacts_are_draft_eligible_but_remain_unverified(db,state):
@@ -5604,7 +5618,7 @@ def test_postgres_lifecycle_status_queries_avoid_grouping_bound_case_expression(
 
 
 def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness(isolated_postgres_db,monkeypatch):
-    from outreach_v2.service import invitation_readiness_expression
+    from outreach_v2.service import invitation_readiness_expression,list_candidates,preview_generation
     import uuid
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Dashboard Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Dashboard Test University')
@@ -5631,6 +5645,12 @@ def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness
     assert response.status_code==200
     assert response.json()['ready_to_invite']==generic_count
     assert response.json()['invitations_pending_review']>=1
+    filters={'q':suffix,'primary_status':'PENDING'}
+    pending=list_candidates(db,filters,page_size=100)
+    review=preview_generation(db,{'all_matching':True,'filters':filters})
+    assert pending['total']==pending['eligible_matching']==2
+    assert review['selected_total']==pending['total']
+    assert review['valid_recipient_count']==pending['total'] and review['excluded_count']==0
 
 
 def test_legacy_manual_send_can_be_corrected_without_removing_original_audit(db, monkeypatch):

@@ -29,20 +29,21 @@ from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from .contact_purpose import GENERAL_LABEL, SPECIFIC_LABEL, UNCLASSIFIED_LABEL, classify_public_contact_purpose
+from .contact_purpose import GENERAL_LABEL, classify_public_contact_purpose
 from .db import (candidates, contacts, contact_discovery_campaigns as campaigns,
     contact_discovery_domains as domains, contact_discovery_findings as findings,
     contact_discovery_items as items, events, invitations, submissions, suppressions, now)
 from .migrate import dump
-from .service import (EMAIL, exact_email_in_evidence,
+from .service import (EMAIL, contact_block_reasons_for, contact_is_authorized, exact_email_in_evidence,
     has_confirmed_sent_invitation, invitation_contacts, invitation_readiness_expression,
-    same_site, supported_general_business_purpose)
+    same_site)
 
 log=logging.getLogger(__name__)
 EMAIL_RE=re.compile(r"(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w-])",re.I)
 CONTACT_PATH_RE=re.compile(r"(?:^|/)(?:contact(?:us|[-_][a-z0-9-]+)?|about|locations?)(?:/|$)",re.I)
 TERMINAL={'EMAIL_FOUND','NO_PUBLIC_EMAIL_FOUND','CONTACT_FORM_ONLY','ACCESS_BLOCKED','ROBOTS_DENIED',
-    'RATE_LIMITED','FETCH_FAILED','EXTRACTION_FAILED','PURPOSE_REJECTED','EVIDENCE_REJECTED','MANUAL_REVIEW_REQUIRED'}
+    'RATE_LIMITED','FETCH_FAILED','EXTRACTION_FAILED','PURPOSE_REJECTED','EVIDENCE_REJECTED',
+    'INVITATION_INELIGIBLE','MANUAL_REVIEW_REQUIRED'}
 ACTIVE={'QUEUED','PROCESSING','RETRY_PENDING'}
 MAX_BODY_BYTES=512_000
 MAX_PAGES_PER_CANDIDATE=4
@@ -462,13 +463,13 @@ def _judge_finding(candidate,item,source_url):
     email=item['email'];evidence=item['evidence'];context=item.get('context') or evidence
     try:domain=urlparse(source_url).hostname or ''
     except Exception:domain=''
-    exact=exact_email_in_evidence(email,evidence) or email.casefold() in evidence.casefold()
     purpose=classify_public_contact_purpose(email,evidence,context,source_url)
-    if purpose==GENERAL_LABEL:contact_kind='GENERAL_BUSINESS_EMAIL';rejection=None
-    else:contact_kind='OTHER';rejection='PURPOSE_REJECTED' if purpose==SPECIFIC_LABEL else 'MANUAL_REVIEW_REQUIRED'
-    if not same_site(candidate['website'],source_url):rejection='EVIDENCE_REJECTED'
-    elif not exact:rejection='EVIDENCE_REJECTED'
-    elif email.rsplit('@',1)[-1].casefold() in {'example.com','example.org','example.net','test.com','test.org','email.com','mysite.com','invalid','localhost'}:rejection='EVIDENCE_REJECTED'
+    contact={'email':email,'evidence':evidence,'source_url':source_url,'verification':'UNKNOWN','suppressed':False}
+    evidence_reasons=contact_block_reasons_for(contact,candidate)
+    authorized=contact_is_authorized(candidate,contact)
+    contact_kind='GENERAL_BUSINESS_EMAIL' if purpose==GENERAL_LABEL else 'EMAIL'
+    rejection=('EVIDENCE_REJECTED' if evidence_reasons else
+        'INVITATION_INELIGIBLE' if not authorized else None)
     return {'email':email,'source_url':source_url,'source_domain':domain,'evidence':evidence,
         'source_checksum':item.get('source_checksum'),
         'context':context,'extraction_method':item['method'],'purpose_classification':purpose,
@@ -476,10 +477,11 @@ def _judge_finding(candidate,item,source_url):
         'rejection_reason':rejection}
 
 
-def _persist_findings(db,campaign,item,candidate,result):
+def _persist_findings(db,campaign,item,candidate,result,*,reprocessing=False):
     stamp=now();persisted=0;manual=0
     with db.transaction(serialized=True) as c:
-        if c.scalar(select(campaigns.c.status).where(campaigns.c.id==campaign)) not in {'RUNNING','PAUSED'}:
+        allowed_statuses={'RUNNING','PAUSED'}|({'COMPLETED'} if reprocessing else set())
+        if c.scalar(select(campaigns.c.status).where(campaigns.c.id==campaign)) not in allowed_statuses:
             raise ValueError('Campaign was cancelled; result was not persisted')
         fresh=c.execute(select(candidates).where(candidates.c.id==candidate['id'])).mappings().first()
         if (not fresh or fresh['fixture'] or fresh['suppressed'] or fresh['website_status']!='VERIFIED'
@@ -497,12 +499,15 @@ def _persist_findings(db,campaign,item,candidate,result):
                 findings.c.candidate_id==candidate['id'],func.lower(findings.c.email)==finding['email'],
                 findings.c.source_url==finding['source_url'])).mappings().first()
             if prior_finding:
-                if prior_finding['review_status']=='PERSISTED':persisted+=1
-                elif prior_finding['review_status']=='REVALIDATED':persisted+=1
-                elif prior_finding['review_status']=='MANUAL_REVIEW_REQUIRED':manual+=1
-                continue
+                rejudging=(reprocessing and prior_finding['review_status'] in {'REJECTED','MANUAL_REVIEW_REQUIRED'}
+                    and prior_finding['rejection_reason'] in {'PURPOSE_REJECTED','MANUAL_REVIEW_REQUIRED'})
+                if not rejudging:
+                    if prior_finding['review_status'] in {'PERSISTED','REVALIDATED'}:persisted+=1
+                    elif prior_finding['review_status']=='MANUAL_REVIEW_REQUIRED':manual+=1
+                    continue
             if finding['rejection_reason']:
-                status='REJECTED' if finding['rejection_reason'] in {'PURPOSE_REJECTED','EVIDENCE_REJECTED'} else 'MANUAL_REVIEW_REQUIRED'
+                status='REJECTED' if finding['rejection_reason'] in {
+                    'PURPOSE_REJECTED','EVIDENCE_REJECTED','INVITATION_INELIGIBLE'} else 'MANUAL_REVIEW_REQUIRED'
             else:
                 existing=c.execute(select(contacts).where(contacts.c.candidate_id==candidate['id'],
                     func.lower(contacts.c.email)==finding['email'])).mappings().first()
@@ -526,20 +531,22 @@ def _persist_findings(db,campaign,item,candidate,result):
                             'prior_source_ref':existing.get('source_ref')})
                         history['last_reverification']={'at':stamp,'source_url':finding['source_url'],
                             'source_checksum':finding.get('source_checksum'),'method':finding['extraction_method']}
-                        reason='Live same-site evidence confirms exact address and general-business purpose; prior record preserved in reverification history.'
-                        c.execute(contacts.update().where(contacts.c.id==existing['id']).values(kind='GENERAL_BUSINESS_EMAIL',
+                        contact_kind=finding['contact_kind']
+                        purpose=finding['purpose_classification']
+                        reason='Live same-site evidence confirms the exact address meets invitation contact eligibility; prior record preserved in reverification history.'
+                        c.execute(contacts.update().where(contacts.c.id==existing['id']).values(kind=contact_kind,
                             source_url=finding['source_url'],evidence=finding['evidence'],verification='VERIFIED',
-                            purpose=GENERAL_LABEL,verified_at=stamp,verification_reason=reason,authorization_reason=reason,
+                            purpose=purpose,verified_at=stamp,verification_reason=reason,authorization_reason=reason,
                             source_ref='contact-discovery:'+finding['extraction_method'],source_checksum=finding.get('source_checksum'),
                             raw=dump(history)))
                         finding['contact_id']=existing['id'];status='REVALIDATED';persisted+=1
                 else:
                     contact_id='contact-'+uuid.uuid4().hex
                     checksum=hashlib.sha256(finding['evidence'].encode()).hexdigest()
-                    reason='Deterministic public email discovery; exact same-site evidence and general-purpose rules passed.'
-                    c.execute(contacts.insert().values(id=contact_id,candidate_id=candidate['id'],kind='GENERAL_BUSINESS_EMAIL',
+                    reason='Deterministic public email discovery; exact first-party evidence and invitation contact eligibility rules passed.'
+                    c.execute(contacts.insert().values(id=contact_id,candidate_id=candidate['id'],kind=finding['contact_kind'],
                         email=finding['email'],source_url=finding['source_url'],evidence=finding['evidence'],verification='VERIFIED',
-                        purpose=GENERAL_LABEL,suppressed=False,verified_at=stamp,verification_reason=reason,
+                        purpose=finding['purpose_classification'],suppressed=False,verified_at=stamp,verification_reason=reason,
                         authorization_reason=reason,source_ref='contact-discovery:'+finding['extraction_method'],source_checksum=finding.get('source_checksum') or checksum,
                         raw=dump({'method':finding['extraction_method'],'context':finding['context'],'source_domain':finding['source_domain']})))
                     finding['contact_id']=contact_id;status='PERSISTED';persisted+=1
@@ -551,12 +558,52 @@ def _persist_findings(db,campaign,item,candidate,result):
                         'email_sha256':hashlib.sha256(finding['email'].encode()).hexdigest()}),created_at=stamp))
             ident='contact-finding-'+hashlib.sha256((campaign+':'+candidate['id']+':'+finding['email']+':'+finding['source_url']).encode()).hexdigest()[:32]
             values={**finding,'id':ident,'campaign_id':campaign,'item_id':item['id'],'candidate_id':candidate['id'],
-                'discovered_at':stamp,'review_status':status}
-            insert=(pg_insert if db.postgres else sqlite_insert)(findings).values(**values)
-            insert=insert.on_conflict_do_nothing(constraint='uq_contact_discovery_finding_source') if db.postgres else insert.on_conflict_do_nothing(index_elements=['campaign_id','candidate_id','email','source_url'])
-            c.execute(insert)
+                'discovered_at':prior_finding['discovered_at'] if prior_finding else stamp,'review_status':status}
+            if prior_finding:
+                values['id']=prior_finding['id']
+                c.execute(findings.update().where(findings.c.id==prior_finding['id']).values(
+                    **{key:value for key,value in values.items() if key!='id'}))
+            else:
+                insert=(pg_insert if db.postgres else sqlite_insert)(findings).values(**values)
+                insert=insert.on_conflict_do_nothing(constraint='uq_contact_discovery_finding_source') if db.postgres else insert.on_conflict_do_nothing(index_elements=['campaign_id','candidate_id','email','source_url'])
+                c.execute(insert)
             if status=='MANUAL_REVIEW_REQUIRED':manual+=1
         return {'persisted':persisted,'manual':manual}
+
+
+def reprocess_saved_findings(db,campaign_id):
+    """Rejudge rejected purpose/manual findings from their saved evidence only."""
+    with db.transaction() as c:
+        campaign=c.execute(select(campaigns).where(campaigns.c.id==campaign_id)).mappings().first()
+        if not campaign or campaign['status']=='CANCELLED':
+            return {'processed':0,'persisted':0,'manual':0,'rejected':0,'fetches':0}
+        saved=c.execute(select(findings).where(findings.c.campaign_id==campaign_id,
+            findings.c.review_status.in_(['REJECTED','MANUAL_REVIEW_REQUIRED']),
+            findings.c.rejection_reason.in_(['PURPOSE_REJECTED','MANUAL_REVIEW_REQUIRED']))
+            .order_by(findings.c.candidate_id,findings.c.email,findings.c.source_url)).mappings().all()
+    processed=0;persisted=0;manual=0;rejected=0;affected_items=set()
+    for prior in saved:
+        with db.transaction() as c:
+            item=c.execute(select(items).where(items.c.id==prior['item_id'])).mappings().first()
+            candidate=c.execute(select(candidates).where(candidates.c.id==prior['candidate_id'])).mappings().first()
+        if not item or not candidate or item['status'] in ACTIVE or item['status']=='CANCELLED':continue
+        finding=_judge_finding(candidate,{
+            'email':prior['email'],'evidence':prior['evidence'],'context':prior.get('context'),
+            'method':prior['extraction_method'],'source_checksum':prior.get('source_checksum')},prior['source_url'])
+        summary=_persist_findings(db,campaign_id,item,candidate,{'findings':[finding]},reprocessing=True)
+        processed+=1;persisted+=summary['persisted'];manual+=summary['manual'];affected_items.add(item['id'])
+        with db.transaction() as c:
+            updated=c.execute(select(findings.c.review_status).where(findings.c.id==prior['id'])).scalar_one()
+            if updated=='REJECTED':rejected+=1
+    stamp=now()
+    with db.transaction(serialized=True) as c:
+        for item_id in affected_items:
+            statuses=set(c.execute(select(findings.c.review_status).where(findings.c.item_id==item_id)).scalars())
+            status=('EMAIL_FOUND' if statuses & {'PERSISTED','REVALIDATED'} else
+                'MANUAL_REVIEW_REQUIRED' if 'MANUAL_REVIEW_REQUIRED' in statuses else 'EVIDENCE_REJECTED')
+            c.execute(items.update().where(items.c.id==item_id,items.c.status.not_in(ACTIVE),items.c.status!='CANCELLED')
+                .values(status=status,error_code=None,error_detail='',updated_at=stamp))
+    return {'processed':processed,'persisted':persisted,'manual':manual,'rejected':rejected,'fetches':0}
 
 
 def _item_finish(db,item_id,status,*,error=None,request_count=0,retry_after=None):
@@ -649,7 +696,7 @@ def _process_item(db,claimed,*,fetcher=None):
     finding_reasons={str(x.get('rejection_reason') or '') for x in result.get('findings',[])}
     if outcome=='EMAIL_FOUND' and result.get('findings') and not summary.get('persisted'):
         if finding_reasons and finding_reasons<={'PURPOSE_REJECTED'}:outcome='PURPOSE_REJECTED'
-        elif finding_reasons and finding_reasons<={'EVIDENCE_REJECTED'}:outcome='EVIDENCE_REJECTED'
+        elif finding_reasons and finding_reasons<={'EVIDENCE_REJECTED','INVITATION_INELIGIBLE'}:outcome='EVIDENCE_REJECTED'
         elif summary.get('manual'):outcome='MANUAL_REVIEW_REQUIRED'
     retry=outcome in {'RATE_LIMITED','FETCH_FAILED'} and claimed['attempts']<campaign['retry_limit']
     if retry:
@@ -672,6 +719,7 @@ def tick(db,*,campaign_id=None,fetcher=None,allow_sqlite=False):
     for ident in campaign_ids:
         with db.transaction() as c:campaign=c.execute(select(campaigns).where(campaigns.c.id==ident)).mappings().first()
         if not campaign or campaign['status']!='RUNNING':continue
+        reprocess_saved_findings(db,ident)
         claimed=[]
         for _ in range(campaign['concurrency']):
             item=_claim(db,ident)

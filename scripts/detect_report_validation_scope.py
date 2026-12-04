@@ -42,7 +42,7 @@ def main() -> None:
         for path in changed
     )
     invitation = any(
-        any(token in path.lower() for token in ("invitation", "approve_batch", "generation", "generate", "batch"))
+        any(token in path.lower() for token in ("invitation", "approve_batch", "generation", "generate", "batch", "consent", "google_forms"))
         or Path(path).name in {"pyproject.toml", "uv.lock", "setup.py"}
         for path in changed
     )

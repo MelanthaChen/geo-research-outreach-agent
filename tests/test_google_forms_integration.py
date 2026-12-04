@@ -40,6 +40,22 @@ def test_legacy_four_question_rows_remain_review_only():
     assert parsed.representative_role == 'Founder'
 
 
+def test_current_single_authorization_form_never_invents_interest():
+    from outreach_agent.google_forms_integration import CURRENT_AUTHORIZATION_HEADER
+    row={'Timestamp':'2026-12-04T18:00:00Z','Invitation Reference':'GEO-NEW',
+         CURRENT_AUTHORIZATION_HEADER:'Yes','Your full name':'Respondent',
+         'Your job title':'Owner','Your business email address':'owner@example.org'}
+    parsed=parse_sheet_row(row)
+    assert parsed.research_interest=='NOT_ASKED'
+    assert parsed.research_authorization=='YES'
+    assert parsed.consent=='YES'
+    for answer in ('No','', 'not sure'):
+        row[CURRENT_AUTHORIZATION_HEADER]=answer
+        parsed=parse_sheet_row(row)
+        assert parsed.research_interest=='NOT_ASKED'
+        assert parsed.research_authorization in {'NO','NEEDS_REVIEW'}
+
+
 def test_sheet_batch_adapter_counts_results():
     statuses = iter(['RECEIVED', 'DUPLICATE', 'NEEDS_REVIEW'])
     rows = [{'Invitation Reference': value} for value in 'abc']

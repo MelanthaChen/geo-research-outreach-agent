@@ -261,7 +261,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     (22, 'durable-contact-discovery-campaigns-and-findings', {}),
     (23, 'incremental-contact-eligibility-projection', {}),
     (24, 'case-insensitive-contact-email-invalidation-index', {}),
-    (25, 'case-insensitive-suppression-email-lookup-index', {})]
+    (25, 'case-insensitive-suppression-email-lookup-index', {}),
+    (26, 'simplified-public-business-invitation-eligibility', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -384,6 +385,11 @@ class Database:
                     continue
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
+                if version == 26:
+                    # Eligibility semantics changed; rebuild the existing projection
+                    # once before serving reads under the new predicate.
+                    c.execute(contact_eligibility_state.update().where(
+                        contact_eligibility_state.c.id==1).values(initialized=False,updated_at=now()))
                 if version in (18, 19, 20, 21):
                     # Preserve the versioned template history. Replace only the
                     # exact built-in legacy default; custom/admin-edited copy is

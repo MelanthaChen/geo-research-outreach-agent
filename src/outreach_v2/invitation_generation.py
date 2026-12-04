@@ -21,6 +21,7 @@ MAX_ITEMS = 3_055
 DEFAULT_CHUNK_SIZE = 25
 MAX_BATCH_ATTEMPTS = 8
 HEARTBEAT_STALE_AFTER = timedelta(minutes=2)
+WORKER_LEASE = timedelta(minutes=3)
 ACTIVE_STATUSES = ('QUEUED', 'PROCESSING', 'RETRY_PENDING', 'FINALIZING')
 
 
@@ -164,8 +165,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
         c.execute(invitation_generation_batches.update().where(
             invitation_generation_batches.c.batch_id == gen['batch_id']).values(
                 status='FINALIZING' if gen['status']=='FINALIZING' else 'PROCESSING', lease_token=token,
-                lease_until=(datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat(),
-                attempts=gen['attempts'] + 1, updated_at=stamp, error=None))
+                lease_until=(datetime.now(timezone.utc) + WORKER_LEASE).isoformat(),
+                attempts=gen['attempts'] + 1, updated_at=stamp, last_heartbeat_at=stamp, error=None))
         pending = c.execute(select(invitation_generation_items).where(
             invitation_generation_items.c.batch_id == gen['batch_id'],
             invitation_generation_items.c.status == 'PENDING').order_by(
@@ -226,7 +227,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             invitation_generation_batches.c.batch_id == gen['batch_id'],
             invitation_generation_batches.c.lease_token == token).values(
                 status='FINALIZING' if completed else 'PROCESSING', completed_items=gen['completed_items'] + len(pending),
-                lease_until=None, lease_token=None, updated_at=now()))
+                lease_until=(datetime.now(timezone.utc) + WORKER_LEASE).isoformat() if completed else None,
+                lease_token=token if completed else None, updated_at=now(),last_heartbeat_at=now()))
         c.execute(events.insert().values(id=uuid.uuid4().hex, entity_id=gen['batch_id'],
             event='INVITATION_BATCH_CHUNK_COMPLETED', detail=dump({'processed': len(pending),
                 'generated': len(generated), 'remaining': max(0, gen['total_items'] - gen['completed_items'] - len(pending))}),
@@ -251,22 +253,39 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                 pilot_review_status='BLOCKED_INCOMPLETE', excluded=dump(excluded)))
             return {'batch_id': gen['batch_id'], 'status': 'BLOCKED', 'completed_items': gen['total_items'],
                     'total_items': gen['total_items']}
-        finalization=(gen['batch_id'],invitations_for_package,excluded,snapshot['bulk_subject'],
+        finalization=(gen['batch_id'],token,invitations_for_package,excluded,snapshot['bulk_subject'],
                       skipped_failed or bool(excluded),gen['total_items'])
-    batch_id,package_rows,excluded,bulk_subject,has_exclusions,total_items=finalization
-    package=build_package(package_rows,excluded,bulk_subject)
+    batch_id,lease_token,package_rows,excluded,bulk_subject,has_exclusions,total_items=finalization
+
+    def package_heartbeat(_processed,_total):
+        heartbeat=now()
+        with db.transaction() as c:
+            changed=c.execute(invitation_generation_batches.update().where(
+                invitation_generation_batches.c.batch_id==batch_id,
+                invitation_generation_batches.c.status=='FINALIZING',
+                invitation_generation_batches.c.lease_token==lease_token).values(
+                    last_heartbeat_at=heartbeat,
+                    lease_until=(datetime.now(timezone.utc)+WORKER_LEASE).isoformat())).rowcount
+            if changed!=1:raise RuntimeError('Invitation package finalization lease was lost')
+
+    package=build_package(package_rows,excluded,bulk_subject,progress_callback=package_heartbeat)
     digest=hashlib.sha256(package).hexdigest()
     final_status='COMPLETED_WITH_EXCLUSIONS' if has_exclusions else 'COMPLETED'
     with db.transaction(serialized=True) as c:
-        current=c.execute(select(invitation_generation_batches.c.status).where(
-            invitation_generation_batches.c.batch_id==batch_id)).scalar_one()
-        if current!='FINALIZING':
-            return {'batch_id':batch_id,'status':current,'completed_items':total_items,'total_items':total_items}
+        current=c.execute(select(invitation_generation_batches.c.status,
+            invitation_generation_batches.c.lease_token).where(
+                invitation_generation_batches.c.batch_id==batch_id)).first()
+        if not current or current.status!='FINALIZING' or current.lease_token!=lease_token:
+            return {'batch_id':batch_id,'status':current.status if current else 'UNKNOWN',
+                    'completed_items':total_items,'total_items':total_items}
         c.execute(batches.update().where(batches.c.id==batch_id).values(
             package=package,excluded=dump(excluded),pilot_review_status='PENDING_REVIEW'))
         c.execute(invitation_generation_batches.update().where(
-            invitation_generation_batches.c.batch_id==batch_id).values(
-                status=final_status,lease_token=None,lease_until=None,updated_at=now(),error=None))
+            invitation_generation_batches.c.batch_id==batch_id,
+            invitation_generation_batches.c.lease_token==lease_token,
+            invitation_generation_batches.c.status=='FINALIZING').values(
+                status=final_status,lease_token=None,lease_until=None,updated_at=now(),
+                last_heartbeat_at=now(),error=None))
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',
             detail=dump({'count':len(package_rows),'excluded':service.recipient_exclusion_count(excluded),'package_sha256':digest}),created_at=now()))
     return {'batch_id':batch_id,'status':final_status,'completed_items':total_items,
@@ -278,19 +297,35 @@ def process_pending(db, *, max_batches=1, chunk_size=DEFAULT_CHUNK_SIZE):
         raise ValueError('At most four invitation generation chunks may be processed per scheduler tick')
     results=[]
     for _ in range(max_batches):
+        target=None
         try:
-            result=process_one(db,chunk_size=chunk_size)
+            stamp=now()
+            with db.transaction() as c:
+                target=c.execute(select(invitation_generation_batches.c.batch_id).where(
+                    invitation_generation_batches.c.status.in_(ACTIVE_STATUSES),
+                    invitation_generation_batches.c.recovery_attempts<MAX_BATCH_ATTEMPTS,
+                    or_(invitation_generation_batches.c.next_attempt_at.is_(None),
+                        invitation_generation_batches.c.next_attempt_at<=stamp),
+                    or_(invitation_generation_batches.c.lease_until.is_(None),
+                        invitation_generation_batches.c.lease_until<stamp)).order_by(
+                            invitation_generation_batches.c.created_at).limit(1)).scalar_one_or_none()
+            if target is None:break
+            result=process_one(db,chunk_size=chunk_size,batch_id=target)
         except Exception as exc:
-            # A failed chunk rolls back all item and invitation writes. Record a
-            # bounded diagnostic and leave the same immutable snapshot resumable.
+            # Target the exact batch claimed above. An exception in package
+            # construction must not strand one batch while marking an older one.
             try:
                 with db.transaction(serialized=True) as c:
                     gen=c.execute(select(invitation_generation_batches).where(
-                        invitation_generation_batches.c.status.in_(['QUEUED','PROCESSING','RETRY_PENDING','FINALIZING']))
-                        .order_by(invitation_generation_batches.c.created_at).limit(1)).mappings().first()
+                        invitation_generation_batches.c.batch_id==target,
+                        invitation_generation_batches.c.status.in_(ACTIVE_STATUSES)).limit(1)).mappings().first() if target else None
                     if gen:
-                        diagnostic=(str(exc)[:300] if isinstance(exc,(ValueError,TypeError))
-                                     else type(exc).__name__+'; chunk rolled back and remains recoverable')
+                        if isinstance(exc,(ValueError,TypeError)):
+                            diagnostic=str(exc)[:300]
+                        elif gen['status']=='FINALIZING':
+                            diagnostic=type(exc).__name__+'; saved invitation rows retained for package finalization recovery'
+                        else:
+                            diagnostic=type(exc).__name__+'; generation chunk rolled back and remains recoverable'
                         attempts=gen['recovery_attempts']+1
                         blocked=attempts>=MAX_BATCH_ATTEMPTS
                         retry=None if blocked else (datetime.now(timezone.utc)+timedelta(seconds=60)).isoformat()
@@ -434,6 +469,66 @@ def resume(db,batch_id):
                 'snapshot_sha256':sha(gen['selection_snapshot'])}),created_at=now()))
         return {'batch_id':batch_id,'status':'RETRY_PENDING','completed_items':gen['completed_items'],
                 'total_items':gen['total_items'],'preserved_snapshot':True}
+
+
+def recover_finalization(db,batch_id,actor):
+    """Requeue only package assembly after verifying every saved result matches.
+
+    This never reruns recipient validation or creates invitations. It is an
+    audited recovery for an interrupted package build whose durable item and
+    invitation records are already complete.
+    """
+    stamp=now()
+    with db.transaction(serialized=True) as c:
+        gen=c.execute(select(invitation_generation_batches).where(
+            invitation_generation_batches.c.batch_id==batch_id)).mappings().first()
+        if not gen:raise LookupError('Invitation generation batch not found')
+        if gen['status'] not in {'FINALIZING','RETRY_PENDING','BLOCKED'}:
+            raise ValueError('Only a stalled finalization can be recovered')
+        try:
+            lease_until=datetime.fromisoformat(str(gen['lease_until']).replace('Z','+00:00')) if gen['lease_until'] else None
+            if lease_until and lease_until.tzinfo is None:lease_until=lease_until.replace(tzinfo=timezone.utc)
+        except (TypeError,ValueError):
+            lease_until=None
+        if gen['lease_token'] and lease_until and lease_until>datetime.now(timezone.utc):
+            raise ValueError('Finalization still has an active worker lease; wait for it to expire')
+        rows=c.execute(select(invitation_generation_items.c.status,
+            invitation_generation_items.c.invitation_id).where(
+                invitation_generation_items.c.batch_id==batch_id)).all()
+        if len(rows)!=gen['total_items'] or gen['completed_items']!=gen['total_items']:
+            raise ValueError('Finalization recovery requires every generation item to be terminal')
+        if any(row.status not in {'GENERATED','FAILED','SKIPPED'} for row in rows):
+            raise ValueError('Finalization recovery found pending or processing generation items')
+        generated_ids=[row.invitation_id for row in rows if row.status=='GENERATED']
+        if any(not ident for ident in generated_ids) or len(generated_ids)!=len(set(generated_ids)):
+            raise ValueError('Saved generated-item references are incomplete or duplicated')
+        persisted_ids=set(c.scalars(select(invitations.c.id).where(
+            invitations.c.batch_id==batch_id)).all())
+        if set(generated_ids)!=persisted_ids:
+            raise ValueError('Saved invitation rows do not match the completed generation results')
+        if not persisted_ids:
+            raise ValueError('There are no persisted invitations to finalize')
+        heartbeat=gen.get('last_heartbeat_at')
+        heartbeat_at=None
+        if heartbeat:
+            try:
+                heartbeat_at=datetime.fromisoformat(str(heartbeat).replace('Z','+00:00'))
+                if heartbeat_at.tzinfo is None:heartbeat_at=heartbeat_at.replace(tzinfo=timezone.utc)
+            except (TypeError,ValueError):
+                heartbeat_at=None
+        if heartbeat_at and datetime.now(timezone.utc)-heartbeat_at<=HEARTBEAT_STALE_AFTER:
+            raise ValueError('Finalization has recent worker progress; wait before recovering')
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==batch_id).values(
+                status='RETRY_PENDING',next_attempt_at=stamp,recovery_attempts=0,
+                lease_token=None,lease_until=None,error=None,updated_at=stamp))
+        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,
+            event='INVITATION_PACKAGE_FINALIZATION_RECOVERY_REQUESTED',
+            detail=dump({'actor':actor,'timestamp':stamp,'item_count':len(rows),
+                'persisted_invitation_count':len(persisted_ids),'reused_saved_results':True}),created_at=stamp))
+        return {'batch_id':batch_id,'status':'RETRY_PENDING','completed_items':gen['completed_items'],
+            'total_items':gen['total_items'],'invitation_count':len(persisted_ids),
+            'reused_saved_results':True,'runner_will_finalize':True}
 
 
 def tick(db):

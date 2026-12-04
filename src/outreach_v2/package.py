@@ -5,6 +5,8 @@ from docx import Document
 from docx.shared import Inches,Pt
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.text.paragraph import Paragraph
+from docx.enum.text import WD_BREAK
 from openpyxl import Workbook
 
 BASE=('invitation_id','company_id','company_name','recipient_email','Email Address','email_subject',
@@ -15,13 +17,42 @@ def field(paragraph,name):
     element=OxmlElement('w:fldSimple');element.set(qn('w:instr'),f' MERGEFIELD {name} \\* MERGEFORMAT ')
     run=OxmlElement('w:r');text=OxmlElement('w:t');text.text='«'+name+'»';run.append(text);element.append(run);paragraph._p.append(element)
 
+def append_paragraph(doc,text='',style_name=None):
+    """Append in constant time while keeping Word's section properties last.
+
+    python-docx's public ``add_paragraph`` scans the body to find the insertion
+    point before ``sectPr`` on every call. Large invitation previews contain
+    tens of thousands of paragraphs, making that repeated scan quadratic.
+    """
+    body=doc._element.body
+    sect_pr=getattr(doc,'_outreach_section_properties',None)
+    if sect_pr is None:
+        sect_pr=body.sectPr
+        doc._outreach_section_properties=sect_pr
+    paragraph_xml=OxmlElement('w:p')
+    body.append(paragraph_xml)
+    # ``sectPr`` must remain the body's last element. Move the existing node
+    # to the end instead of calculating an insertion index from all siblings.
+    body.append(sect_pr)
+    paragraph=Paragraph(paragraph_xml,doc._body)
+    if style_name is not None:
+        style_ids=getattr(doc,'_outreach_style_ids',None)
+        if style_ids is None:
+            style_ids={};doc._outreach_style_ids=style_ids
+        style_id=style_ids.get(style_name)
+        if style_id is None:
+            style_id=doc.styles[style_name].style_id;style_ids[style_name]=style_id
+        paragraph._p.get_or_add_pPr().get_or_add_pStyle().val=style_id
+    if text:paragraph.add_run(str(text))
+    return paragraph
+
 def style(doc):
     section=doc.sections[0];section.top_margin=section.bottom_margin=Inches(.7)
     section.left_margin=section.right_margin=Inches(.8)
     normal=doc.styles['Normal'];normal.font.name='Calibri';normal.font.size=Pt(10)
     normal.paragraph_format.space_after=Pt(7)
 
-def build_package(invitations,excluded,bulk_subject):
+def build_package(invitations,excluded,bulk_subject,*,progress_callback=None):
     paragraphs=max(len(r['body'].split('\n\n')) for r in invitations)
     columns=BASE+tuple(f'body_paragraph_{i:02}' for i in range(1,paragraphs+1))
     rows=[]
@@ -34,25 +65,26 @@ def build_package(invitations,excluded,bulk_subject):
         rows.append(row)
     csv_buffer=io.StringIO(newline='');writer=csv.DictWriter(csv_buffer,columns,lineterminator='\r\n');writer.writeheader()
     book=Workbook();sheet=book.active;sheet.title='Invitations';sheet.append(columns);sheet.freeze_panes='A2'
-    for row in rows:
+    for index,row in enumerate(rows,1):
         safe={k:("'"+str(row.get(k,'')) if str(row.get(k,'')).startswith(('=','+','-','@','\t','\r')) else row.get(k,'')) for k in columns}
         writer.writerow(safe)
         sheet.append([safe[k] for k in columns])
-        for cell in sheet[sheet.max_row]:cell.data_type='s'
+        if progress_callback and index%250==0:progress_callback(index,len(rows))
     sheet.auto_filter.ref=sheet.dimensions
     for col in ['A','B','C','D','E']:sheet.column_dimensions[col].width=32
     xlsx=io.BytesIO();book.save(xlsx)
     merge=Document();style(merge)
-    for i in range(1,paragraphs+1):field(merge.add_paragraph(),f'body_paragraph_{i:02}')
+    for i in range(1,paragraphs+1):field(append_paragraph(merge),f'body_paragraph_{i:02}')
     docx=io.BytesIO();merge.save(docx)
     preview=Document();style(preview)
     for index,inv in enumerate(invitations):
-        if index:preview.add_page_break()
-        preview.add_paragraph(inv['company_name'],style='Title')
-        preview.add_paragraph('To: '+inv['recipient'])
-        preview.add_paragraph('V1 subject: '+inv['subject'])
-        preview.add_paragraph('Bulk send subject: '+bulk_subject)
-        for paragraph in inv['body'].split('\n\n'):preview.add_paragraph(paragraph)
+        if index:append_paragraph(preview).add_run().add_break(WD_BREAK.PAGE)
+        append_paragraph(preview,inv['company_name'],style_name='Title')
+        append_paragraph(preview,'To: '+inv['recipient'])
+        append_paragraph(preview,'V1 subject: '+inv['subject'])
+        append_paragraph(preview,'Bulk send subject: '+bulk_subject)
+        for paragraph in inv['body'].split('\n\n'):append_paragraph(preview,paragraph)
+        if progress_callback and (index+1)%250==0:progress_callback(index+1,len(invitations))
     rendered=io.BytesIO();preview.save(rendered)
     manifest={'template':'manual-invitation-v1/evidence-2','bulk_subject':bulk_subject,'columns':list(columns),
               'status':'DRAFT_GENERATED','sending_status':'UNVERIFIED','count':len(rows),

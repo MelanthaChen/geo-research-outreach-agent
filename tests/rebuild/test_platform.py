@@ -78,6 +78,99 @@ def test_durable_invitation_generation_is_chunked_idempotent_and_review_gated(db
         assert c.scalar(select(func.count()).select_from(invitations).where(invitations.c.batch_id==queued['batch_id']))==2
 
 
+def _assert_interrupted_finalization_recovers_only_from_persisted_invitation_rows(db,monkeypatch):
+    from datetime import datetime,timedelta,timezone
+    from uuid import uuid4
+    from outreach_v2 import invitation_generation
+    from outreach_v2.db import invitation_generation_batches,invitation_generation_items
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Yuxuan Chen')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Northeastern University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','chen.yuxuan9@northeastern.edu')
+    ident='finalize-recovery-'+uuid4().hex[:10]
+    candidate(db,ident)
+    selection={'ids':[ident]};preview=preview_generation(db,selection)
+    queued=enqueue_invitation_generation(db,{**selection,'preview_sha256':preview['preview_sha256']},
+        'finalize-recovery-'+uuid4().hex)
+    created=[];original=invitation_generation._invitation_row
+    def count_create(*args,**kwargs):
+        row=original(*args,**kwargs);created.append(row['id']);return row
+    monkeypatch.setattr(invitation_generation,'_invitation_row',count_create)
+    monkeypatch.setattr(invitation_generation,'build_package',lambda *args,**kwargs:
+        (_ for _ in ()).throw(RuntimeError('simulated process termination during package construction')))
+    failed=invitation_generation.process_pending(db,max_batches=1,chunk_size=1)
+    assert failed[0]['status']=='RETRY_PENDING'
+    database_url=str(db.engine.url);db.engine.dispose()
+    restarted_db=Database(database_url);restarted_db.initialize()
+    with restarted_db.transaction() as c:
+        saved=c.execute(select(invitation_generation_items).where(
+            invitation_generation_items.c.batch_id==queued['batch_id'])).mappings().one()
+        existing_id=c.scalar(select(invitations.c.id).where(invitations.c.batch_id==queued['batch_id']))
+        assert saved['status']=='GENERATED' and saved['invitation_id']==existing_id
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                status='FINALIZING',next_attempt_at=None,lease_token=None,lease_until=None,
+                last_heartbeat_at=(datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat()))
+    client,headers=_invitation_api_client(restarted_db,monkeypatch)
+    unauthorized=client.post(f"/api/batches/{queued['batch_id']}/recover-finalization",headers=headers,json={})
+    assert unauthorized.status_code==422
+    with restarted_db.transaction() as c:
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                lease_token='live-finalizer',lease_until=(datetime.now(timezone.utc)+timedelta(minutes=1)).isoformat()))
+    active=client.post(f"/api/batches/{queued['batch_id']}/recover-finalization",headers=headers,
+        json={'confirm_finalization_recovery':True})
+    assert active.status_code==422 and 'active worker lease' in active.json()['error']
+    with restarted_db.transaction() as c:
+        c.execute(invitation_generation_batches.update().where(
+            invitation_generation_batches.c.batch_id==queued['batch_id']).values(
+                lease_token=None,lease_until=None))
+    recovery=client.post(f"/api/batches/{queued['batch_id']}/recover-finalization",headers=headers,
+        json={'confirm_finalization_recovery':True})
+    assert recovery.status_code==200,recovery.text
+    recovered=recovery.json()
+    assert recovered['reused_saved_results'] is True and recovered['invitation_count']==1
+    monkeypatch.setattr(invitation_generation,'build_package',__import__('outreach_v2.package',fromlist=['build_package']).build_package)
+    result=invitation_generation.process_one(restarted_db,chunk_size=1,batch_id=queued['batch_id'])
+    assert result['status']=='COMPLETED' and result['invitation_count']==1
+    assert created==[existing_id]
+    assert invitation_generation.progress(restarted_db,queued['batch_id'])['review_status']=='PENDING_REVIEW'
+    with restarted_db.transaction() as c:
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==queued['batch_id']))==1
+
+
+def test_interrupted_finalization_recovers_only_from_persisted_invitation_rows(db,monkeypatch):
+    _assert_interrupted_finalization_recovers_only_from_persisted_invitation_rows(db,monkeypatch)
+
+
+def test_postgres_interrupted_finalization_recovers_only_from_persisted_rows(isolated_postgres_db,monkeypatch):
+    _assert_interrupted_finalization_recovers_only_from_persisted_invitation_rows(isolated_postgres_db,monkeypatch)
+
+
+def test_large_invitation_package_contains_every_saved_record():
+    import io
+    from openpyxl import load_workbook
+    from outreach_v2.package import build_package
+    count=2951
+    rows=[{'id':f'inv-{index}','candidate_id':f'candidate-{index}',
+        'company_name':f'Company {index}','recipient':f'contact{index}@example.org',
+        'subject':'Invitation to participate in a study on AI search visibility',
+        'body':f'Hello Company {index} Team,\n\nPlease consider the invitation.\n\nInvitation reference: GEO-{index}',
+        'reference':f'GEO-{index}','form_url':f'https://example.org/form?ref=GEO-{index}',
+        'personalization':'{}'} for index in range(count)]
+    package=build_package(rows,[],'Invitation to participate in a study on AI search visibility')
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        assert archive.testzip() is None
+        manifest=json.loads(archive.read('manifest.json'))
+        assert manifest['count']==count and len(manifest['invitations'])==count
+        workbook=load_workbook(io.BytesIO(archive.read('invitations.xlsx')),read_only=True)
+        assert workbook['Invitations'].max_row==count+1
+        csv_rows=list(csv.reader(io.StringIO(archive.read('invitations.csv').decode('utf-8-sig'))))
+        assert len(csv_rows)==count+1
+        preview=__import__('docx').Document(io.BytesIO(archive.read('personalized-previews.docx')))
+        assert sum(1 for paragraph in preview.paragraphs if paragraph.style.name=='Title')==count
+
+
 def test_durable_invitation_generation_batches_chunk_writes_and_isolates_candidate_render_failure(db,monkeypatch):
     from sqlalchemy import event
     from outreach_v2 import invitation_generation

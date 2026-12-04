@@ -13,15 +13,14 @@ REQUIRED_HEADERS={
  'Business Email Address of the Authorized Company Representative','Timestamp',
  'Do you confirm that you are authorized to provide this permission on behalf of your business?'}
 CURRENT_FORM_HEADERS={
- 'Invitation Reference','Would you like to participate in this research study?',
+ 'Invitation Reference','Does your company authorize our research team to conduct the research described above?',
  'Your full name','Your job title','Your business email address','Timestamp'}
 
 def record_owner_identity_binding(db,invitation_id,verified_respondent_email,operator_email):
     """Persist an audited binding between one invitation and a verified account.
 
-    The ADMIN action records the intended respondent account; authorization is
-    still granted only when Google Forms later verifies that exact account on
-    the response and the response carries both affirmative consent answers.
+    The ADMIN action records the intended respondent account; explicit
+    authorization still requires Forms-verified identity and the existing scope checks.
     """
     email=str(verified_respondent_email or '').strip().lower()
     if not EMAIL.fullmatch(email):raise ValueError('A valid Google Forms respondent email is required')
@@ -74,22 +73,26 @@ def process(db,row,verified_identity=None):
             candidate=c.execute(select(candidates).where(candidates.c.id==inv['candidate_id'])).mappings().one()
             authority=parse(inv['authority']);email=parsed.contact_email.lower()
             known=c.execute(select(submissions).where(submissions.c.invitation_id==inv['id'])).mappings().all()
-            decisions={(r['interest'],r['authorization']) for r in known}
-            decision=(parsed.research_interest,parsed.research_authorization)
+            current_design=parsed.research_interest=='NOT_ASKED'
+            conflicting=any(
+                (r['authorization'] in {'YES','NO'} and parsed.research_authorization in {'YES','NO'}
+                 and r['authorization']!=parsed.research_authorization)
+                or (r['interest']=='NO' and current_design)
+                or (not current_design and r['interest'] in {'YES','NO'}
+                    and r['interest']!=parsed.research_interest and r['interest']!='NOT_ASKED')
+                for r in known)
             if inv['consent_status'] in {'BLOCKED_CONFLICT','WITHDRAWN'}:
                 status=inv['consent_status'];reason='Prior conflicting or withdrawn authorization remains blocked'
-            elif decisions and decision not in decisions:
+            elif conflicting:
                 status='BLOCKED_CONFLICT';reason='Conflicting interest/authorization submissions'
-            elif parsed.research_interest not in {'YES','NO'}:
-                status='BLOCKED_CONSENT';reason='A valid participation decision is required'
-            elif parsed.research_interest=='NO':
+            elif not current_design and parsed.research_interest not in {'YES','NO'}:
+                status='BLOCKED_CONSENT';reason='A valid historical participation decision is required'
+            elif not current_design and parsed.research_interest=='NO':
                 status='DECLINED';reason='Respondent declined participation'
-            elif parsed.research_authorization=='NOT_ASKED':
-                status='BLOCKED_CONSENT';reason='This form records participation interest only; separate authorization and identity verification remain required before research'
-            elif parsed.research_authorization not in {'YES','NO'}:
-                status='BLOCKED_CONSENT';reason='Both independent YES/NO answers are required'
-            elif decision!=('YES','YES'):
-                status='DECLINED';reason='Research requires both interest and authorization YES'
+            elif parsed.research_authorization=='NO':
+                status='DECLINED';reason='Respondent declined research authorization'
+            elif parsed.research_authorization!='YES':
+                status='BLOCKED_CONSENT';reason='An explicit YES or NO research authorization answer is required'
             elif candidate['suppressed']:
                 status='WITHDRAWN';reason='Candidate suppressed or authorization withdrawn'
             elif not parsed.representative_name or not parsed.representative_role or not EMAIL.fullmatch(email):
@@ -98,7 +101,7 @@ def process(db,row,verified_identity=None):
                 status='BLOCKED_IDENTITY';reason='Submission timestamp is missing'
             # Resolve company name and exact site from the immutable invitation reference.
             # Removed respondent fields were self-reported and are not part of the contract.
-            elif str(row.get('Do you confirm that you are authorized to provide this permission on behalf of your business?') or '').strip().casefold() not in {'yes','yes, i confirm'}:
+            elif not current_design and str(row.get('Do you confirm that you are authorized to provide this permission on behalf of your business?') or '').strip().casefold() not in {'yes','yes, i confirm'}:
                 status='BLOCKED_IDENTITY';reason='Representative has not affirmed authority to provide permission'
             elif authority.get('website')!=inv['website'] or host(candidate['website'])!=host(inv['website']):
                 status='BLOCKED_SCOPE';reason='Current company website does not match the invited scope'
@@ -123,7 +126,7 @@ def process(db,row,verified_identity=None):
                 # The form's business-email question is self-reported. A match to
                 # that field alone or possession of a public reference is not proof.
                 status='BLOCKED_IDENTITY';reason='Form email is self-reported; Google Forms has not independently verified the respondent account'
-            if known and decision==('YES','YES') and any(r['status']=='AUTHORIZED' for r in known) and status=='AUTHORIZED':
+            if known and parsed.research_authorization=='YES' and (current_design or parsed.research_interest=='YES') and any(r['status']=='AUTHORIZED' for r in known) and status=='AUTHORIZED':
                 status='DUPLICATE_CONSENT';reason='Authorization already bound; no additional research job'
         c.execute(submissions.insert().values(id=ident,invitation_id=inv['id'] if inv else None,reference=parsed.invitation_reference,
             interest=parsed.research_interest,authorization=parsed.research_authorization,

@@ -330,11 +330,11 @@ def confirmed_sent_recipients():
             invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES))
 
 def verified_accepted_consent(invitation=invitations):
-    """Consent accepted only by the persisted verified YES+YES ingestion path."""
+    """Consent accepted by verified historical YES+YES or current authorization YES."""
     return exists(select(submissions.c.id).where(
         submissions.c.invitation_id==invitation.c.id,
         submissions.c.status=='AUTHORIZED',
-        submissions.c.interest=='YES',submissions.c.authorization=='YES',
+        submissions.c.interest.in_(['YES','NOT_ASKED']),submissions.c.authorization=='YES',
         submissions.c.identity_provider=='GOOGLE_FORMS_VERIFIED',
         func.length(func.trim(func.coalesce(submissions.c.identity_verified_email,'')))>0,
         func.length(func.trim(func.coalesce(submissions.c.identity_reference,'')))>0,
@@ -491,8 +491,8 @@ def status_reason(row, status):
     return {
         'PENDING':'No verified participation response is recorded.',
         'INVITED':'A genuine manual send confirmation or provider send record exists.',
-        'ACCEPTED':'Verified Google respondent identity and explicit YES+YES authorization are recorded.',
-        'REJECTED':'An explicit NO response to participation or authorization is recorded.',
+        'ACCEPTED':'Verified Google respondent identity and explicit research authorization YES are recorded.',
+        'REJECTED':'An explicit NO response to research authorization is recorded.',
         'NO_CONTACT':'No eligible, unsuppressed, first-party business email is available.',
     }[status]
 

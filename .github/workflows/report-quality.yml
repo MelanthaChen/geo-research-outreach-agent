@@ -50,7 +50,10 @@ jobs:
             tests/rebuild/test_platform.py::test_generic_template_approval_does_not_require_obsolete_personalization_quality \
             tests/rebuild/test_platform.py::test_invitation_lifecycle_end_to_end_selection_generation_review_export_consent_and_regeneration \
             tests/rebuild/test_platform.py::test_creation_approval_and_download_never_mark_invitation_sent \
-            tests/rebuild/test_platform.py::test_discard_is_soft_audited_and_hidden_from_active_batch_list -q
+            tests/rebuild/test_platform.py::test_discard_is_soft_audited_and_hidden_from_active_batch_list \
+            tests/test_google_forms_integration.py \
+            tests/test_single_question_consent.py \
+            tests/test_invitation_group_package.py -q
 
       - name: Set up Python for report validation
         if: steps.changed.outputs.report == 'true'

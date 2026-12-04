@@ -5768,6 +5768,9 @@ def _set_verified_consent(db,ident,interest,authorization,status):
 
 def _exercise_simplified_eligibility(db,monkeypatch):
     from outreach_v2.db import suppressions
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Eligibility Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Eligibility Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','eligibility-test@example.org')
     from outreach_v2.service import contact_readiness_counts,dashboard
     import uuid
     token=uuid.uuid4().hex[:12]
@@ -5821,8 +5824,11 @@ def test_simplified_eligibility_pending_preview_generation_and_safeguards_postgr
     _exercise_simplified_eligibility(isolated_postgres_db,monkeypatch)
 
 
-def _exercise_initialized_projection_v26_rebuild(db):
+def _exercise_initialized_projection_v26_rebuild(db,monkeypatch):
     from outreach_v2.db import contact_eligibility_cache,contact_eligibility_state,schema_migrations
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Eligibility Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Eligibility Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','eligibility-test@example.org')
     import uuid
     token=uuid.uuid4().hex[:12]
     ident='projection-v26-'+token
@@ -5849,9 +5855,9 @@ def _exercise_initialized_projection_v26_rebuild(db):
     assert review['selected_total']==1 and review['valid_recipient_count']==1
 
 
-def test_initialized_projection_is_rebuilt_by_v26_sqlite(db):
-    _exercise_initialized_projection_v26_rebuild(db)
+def test_initialized_projection_is_rebuilt_by_v26_sqlite(db,monkeypatch):
+    _exercise_initialized_projection_v26_rebuild(db,monkeypatch)
 
 
-def test_initialized_projection_is_rebuilt_by_v26_postgres(isolated_postgres_db):
-    _exercise_initialized_projection_v26_rebuild(isolated_postgres_db)
+def test_initialized_projection_is_rebuilt_by_v26_postgres(isolated_postgres_db,monkeypatch):
+    _exercise_initialized_projection_v26_rebuild(isolated_postgres_db,monkeypatch)

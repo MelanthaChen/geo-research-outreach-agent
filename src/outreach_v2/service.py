@@ -1000,7 +1000,7 @@ def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
     reasons=[]
     personalization=parse(row['personalization'])
     synthetic_fixture=synthetic_fixture_copy(row,personalization)
-    if row.get('fixture') or row.get('kind') not in {'company','hotel'}:
+    if (row.get('fixture') and not synthetic_fixture) or row.get('kind') not in {'company','hotel'}:
         reasons.append('Candidate is not a real company or hotel')
     if not re.match(r'^https?://[^/\s]+\.[a-zA-Z]{2,}(/|$)',row.get('website') or ''):
         reasons.append('Candidate does not have a plausible official website URL')
@@ -1126,7 +1126,6 @@ def _preview_in_transaction(c,selection,context=None):
     questionnaire_fields=parse(questionnaire['field_map']) if questionnaire else {}
     configured_form=questionnaire['form_url'] if questionnaire else None
     reference_entry=questionnaire_fields.get('invitation_reference_entry_id') if questionnaire else None
-    from .template import host
     for row in rows:
         choice=(selection.get('recipient_choices') or {}).get(row['id'])
         recipient,reasons=eligible_recipient(c,row,choice,lookup=lookup)
@@ -1150,10 +1149,6 @@ def _preview_in_transaction(c,selection,context=None):
         except ValueError as exc:
             excluded.append({'candidate_id':row['id'],'company':row['name'],
                 'reasons':['Invalid invitation personalization: '+str(exc)]});continue
-        if row['fixture']:
-            binding=OWNER_BINDINGS.get(host(row['website']))
-            if not binding or binding['recipient']!=recipient:
-                excluded.append({'candidate_id':row['id'],'company':row['name'],'reasons':['Owner recipient binding mismatch']});continue
         eligible_ids.append(row['id']);seen.add(recipient)
         if context is not None:context.setdefault('eligible',[]).append((row,recipient))
     for ident in requested:

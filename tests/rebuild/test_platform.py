@@ -65,6 +65,7 @@ def test_durable_invitation_generation_is_chunked_idempotent_and_review_gated(db
     assert second['status']=='COMPLETED' and second['invitation_count']==2
     state=invitation_generation_progress(recovered_db,queued['batch_id'])
     assert state['status']=='COMPLETED' and state['review_status']=='PENDING_REVIEW'
+    assert state['generated_items']==2 and state['completed_count']==2
     with recovered_db.transaction() as c:
         batch=c.execute(select(batches).where(batches.c.id==queued['batch_id'])).mappings().one()
         assert batch['package'] and batch['pilot_review_status']=='PENDING_REVIEW'
@@ -1743,11 +1744,11 @@ def test_generation_timeout_after_commit_reconciles_original_request_key(db,monk
     assert login.status_code==200
     headers={'X-CSRF-Token':login.json()['csrf'],'Idempotency-Key':key}
     calls={'n':0};real_enqueue=invitation_generation.enqueue
-    def commit_then_drop_response(database,payload,request_key):
+    def commit_then_drop_response(database,payload,request_key,**kwargs):
         import asyncio
         with pytest.raises(RuntimeError, match='no running event loop'):
             asyncio.get_running_loop()
-        result=real_enqueue(database,payload,request_key);calls['n']+=1
+        result=real_enqueue(database,payload,request_key,**kwargs);calls['n']+=1
         if calls['n']==1:raise OSError('simulated connection loss after durable enqueue')
         return result
     monkeypatch.setattr(invitation_generation,'enqueue',commit_then_drop_response)

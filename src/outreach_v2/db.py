@@ -258,7 +258,7 @@ class Database:
                 if c.execute(select(schema_migrations.c.version).where(schema_migrations.c.version == version)).first():
                     continue
                 for table_name, columns in changes.items():
-                    if table_name not in metadata.tables:
+                    if table_name not in {table.name for table in metadata.tables.values()}:
                         continue
                     existing = {column['name'] for column in inspect(c).get_columns(table_name, schema=SCHEMA if self.postgres else None)}
                     for column_name, sql_type in columns.items():

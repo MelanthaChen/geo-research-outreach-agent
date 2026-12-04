@@ -394,10 +394,11 @@ def progress(db, batch_id):
         heartbeat=gen.get('last_heartbeat_at')
         checkpoint=gen.get('updated_at')
         display_status=generation_display_status(dict(gen))
+        finalized=gen['status'] in {'COMPLETED','COMPLETED_WITH_EXCLUSIONS'} and batch.get('package') is not None
         return {'batch_id':batch_id,'status':gen['status'],'completed_items':gen['completed_items'],
-                'completed_count':sum(state_counts.get(key,0) for key in completed),
+                'completed_count':gen['completed_items'] if finalized else sum(state_counts.get(key,0) for key in completed),
                 'pending_items':state_counts.get('PENDING',0),'processing_items':state_counts.get('PROCESSING',0),
-                'generated_items':state_counts.get('GENERATED',0),'failed_items':state_counts.get('FAILED',0),
+                'generated_items':count if finalized else state_counts.get('GENERATED',0),'failed_items':state_counts.get('FAILED',0),
                 'skipped_items':state_counts.get('SKIPPED',0),
                 'total_items':gen['total_items'],'invitation_count':count,'error':gen['error'],
                 'display_status':display_status,'last_heartbeat_at':heartbeat,'last_checkpoint_at':checkpoint,

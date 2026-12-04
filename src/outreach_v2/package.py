@@ -14,8 +14,24 @@ BASE=('invitation_id','company_id','company_name','recipient_email','Email Addre
       'sender_name','sender_email','reply_to','researcher_name','university_affiliation')
 
 def field(paragraph,name):
-    element=OxmlElement('w:fldSimple');element.set(qn('w:instr'),f' MERGEFIELD {name} \\* MERGEFORMAT ')
-    run=OxmlElement('w:r');text=OxmlElement('w:t');text.text='«'+name+'»';run.append(text);element.append(run);paragraph._p.append(element)
+    run=OxmlElement('w:r');begin=OxmlElement('w:fldChar');begin.set(qn('w:fldCharType'),'begin');run.append(begin);paragraph._p.append(run)
+    run=OxmlElement('w:r');instruction=OxmlElement('w:instrText');instruction.set(qn('xml:space'),'preserve');instruction.text=f' MERGEFIELD {name} \\* MERGEFORMAT ';run.append(instruction);paragraph._p.append(run)
+    run=OxmlElement('w:r');separate=OxmlElement('w:fldChar');separate.set(qn('w:fldCharType'),'separate');run.append(separate);paragraph._p.append(run)
+    run=OxmlElement('w:r');text=OxmlElement('w:t');text.text='«'+name+'»';run.append(text);paragraph._p.append(run)
+    run=OxmlElement('w:r');end=OxmlElement('w:fldChar');end.set(qn('w:fldCharType'),'end');run.append(end);paragraph._p.append(run)
+
+def questionnaire_link(paragraph):
+    """Create a Word HYPERLINK field whose destination is this row's merge value."""
+    def marker(kind):
+        run=OxmlElement('w:r');node=OxmlElement('w:fldChar');node.set(qn('w:fldCharType'),kind);run.append(node);paragraph._p.append(run)
+    def instruction(value):
+        run=OxmlElement('w:r');node=OxmlElement('w:instrText');node.set(qn('xml:space'),'preserve');node.text=value;run.append(node);paragraph._p.append(run)
+    marker('begin');instruction(' HYPERLINK ')
+    marker('begin');instruction(' MERGEFIELD questionnaire_url ');marker('separate')
+    run=OxmlElement('w:r');node=OxmlElement('w:t');node.text='«questionnaire_url»';run.append(node);paragraph._p.append(run);marker('end')
+    marker('separate')
+    run=OxmlElement('w:r');props=OxmlElement('w:rPr');style=OxmlElement('w:rStyle');style.set(qn('w:val'),'Hyperlink');props.append(style);run.append(props)
+    text=OxmlElement('w:t');text.text='Click here';run.append(text);paragraph._p.append(run);marker('end')
 
 def append_paragraph(doc,text='',style_name=None):
     """Append in constant time while keeping Word's section properties last.
@@ -55,14 +71,18 @@ def style(doc):
 def build_package(invitations,excluded,bulk_subject,*,recipients_per_file=None,progress_callback=None):
     split_output=recipients_per_file is not None
     paragraphs=max(len(r['body'].split('\n\n')) for r in invitations)
+    link_paragraphs={next((i for i,p in enumerate(r['body'].split('\n\n'),1) if r['form_url'] and r['form_url'] in p),None) for r in invitations}
+    link_paragraphs.discard(None)
+    if len(link_paragraphs)>1:raise ValueError('Questionnaire URL must appear in the same email paragraph for every recipient')
+    link_paragraph=next(iter(link_paragraphs),None)
     columns=BASE+tuple(f'body_paragraph_{i:02}' for i in range(1,paragraphs+1))
     rows=[]
     for inv in invitations:
-        p=json.loads(inv.get('personalization') or '{}');row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
-            inv['subject'],bulk_subject,inv['body'],inv['reference'],inv['form_url'],p.get('business_description',''),p.get('company_strength',''),
+        p=json.loads(inv.get('personalization') or '{}');visible_body=inv['body'].replace(inv['form_url'],'Click here') if inv.get('form_url') else inv['body'];row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
+            inv['subject'],bulk_subject,visible_body,inv['reference'],inv['form_url'],p.get('business_description',''),p.get('company_strength',''),
             inv.get('sender_name'),inv.get('sender_email'),inv.get('reply_to'),inv.get('researcher_name'),inv.get('university_affiliation')]))
         row['_sending_group']=inv.get('sending_group')
-        for i,value in enumerate(inv['body'].split('\n\n'),1):row[f'body_paragraph_{i:02}']=value
+        for i,value in enumerate(inv['body'].split('\n\n'),1):row[f'body_paragraph_{i:02}']=value.replace(inv['form_url'],'Click here') if inv.get('form_url') else value
         if any(len(str(v))>32767 for v in row.values()):raise ValueError('Invitation exceeds Excel cell limit')
         rows.append(row)
     csv_buffer=io.StringIO(newline='');writer=csv.DictWriter(csv_buffer,columns,lineterminator='\r\n');writer.writeheader()
@@ -89,7 +109,10 @@ def build_package(invitations,excluded,bulk_subject,*,recipients_per_file=None,p
     for part,book,_ in books:
         xlsx=io.BytesIO();book.save(xlsx);xlsx_files.append((part,xlsx.getvalue()))
     merge=Document();style(merge)
-    for i in range(1,paragraphs+1):field(append_paragraph(merge),f'body_paragraph_{i:02}')
+    for i in range(1,paragraphs+1):
+        paragraph=append_paragraph(merge)
+        if i==link_paragraph:questionnaire_link(paragraph)
+        else:field(paragraph,f'body_paragraph_{i:02}')
     docx=io.BytesIO();merge.save(docx)
     preview=Document();style(preview)
     for index,inv in enumerate(invitations):

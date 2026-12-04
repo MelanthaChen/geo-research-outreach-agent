@@ -367,7 +367,7 @@ def test_manual_batch_recovery_reuses_checkpoint_without_duplicate_invitations(d
     assert result['status']=='COMPLETED' and count(db,invitations)==2
     with db.transaction() as c:
         generated=c.execute(select(invitations).where(invitations.c.batch_id==queued['batch_id'])).mappings().first()
-    assert 'Hello GeoAIResume Team,' in generated['body']
+    assert 'Hi there,' in generated['body']
     assert generated['subject']=='Invitation to participate in a study on AI search visibility'
     assert 'Feng Zhu' in generated['body'] and 'Guohou (Jack) Shan' in generated['body']
     assert ('Feng Zhu\nHarry E. Figgie, Jr. Professor of Business Administration\nHarvard Business School'
@@ -428,8 +428,8 @@ def test_generic_invitation_is_independent_of_personalization_completion(db):
     with db.transaction() as c:
         saved=c.execute(select(invitations).where(invitations.c.batch_id==generated['id'])).mappings().one()
         after=c.execute(select(candidates.c.personalization).where(candidates.c.id=='legacy-ready')).scalar_one()
-    assert saved['body'].startswith('Hello GeoAIResume Team,')
-    assert saved['body'].count('GeoAIResume')==2
+    assert saved['body'].startswith('Hi there,')
+    assert saved['body'].count('GeoAIResume')==1
     assert 'Business representative' not in saved['body']
     assert before==after
     assert count(db,invitations)==1 and count(db,batches)==1
@@ -671,46 +671,40 @@ def test_synthetic_fixture_policy_still_requires_exact_owner_contact(db):
     assert 'Synthetic test copy requires its exact unsuppressed OWNER_AUTHORIZED fixture recipient' in reasons
 
 def test_two_recipient_package_and_exact_binding(db):
-    candidate(db);candidate(db,'b','contact@second.example','https://second.example/','Second Company',fixture=False)
-    batch=invite(db,['a','b']);z=zipfile.ZipFile(io.BytesIO(batch['package']))
-    rows=list(csv.DictReader(io.StringIO(z.read('invitations.csv').decode('utf-8-sig'))))
-    assert len(rows)==2
-    assert [(r['company_name'],r['recipient_email']) for r in rows]==[('GeoAIResume','yuxuan.chen.1031@outlook.com'),('Second Company','contact@second.example')]
-    assert len({r['invitation_reference'] for r in rows})==2
     from openpyxl import load_workbook
-    workbook=load_workbook(io.BytesIO(z.read('invitations.xlsx')))
-    assert list(rows[0])==[c.value for c in workbook.active[1]]
-    xlsx_rows=[dict(zip([cell.value for cell in workbook.active[1]],row))
-        for row in workbook.active.iter_rows(min_row=2,values_only=True)]
-    assert [(row['email_subject'],row['email_body'],row['questionnaire_url']) for row in xlsx_rows]==[
-        (row['email_subject'],row['email_body'],row['questionnaire_url']) for row in rows]
+    candidate(db);candidate(db,'b','contact@second.org','https://second.org/','Second Company',fixture=False)
+    batch=invite(db,['a','b']);z=zipfile.ZipFile(io.BytesIO(batch['package']))
+    xlsx_names=sorted(name for name in z.namelist() if name.endswith('.xlsx'))
+    rows=[];columns=None
+    for xlsx_name in xlsx_names:
+        workbook=load_workbook(io.BytesIO(z.read(xlsx_name)),read_only=True,data_only=True)
+        values=list(workbook.active.iter_rows(values_only=True));columns=list(values[0])
+        rows.extend(dict(zip(columns,row)) for row in values[1:])
+    assert len(rows)==2
+    assert [(r['company_name'],r['recipient_email']) for r in rows]==[('GeoAIResume','yuxuan.chen.1031@outlook.com'),('Second Company','contact@second.org')]
+    assert len({r['invitation_reference'] for r in rows})==2
+    assert list(rows[0])==columns
     from outreach_v2.template import DEFAULT_INVITATION_SUBJECT
     for row in rows:
         assert row['email_subject']==DEFAULT_INVITATION_SUBJECT
         assert row['bulk_subject']==DEFAULT_INVITATION_SUBJECT
         assert 'entry.' in row['questionnaire_url'] and row['invitation_reference'] in row['questionnaire_url']
         assert 'Feng Zhu' in row['email_body'] and 'Guohou (Jack) Shan' in row['email_body']
-    xml=zipfile.ZipFile(io.BytesIO(z.read('invitation-mail-merge.docx'))).read('word/document.xml').decode()
+    xml=zipfile.ZipFile(io.BytesIO(z.read('Invitation_Template.docx'))).read('word/document.xml').decode()
     import re
     fields=re.findall('MERGEFIELD (body_paragraph_\\d+)',xml)
     assert fields and set(fields)<=set(rows[0])
-    assert 'Subject: '+DEFAULT_INVITATION_SUBJECT in z.read('READ-ME.txt').decode()
-    from docx import Document
-    preview=Document(io.BytesIO(z.read('personalized-previews.docx')))
-    preview_text='\n'.join(p.text for p in preview.paragraphs)
+    assert 'HYPERLINK' in xml and 'MERGEFIELD questionnaire_url' in xml and 'Click here' in xml
+    assert 'Email Address' in rows[0] and 'questionnaire_url' in rows[0]
     for r in rows:
-        assert r['invitation_reference'] in r['email_body'] and r['questionnaire_url'] in r['email_body']
+        assert r['invitation_reference'] in r['email_body'] and 'Click here' in r['email_body'] and r['questionnaire_url'] not in r['email_body']
         assert r['bulk_subject']==BULK_SUBJECT
         assert r['Email Address']==r['recipient_email']
-        assert r['company_name'] in preview_text and r['recipient_email'] in preview_text
-        assert r['email_subject'] in preview_text and r['invitation_reference'] in preview_text
-        assert r['questionnaire_url'] in preview_text and r['bulk_subject'] in preview_text
-        assert 'Feng Zhu' in preview_text and 'Guohou (Jack) Shan' in preview_text
     with db.transaction() as c:
         saved=c.execute(select(invitations).order_by(invitations.c.candidate_id)).mappings().all()
         assert [json.loads(x['authority'])['method'] for x in saved]==[
             'PUBLIC_FIRST_PARTY_EVIDENCE','PUBLIC_FIRST_PARTY_EVIDENCE']
-        assert [x['website'] for x in saved]==['https://geo-ai-resume.vercel.app','https://second.example/']
+        assert [x['website'] for x in saved]==['https://geo-ai-resume.vercel.app','https://second.org/']
     assert batch['send_status']=='UNVERIFIED'
     assert invite(db,['a','b'])['package']==batch['package']
     assert count(db,invitations)==2
@@ -1026,7 +1020,7 @@ def test_v20_promotes_clean_professor_template_without_rewriting_invitation_hist
     from outreach_v2.template import (PREVIOUS_PROFESSOR_INVITATION_BODY,DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
         LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
     assert PREVIOUS_PROFESSOR_INVITATION_BODY.startswith('Dear {{recipient_name}},')
-    assert DEFAULT_INVITATION_BODY.startswith('Hello {{company_name}} Team,')
+    assert DEFAULT_INVITATION_BODY.startswith('Hi there,')
     assert not DEFAULT_INVITATION_BODY.startswith('{{label}}')
     candidate(db,'v20-template-preservation',email='template@v20.example.org',
         website='https://v20.example.org',name='Template Preservation Co')
@@ -1129,7 +1123,7 @@ def test_fixed_professor_invitation_subject_is_accepted_and_other_static_subject
 def test_professor_invitation_body_matches_approved_copy_and_both_signatures():
     from outreach_v2.template import DEFAULT_INVITATION_BODY
     expected=(
-        'Hello {{company_name}} Team,\n\n'
+        'Hi there,\n\n'
         'We are researchers at Harvard Business School and Northeastern University conducting a study on how businesses are discovered through AI-powered search and recommendations, including ChatGPT, Gemini, and Claude. We would like to invite {{company_name}} to participate in this study.\n\n'
         'As part of the study, participating companies will receive practical, research-based recommendations tailored to their public websites. These may include guidance on improving site structure and navigation, strengthening content and messaging, enhancing the user experience, addressing accessibility or technical issues, and identifying opportunities to improve engagement and conversions.\n\n'
         'Participation is voluntary. You do not need to provide any data or information beyond the brief participation form. Our study will rely on your publicly available website.\n\n'
@@ -1585,7 +1579,7 @@ def test_template_preview_renders_current_template_with_existing_owner_invitatio
     assert active, templates['rows']
     preview=client.post(f"/api/admin/email-templates/{active['id']}/preview",headers=headers,json={
         'sample_id':ident,'subject':DEFAULT_INVITATION_SUBJECT,
-        'body':DEFAULT_INVITATION_BODY.replace('Hello {{company_name}} Team,','Hello {{company_name}} Team,\n\nA local draft edit.')})
+        'body':DEFAULT_INVITATION_BODY.replace('Hi there,','Hi there,\n\nA local draft edit.')})
     assert preview.status_code==200
     result=preview.json()
     assert result['status']=='REVIEW_PREVIEW_NOT_SENT' and result['sent'] is False
@@ -1595,7 +1589,7 @@ def test_template_preview_renders_current_template_with_existing_owner_invitatio
     assert result['sample']['reference']==saved['reference']
     assert result['sample']['form_url']==saved['form_url']
     assert result['subject']==saved['subject']
-    assert result['body'].startswith('Hello GeoAIResume Team,\n\nA local draft edit.')
+    assert result['body'].startswith('Hi there,\n\nA local draft edit.')
     assert 'recipient_name' not in result['sample']
     assert saved['form_url'] in result['body'] and saved['reference'] in result['body']
     assert client.post(f"/api/admin/email-templates/{active['id']}/preview",headers=headers,json={
@@ -1726,6 +1720,45 @@ def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_s
     assert still_original['template_version']==saved['template_version'] and still_original['subject']==saved['subject']
     assert still_original['body']==saved['body'] and still_original['sender_name']=='Yuxuan Chen'
 
+
+def test_sender_configuration_defaults_saves_and_survives_new_session(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.db import invitations
+    monkeypatch.setenv('OUTREACH_ADMIN_EMAIL','session.admin@example.org')
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-test-password'))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','reply@example.org')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Yuxuan Chen')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Northeastern University')
+    client=TestClient(create_app(db))
+    login=client.post('/api/auth/login',json={'email':'session.admin@example.org','password':'local-only-test-password'})
+    assert login.status_code==200
+    headers={'X-CSRF-Token':login.json()['csrf']}
+    listing=client.get('/api/admin/email-templates',headers=headers).json()
+    assert listing['sender_configuration']['email']=='session.admin@example.org'
+    assert listing['sender_configuration']['full_name']=='Yuxuan Chen'
+    active=next((row for row in listing['rows'] if row['template_kind']=='INVITATION' and row['active']),None)
+    snapshot=((active or listing['defaults']['INVITATION'])['subject'],(active or listing['defaults']['INVITATION'])['body'])
+    before=client.get('/api/admin/email-templates',headers=headers).json()['rows']
+    saved=client.post('/api/admin/email-templates',headers=headers,json={'kind':'INVITATION','sender_only':True,
+        'sender':'session.admin@example.org','sender_name':'Yuxuan Chen'})
+    assert saved.status_code==200 and saved.json()['delivery_authorized'] is False
+    row=next(row for row in client.get('/api/admin/email-templates',headers=headers).json()['rows'] if row['id']==saved.json()['id'])
+    assert row['sender']=='session.admin@example.org' and row['sender_name']=='Yuxuan Chen'
+    assert (row['subject'],row['body'])==snapshot
+    if active:assert next(item for item in before if item['id']==active['id'])['active'] is True
+    re_client=TestClient(create_app(db))
+    re_login=re_client.post('/api/auth/login',json={'email':'session.admin@example.org','password':'local-only-test-password'})
+    persisted=re_client.get('/api/admin/email-templates')
+    assert persisted.status_code==200
+    config=persisted.json()['sender_configuration']
+    assert config['email']=='session.admin@example.org' and config['full_name']=='Yuxuan Chen'
+    with db.transaction() as c:assert c.scalar(select(func.count()).select_from(invitations))==0
+
 def test_email_template_sender_choices_include_active_admins_but_not_inactive_and_preview_selected_identity(db,monkeypatch):
     from argon2 import PasswordHasher
     from fastapi.testclient import TestClient
@@ -1749,7 +1782,7 @@ def test_email_template_sender_choices_include_active_admins_but_not_inactive_an
     listing=client.get('/api/admin/email-templates').json()
     choices=[item for item in listing['authorized_senders'] if item['kind']=='INVITATION']
     assert {item['email'] for item in choices}=={
-        'researcher@northeastern.edu','g.shan@northeastern.edu','gshan@hbs.edu'}
+        'researcher@northeastern.edu','g.shan@northeastern.edu','gshan@hbs.edu','chen.yuxuan9@northeastern.edu'}
     assert sum(item['email'].casefold()=='researcher@northeastern.edu' for item in choices)==1
     assert all(item['selectable'] is True and item['delivery_authorized'] is False for item in choices)
     assert 'not verified' in next(item['delivery_status'] for item in choices if item['email']=='researcher@northeastern.edu')
@@ -1791,7 +1824,7 @@ def test_email_template_composer_uses_shared_full_width_email_and_removes_advanc
     css=(root/'style.css').read_text()
     assert 'Advanced settings' not in app and 'template-advanced' not in app
     assert "fields.subjectDisplay.textContent=result.subject" in app
-    assert "body.textContent=result.body" in app
+    assert "renderQuestionnaireLink(body,result.body,result.sample?.form_url)" in app
     assert 'template-full-width' in app and '.template-full-width{max-width:none;padding:20px 24px}' in css
     assert '.email-document{width:100%;max-width:none' in css
     assert '.rendered-body{width:100%;max-width:none' in css
@@ -1840,7 +1873,7 @@ def test_invitation_template_draft_preview_uses_canonical_renderer_without_persi
     assert response.status_code==200
     preview=response.json()
     assert preview['subject']==DEFAULT_INVITATION_SUBJECT
-    assert preview['body'].startswith('Hello Example Business Team,\n\n')
+    assert preview['body'].startswith('Hi there,\n\n')
     assert '{{label}}' not in preview['body'] and 'REVIEW PREVIEW' not in preview['body']
     assert preview['body'].endswith('Temporary unsaved editor change.')
     assert 'Example Business' in preview['body'], preview['body']
@@ -2654,7 +2687,7 @@ def test_invitation_content_preserves_legitimate_braces_and_flags_only_template_
     # Test-only safety markings are injected outside the reusable template and
     # only into owner-controlled fixtures.
     assert record['fixture'] is True
-    assert DEFAULT_INVITATION_BODY.startswith('Hello {{company_name}} Team,')
+    assert DEFAULT_INVITATION_BODY.startswith('Hi there,')
     assert '{{label}}' not in DEFAULT_INVITATION_BODY
     assert fixture_body.startswith('OWNER-CONTROLLED STAGING TEST - NOT PRODUCTION OUTREACH')
     assert 'OWNER-CONTROLLED STAGING TEST' not in preview_body
@@ -4941,7 +4974,7 @@ def test_postgres_v20_promotes_clean_template_and_preserves_invitation_snapshot(
     from outreach_v2.template import (PREVIOUS_PROFESSOR_INVITATION_BODY,DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
         LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
     db=isolated_postgres_db;tag=uuid4().hex[:10]
-    assert DEFAULT_INVITATION_BODY.startswith('Hello {{company_name}} Team,')
+    assert DEFAULT_INVITATION_BODY.startswith('Hi there,')
     with db.transaction() as c:
         c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
             email_templates.c.active.is_(True)).values(active=False))

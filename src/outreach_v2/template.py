@@ -15,7 +15,8 @@ INVITATION_TEMPLATE_FIELDS = frozenset({
     'university_affiliation','reply_to','sender_name'
 })
 GENERIC_INVITATION_BODY_FIELDS = frozenset({'company_name','form_url','reference'})
-GENERIC_INVITATION_BODY_SEQUENCE = ('company_name','company_name','form_url','reference')
+GENERIC_INVITATION_BODY_SEQUENCE = ('company_name','form_url','reference')
+PREVIOUS_GENERIC_INVITATION_BODY_SEQUENCE=('company_name','company_name','form_url','reference')
 HISTORICAL_INVITATION_BODY_FIELDS = frozenset({
     'recipient_name','company_name','form_url','reference'
 })
@@ -44,7 +45,7 @@ PREVIOUS_PROFESSOR_INVITATION_BODY=(
     'Guohou (Jack) Shan\nAssistant Professor, Supply Chain & Information Management\nD’Amore-McKim School of Business, Northeastern University\nVisiting Scholar, Harvard Business School')
 
 DEFAULT_INVITATION_BODY=PREVIOUS_PROFESSOR_INVITATION_BODY.replace(
-    'Dear {{recipient_name}},','Hello {{company_name}} Team,',1)
+    'Dear {{recipient_name}},','Hi there,',1)
 
 def validate_invitation_template(subject, body, *, sender, sender_name, reply_to, researcher_name, university_affiliation):
     """Fail closed on missing identity, unknown substitutions, and generic templates."""
@@ -64,7 +65,8 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
         raise ValueError('Invitation subject must include the company name variable or match the fixed professor-approved subject')
     body_variables=set(_TEMPLATE_VARIABLE.findall(body))
     body_sequence=tuple(_TEMPLATE_VARIABLE.findall(body))
-    generic_contract=(body_sequence==GENERIC_INVITATION_BODY_SEQUENCE
+    generic_contract=(body_sequence==GENERIC_INVITATION_BODY_SEQUENCE and body.startswith('Hi there,'))
+    generic_contract=generic_contract or (body_sequence==PREVIOUS_GENERIC_INVITATION_BODY_SEQUENCE
         and body.startswith('Hello {{company_name}} Team,'))
     historical_contract=HISTORICAL_INVITATION_BODY_FIELDS.issubset(body_variables)
     legacy_contract=LEGACY_INVITATION_BODY_FIELDS.issubset(body_variables)
@@ -91,8 +93,9 @@ def is_generic_invitation_template(template):
     template=template or {}
     body=template.get('body') or DEFAULT_INVITATION_BODY
     subject=template.get('subject') or DEFAULT_INVITATION_SUBJECT
-    return (tuple(_TEMPLATE_VARIABLE.findall(body))==GENERIC_INVITATION_BODY_SEQUENCE
-        and body.startswith('Hello {{company_name}} Team,')
+    sequence=tuple(_TEMPLATE_VARIABLE.findall(body))
+    return ((sequence==GENERIC_INVITATION_BODY_SEQUENCE and body.startswith('Hi there,')
+        or sequence==PREVIOUS_GENERIC_INVITATION_BODY_SEQUENCE and body.startswith('Hello {{company_name}} Team,'))
         and subject.strip()==DEFAULT_INVITATION_SUBJECT)
 
 def render_template(template, values):
@@ -216,6 +219,7 @@ def render(name, website, p, form_url, reference, record=None, identity=None, te
         'sender_name':sender_name,
     }
     body=render_template(body_template,values)
+    body=re.sub(r'(?m)^(?:Dear [^\n]+|Hello [^\n]+|Hi there,)$','Hi there,',body,count=1)
     subject=render_template(subject_template,values)
     # Keep owner-controlled fixture markings out of the reusable professor
     # template. Add them only to synthetic fixture invitation snapshots.

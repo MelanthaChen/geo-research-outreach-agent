@@ -5971,3 +5971,64 @@ def test_split_workbook_groups_allow_partial_confirmation_and_keep_original_zip(
     with zipfile.ZipFile(io.BytesIO(repeated_zip.content)) as archive:
         assert {'Part_01.xlsx','Part_02.xlsx'}<=set(archive.namelist())
         assert len(json.loads(archive.read('manifest.json'))['invitations'])==3
+
+
+def test_approved_legacy_package_download_is_split_by_persisted_groups(db, monkeypatch):
+    from openpyxl import load_workbook
+    from outreach_v2.package import build_package
+    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS', 'chen.yuxuan9@northeastern.edu')
+    ids=['legacy-split-a','legacy-split-b','legacy-split-c']
+    for ident in ids:
+        candidate(db,ident,email=f'{ident}@legacy-split.org',website='https://legacy-split.org',name=ident,fixture=False)
+    selection={'ids':ids}
+    preview=preview_generation(db,selection)
+    batch=generate(db,{**selection,'recipients_per_file':2,'preview_sha256':preview['preview_sha256']},
+        'legacy-split-package-request-key')
+    with db.transaction() as c:
+        saved_rows=[dict(row) for row in c.execute(select(invitations).where(
+            invitations.c.batch_id==batch['id']).order_by(invitations.c.sending_group,invitations.c.id)).mappings()]
+        saved_batch=c.execute(select(batches).where(batches.c.id==batch['id'])).mappings().one()
+        legacy_zip=build_package(saved_rows,[],saved_batch['bulk_subject'] or '')
+        legacy_sha=hashlib.sha256(legacy_zip).hexdigest()
+        c.execute(batches.update().where(batches.c.id==batch['id']).values(package=legacy_zip))
+    client,headers=_invitation_api_client(db,monkeypatch)
+    review=client.get(f"/api/batches/{batch['id']}/review").json()
+    assert review['package_sha256']==legacy_sha
+    approved=client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json={
+        'package_sha256':legacy_sha,'confirm_reviewed':True})
+    assert approved.status_code==200,approved.text
+    with db.transaction() as c:
+        approval_before=c.execute(select(batches.c.pilot_review_sha256,batches.c.pilot_review_status).where(
+            batches.c.id==batch['id'])).one()
+        expected={row['id']:(row['sending_group'],row['reference'],row['form_url']) for row in saved_rows}
+
+    downloaded=client.get(f"/api/batches/{batch['id']}/download")
+    assert downloaded.status_code==200
+    with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
+        names=set(archive.namelist())
+        assert {'Invitation_Template.docx','Part_01.xlsx','Part_02.xlsx'}<=names
+        assert 'invitations.xlsx' not in names
+        actual={}
+        for part in (1,2):
+            workbook=load_workbook(io.BytesIO(archive.read(f'Part_{part:02}.xlsx')),read_only=True,data_only=True)
+            sheet=workbook.active
+            headers=next(sheet.iter_rows(min_row=1,max_row=1,values_only=True))
+            indexes={name:headers.index(name) for name in ('invitation_id','invitation_reference','questionnaire_url')}
+            for row in sheet.iter_rows(min_row=2,values_only=True):
+                ident=row[indexes['invitation_id']]
+                actual[ident]=(part,row[indexes['invitation_reference']],row[indexes['questionnaire_url']])
+    assert actual==expected
+    with db.transaction() as c:
+        stored=c.execute(select(batches).where(batches.c.id==batch['id'])).mappings().one()
+        assert stored['package']==legacy_zip
+        assert stored['pilot_review_status']==approval_before.pilot_review_status=='APPROVED'
+        assert stored['pilot_review_sha256']==approval_before.pilot_review_sha256==legacy_sha
+        assert stored['download_count']==1
+        events_for_batch=c.execute(select(events.c.event,events.c.detail).where(
+            events.c.entity_id==batch['id']).order_by(events.c.created_at)).all()
+    approval_events=[json.loads(row.detail) for row in events_for_batch if row.event=='INVITATION_BATCH_APPROVED']
+    download_events=[json.loads(row.detail) for row in events_for_batch if row.event=='INVITATION_PACKAGE_DOWNLOADED']
+    assert len(approval_events)==1 and approval_events[0]['sha256']==legacy_sha
+    assert len(download_events)==1 and download_events[0]['package_sha256']==legacy_sha
+    assert download_events[0]['compatibility_split'] is True
+    assert download_events[0]['downloaded_package_sha256']==hashlib.sha256(downloaded.content).hexdigest()

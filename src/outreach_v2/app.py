@@ -614,24 +614,66 @@ def create_app(database=None):
             'skipped_count':service.recipient_exclusion_count(excluded),'failed_count':0,'excluded_count':service.recipient_exclusion_count(excluded),
             'batch_review_url':f"/api/batches/{result['id']}/review",'reused_existing_batch':True,
             'download_available':result.get('pilot_review_status')=='APPROVED','sent':False}
+    def _ensure_sending_group_rows(c,rows):
+        missing=[(index,row) for index,row in enumerate(rows) if row.get('sending_group') is None]
+        if missing:
+            assignments=[{'_id':row['id'],'_group':index//250+1} for index,row in missing]
+            c.execute(invitations.update().where(invitations.c.id==bindparam('_id'),
+                invitations.c.sending_group.is_(None)).values(sending_group=bindparam('_group')),assignments)
+            for index,row in missing:row['sending_group']=index//250+1
+        return rows
+
+    def _package_has_group_split(payload,rows):
+        import zipfile
+        expected={int(row['sending_group']) for row in rows}
+        try:
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                names=archive.namelist()
+                parts={int(match.group(1)):name for name in names
+                    if (match:=re.fullmatch(r'Part_(\d+)\.xlsx',Path(name).name))}
+                return ('Invitation_Template.docx' in names
+                    and not any(name.endswith('.docx') and name!='Invitation_Template.docx' for name in names)
+                    and {name for name in names if name.endswith('.xlsx')}==set(parts.values())
+                    and set(parts)==expected)
+        except (OSError,ValueError,KeyError,zipfile.BadZipFile):
+            return False
+
     @app.get('/api/batches/{ident}/download')
     def download(ident:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','APPROVER','OPERATOR')
-        stamp=now();actor=request.state.session['email']
         with db.transaction(serialized=True) as c:
             row=c.execute(select(batches).where(batches.c.id==ident)).mappings().first()
             if not row:raise LookupError('Batch not found')
             if row['discarded_at']:raise PermissionError('Discarded invitation batches cannot be exported')
             if row['pilot_review_status']!='APPROVED':
                 raise PermissionError('Invitation package is not available until the exact batch receives human approval')
-            if hashlib.sha256(row['package'] or b'').hexdigest()!=row['pilot_review_sha256']:
+            approved_sha=row['pilot_review_sha256']
+            if hashlib.sha256(row['package'] or b'').hexdigest()!=approved_sha:
                 raise PermissionError('Approved invitation package hash no longer matches; approval is invalidated')
+            invitation_rows=[dict(item) for item in c.execute(select(invitations).where(
+                invitations.c.batch_id==ident).order_by(invitations.c.generated_at,invitations.c.id)).mappings()]
+            invitation_rows=_ensure_sending_group_rows(c,invitation_rows)
+            original_package=row['package'] or b''
+            bulk_subject=row['bulk_subject'] or ''
+            excluded=json.loads(row['excluded'] or '[]')
+        compatibility_split=not _package_has_group_split(original_package,invitation_rows)
+        payload=original_package
+        if compatibility_split:
+            from .package import build_package
+            payload=build_package(invitation_rows,excluded,bulk_subject,recipients_per_file=250)
+        stamp=now();actor=request.state.session['email'];downloaded_sha=hashlib.sha256(payload).hexdigest()
+        with db.transaction(serialized=True) as c:
+            current=c.execute(select(batches).where(batches.c.id==ident)).mappings().first()
+            if (not current or current['discarded_at'] or current['pilot_review_status']!='APPROVED'
+                    or current['pilot_review_sha256']!=approved_sha
+                    or hashlib.sha256(current['package'] or b'').hexdigest()!=approved_sha):
+                raise PermissionError('Approved invitation package changed while preparing the download; refresh and try again')
             c.execute(batches.update().where(batches.c.id==ident).values(
-                first_downloaded_at=row['first_downloaded_at'] or stamp,last_downloaded_at=stamp,
-                last_downloaded_by=actor,download_count=(row['download_count'] or 0)+1))
+                first_downloaded_at=current['first_downloaded_at'] or stamp,last_downloaded_at=stamp,
+                last_downloaded_by=actor,download_count=(current['download_count'] or 0)+1))
             c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_PACKAGE_DOWNLOADED',
-                detail=dump({'actor':actor,'package_sha256':row['pilot_review_sha256'],'downloaded_at':stamp}),created_at=stamp))
-            payload=row['package']
+                detail=dump({'actor':actor,'package_sha256':approved_sha,'downloaded_package_sha256':downloaded_sha,
+                    'compatibility_split':compatibility_split,'downloaded_at':stamp}),created_at=stamp))
         return Response(payload,media_type='application/zip',headers={'Content-Disposition':f'attachment; filename="{ident}.zip"'})
     @app.get('/api/batches/{ident}/review')
     def review_batch(ident:str,request:Request,page:int=1,page_size:int=50):
@@ -885,13 +927,7 @@ def create_app(database=None):
                 invitations.c.sending_group,service.invitation_state_expression().label('state')).select_from(
                 invitations.join(batches,batches.c.id==invitations.c.batch_id)).where(invitations.c.batch_id==ident)
                 .order_by(invitations.c.generated_at,invitations.c.id)).mappings().all()
-            missing=[r for r in rows if r['sending_group'] is None]
-            if missing:
-                assignments=[{'_id':r['id'],'_group':i//250+1} for i,r in enumerate(rows)]
-                c.execute(invitations.update().where(invitations.c.id==bindparam('_id'),
-                    invitations.c.sending_group.is_(None)).values(
-                    sending_group=bindparam('_group')),assignments)
-                rows=[dict(r)|{'sending_group':i//250+1} for i,r in enumerate(rows)]
+            rows=_ensure_sending_group_rows(c,[dict(row) for row in rows])
             groups={}
             for row in rows:
                 g=groups.setdefault(row['sending_group'],{'group_number':row['sending_group'],'recipient_count':0,'sent_count':0})

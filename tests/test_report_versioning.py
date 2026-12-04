@@ -289,13 +289,15 @@ def test_migration_upgrades_legacy_unique_job_schema_and_preserves_review_fk(tmp
         c.commit()
         with c.begin():
             c.exec_driver_sql("DROP INDEX IF EXISTS uq_reports_active_job")
+            c.exec_driver_sql("ALTER TABLE reports ADD COLUMN approval_required BOOLEAN NOT NULL DEFAULT 1")
             c.exec_driver_sql('''CREATE TABLE reports_v8 (
                 id VARCHAR NOT NULL PRIMARY KEY,job_id VARCHAR NOT NULL REFERENCES jobs(id),
                 recipient VARCHAR NOT NULL,result_id VARCHAR UNIQUE,document BLOB,sha256 TEXT,created_at TEXT,
-                approval_required BOOLEAN NOT NULL DEFAULT 1,UNIQUE(job_id))''')
+                approval_required BOOLEAN NOT NULL DEFAULT 1,is_active BOOLEAN NOT NULL DEFAULT 1,
+                superseded_at TEXT,superseded_by VARCHAR,UNIQUE(job_id))''')
             c.exec_driver_sql('''INSERT INTO reports_v8
-                (id,job_id,recipient,result_id,document,sha256,created_at,approval_required)
-                SELECT id,job_id,recipient,result_id,document,sha256,created_at,approval_required FROM reports''')
+                (id,job_id,recipient,result_id,document,sha256,created_at,approval_required,is_active,superseded_at,superseded_by)
+                SELECT id,job_id,recipient,result_id,document,sha256,created_at,approval_required,is_active,superseded_at,superseded_by FROM reports''')
             c.exec_driver_sql("DROP TABLE reports")
             c.exec_driver_sql("ALTER TABLE reports_v8 RENAME TO reports")
             c.exec_driver_sql("DELETE FROM schema_migrations WHERE version=9")

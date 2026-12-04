@@ -61,7 +61,7 @@ invitations = table('invitations', col('id', String, primary_key=True),
     col('template_version'), col('questionnaire_id'), col('personalization'), col('generated_at'), col('exported_at'), col('send_status', default='UNVERIFIED'),
     col('consent_status', default='NOT_RECEIVED'), col('authority', default='{}'), col('researcher_name'), col('university_affiliation'), col('reply_to'), col('sender_email'), col('sender_name'),
     col('manual_sent_at'), col('manual_sent_by'), col('manual_send_note'), col('manual_send_corrected_at'),
-    col('manual_send_corrected_by'), col('provider_message_id'))
+    col('manual_send_corrected_by'), col('provider_message_id'), col('sending_group', Integer))
 submissions = table('submissions', col('id', String, primary_key=True),
     Column('invitation_id', String, ForeignKey(f'{SCHEMA}.invitations.id'), index=True), col('reference'),
     col('interest'), col('authorization'), col('representative_name'), col('representative_role'), col('representative_email'),
@@ -262,7 +262,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     (23, 'incremental-contact-eligibility-projection', {}),
     (24, 'case-insensitive-contact-email-invalidation-index', {}),
     (25, 'case-insensitive-suppression-email-lookup-index', {}),
-    (26, 'simplified-public-business-invitation-eligibility', {})]
+    (26, 'simplified-public-business-invitation-eligibility', {}),
+    (27, 'invitation-sending-groups', {'invitations': {'sending_group': 'INTEGER'}})]
 
 class Database:
     def __init__(self, url=None):

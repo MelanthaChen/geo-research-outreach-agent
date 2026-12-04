@@ -476,11 +476,15 @@ def create_app(database=None):
     async def generate(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
         body = await request.json()
-        return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'))
+        sender_identity={'email':request.state.session['email'],
+            'full_name':(os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
+                if request.state.session['email'].casefold()==os.environ.get('OUTREACH_INVITATION_SENDER','').strip().casefold()
+                else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()}
+        return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'),sender_identity)
 
-    def prepare_batch(body, request_key):
+    def prepare_batch(body, request_key, sender_identity):
         from .invitation_generation import enqueue
-        result = enqueue(db, body, request_key)
+        result = enqueue(db, body, request_key, sender_identity=sender_identity)
         with db.transaction() as c:
             lifecycle=service.batch_invitation_state_summary(c,result['batch_id'])
         return result|{'review_status':'GENERATING' if result['generation_status'] not in {'COMPLETED','COMPLETED_WITH_EXCLUSIONS'} else 'PENDING_REVIEW',

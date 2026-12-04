@@ -1759,6 +1759,46 @@ def test_sender_configuration_defaults_saves_and_survives_new_session(db,monkeyp
     assert config['email']=='session.admin@example.org' and config['full_name']=='Yuxuan Chen'
     with db.transaction() as c:assert c.scalar(select(func.count()).select_from(invitations))==0
 
+def test_each_admin_default_sender_is_snapshotted_into_generation(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.db import admin_users
+    monkeypatch.setenv('OUTREACH_ADMIN_EMAIL','first.admin@example.org')
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('first-local-password'))
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','')
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Researcher Full Name')
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    with db.transaction() as c:
+        c.execute(admin_users.insert().values(id='sender-admin-2',email='second.admin@example.org',
+            password_hash=PasswordHasher().hash('second-local-password'),role='ADMIN',status='ACTIVE',
+            created_by='isolated-test',created_at=now()))
+        c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
+            email_templates.c.active.is_(True)).values(sender=None,sender_name=None))
+    candidate(db,'sender-one','one@business.org','https://one.business.org/','One Business',fixture=False)
+    candidate(db,'sender-two','two@business.org','https://two.business.org/','Two Business',fixture=False)
+    app=create_app(db);accounts=[('first.admin@example.org','first-local-password','sender-one'),
+        ('second.admin@example.org','second-local-password','sender-two')]
+    for index,(email,password,candidate_id) in enumerate(accounts,1):
+        client=TestClient(app);login=client.post('/api/auth/login',json={'email':email,'password':password})
+        assert login.status_code==200
+        headers={'X-CSRF-Token':login.json()['csrf']}
+        listed=client.get('/api/admin/email-templates')
+        assert listed.status_code==200,listed.text
+        shown=listed.json()['sender_configuration']
+        assert shown['email']==email and shown['full_name']=='Researcher Full Name'
+        selection={'ids':[candidate_id]};preview=preview_generation(db,selection)
+        queued=client.post('/api/batches',headers={**headers,'Idempotency-Key':f'admin-default-sender-key-{index:02}'},
+            json={**selection,'preview_sha256':preview['preview_sha256']})
+        assert queued.status_code==200
+        result=process_invitation_chunk(db,chunk_size=10,batch_id=queued.json()['batch_id'])
+        assert result['status']=='COMPLETED'
+        with db.transaction() as c:
+            saved=c.execute(select(invitations).where(invitations.c.batch_id==queued.json()['batch_id'])).mappings().one()
+            assert saved['sender_email']==email
+            assert saved['sender_name']=='Researcher Full Name'
+
 def test_email_template_sender_choices_include_active_admins_but_not_inactive_and_preview_selected_identity(db,monkeypatch):
     from argon2 import PasswordHasher
     from fastapi.testclient import TestClient

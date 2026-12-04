@@ -18,7 +18,7 @@ WORKFLOW = {'questionnaire_invitations','questionnaire_submissions','email_draft
  'campaigns','campaign_items','demo_interest_submissions','campaign_audit','demo_control','outreach','responses',
  'mail_merge_reconciliations','admin_sessions','admin_auth_events','admin_users'}
 WORKFLOW_EXPORTS={'phase5a_delivery_simulation.csv','phase5a_email_drafts.csv','phase5a_contact_form_drafts.csv','phase5d_demo_campaign_summary.csv','phase5d_demo_outreach_status.csv'}
-FIXTURE_IDS={'geoairesume-owner-test-v1','whisker-haven-owner-demo-20261023-v1'}
+FIXTURE_IDS={'geoairesume-owner-test-v1'}
 
 def dump(x): return json.dumps(x,sort_keys=True,ensure_ascii=False,separators=(',',':'),default=str)
 def sha(x): return hashlib.sha256(x.encode()).hexdigest()
@@ -37,7 +37,7 @@ def readonly(path):
     return c
 
 def fixture(row):
-    return row.get('profile_type')=='owner_controlled_test' or row.get('profile_id') in FIXTURE_IDS or row.get('data_classification')=='DEMO_SYNTHETIC' or host(row.get('website') or row.get('official_website')) in {'geo-ai-resume.vercel.app','whisker-haven-demo.vercel.app'} or str(row.get('company_name') or '').startswith('Synthetic Test Company')
+    return row.get('profile_type')=='owner_controlled_test' or row.get('profile_id') in FIXTURE_IDS or row.get('data_classification')=='DEMO_SYNTHETIC' or host(row.get('website') or row.get('official_website'))=='geo-ai-resume.vercel.app' or str(row.get('company_name') or '').startswith('Synthetic Test Company')
 
 class Migrator:
     def __init__(self, db, batch_size=500):

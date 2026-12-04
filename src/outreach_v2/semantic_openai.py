@@ -263,8 +263,8 @@ def _classify_fact(item: Mapping[str, Any], site_host: str, company_name: str, *
         # there. Keep this gated so prior_classification_input() reconstructs
         # the exact pre-repair label for hash-checked offline replay.
         return "PRODUCT_OR_SERVICE"
-    # About pages may be the canonical source for an offering (as in the
-    # Lagoon New York example), even when the URL is not called /services.
+    # About pages may be the canonical source for an offering, even when the
+    # URL is not called /services.
     # Require explicit sales or service language before assigning this class.
     if re.search(r"\b(?:available for sale|for sale|we offer|offers?\b.{0,100}\b(?:services?|products?|custom design|classes?|treatments?|lodging|rooms?|meals?|consulting|lessons?|programs?))\b",
                  excerpt, re.I):

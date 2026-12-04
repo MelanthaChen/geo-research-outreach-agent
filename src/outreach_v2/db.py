@@ -152,11 +152,6 @@ email_templates = table('email_templates', col('id', String, primary_key=True), 
 questionnaires = table('questionnaires', col('id', String, primary_key=True), col('version', Integer, nullable=False),
     col('form_url', Text, nullable=False), col('field_map', Text, nullable=False), col('active', Boolean, nullable=False, default=False),
     col('created_by', String), col('created_at', nullable=False))
-pilot_cohorts = table('pilot_cohorts', col('id', String, primary_key=True), col('name', String, nullable=False),
-    col('target_size', Integer, nullable=False), col('created_by', String, nullable=False), col('created_at', nullable=False))
-pilot_members = table('pilot_members', Column('cohort_id', String, ForeignKey(f'{SCHEMA}.pilot_cohorts.id'), primary_key=True),
-    Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), primary_key=True), col('position', Integer, nullable=False),
-    col('eligibility_snapshot', Text, nullable=False))
 report_reviews = table('report_reviews', col('id', String, primary_key=True),
     Column('report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), nullable=False, index=True), col('document_sha256', String, nullable=False),
     col('decision', String, nullable=False), col('reviewer_email', String, nullable=False), col('reviewed_at', nullable=False), col('note'))

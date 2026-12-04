@@ -435,20 +435,17 @@ def test_generic_invitation_is_independent_of_personalization_completion(db):
     assert count(db,invitations)==1 and count(db,batches)==1
 
 def test_dashboard_generic_readiness_count_does_not_require_personalization(db,monkeypatch):
-    from outreach_v2.service import invitation_readiness_expression
+    from outreach_v2.service import candidate_filter_predicates
     candidate(db,ident='dashboard-generic-ready',personalization=False)
     candidate(db,ident='dashboard-generic-already-drafted')
     invite(db,['dashboard-generic-already-drafted'],key='dashboard-generic-existing-draft')
     with db.transaction() as c:
         generic_count=c.scalar(select(func.count()).select_from(candidates).where(
-            invitation_readiness_expression(require_personalization=False)))
-        personalized_count=c.scalar(select(func.count()).select_from(candidates).where(
-            invitation_readiness_expression(require_personalization=True)))
-    assert generic_count==personalized_count+1
+            *candidate_filter_predicates({'primary_status':'PENDING'})))
     client,_=_invitation_api_client(db,monkeypatch)
     response=client.get('/api/dashboard')
     assert response.status_code==200
-    assert response.json()['ready_to_invite']==generic_count==2
+    assert response.json()['ready_to_invite']==generic_count==1
     assert response.json()['invitations_pending_review']==1
 
 def test_primary_business_statuses_are_derived_and_mutually_exclusive(db):
@@ -2788,9 +2785,7 @@ def test_multiple_authorized_contacts_use_deterministic_recipient_and_allow_vali
     assert row['primary_status']=='PENDING' and row['eligible'] is True and row['contact_readiness']=='READY'
     with db.transaction() as c:
         saved=c.execute(select(candidates).where(candidates.c.id=='multi-contact')).mappings().one()
-        template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
-            email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        recipient,reasons=eligible_recipient(c,saved,invitation_template=template)
+        recipient,reasons=eligible_recipient(c,saved)
     assert recipient=='info@businessmail.org' and reasons==[]
     selection={'ids':['multi-contact']};preview=preview_generation(db,selection)
     assert preview['valid_recipient_count']==1 and preview['excluded_count']==0
@@ -5562,7 +5557,7 @@ def test_postgres_lifecycle_status_queries_avoid_grouping_bound_case_expression(
 
 
 def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness(isolated_postgres_db,monkeypatch):
-    from outreach_v2.service import invitation_readiness_expression,list_candidates,preview_generation
+    from outreach_v2.service import candidate_filter_predicates,list_candidates,preview_generation
     import uuid
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Dashboard Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Dashboard Test University')
@@ -5578,12 +5573,7 @@ def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness
     invite(db,[drafted_id],key='pg-dashboard-existing-draft-'+suffix)
     with db.transaction() as c:
         generic_count=c.scalar(select(func.count()).select_from(candidates).where(
-            invitation_readiness_expression(require_personalization=False)))
-        generic_candidate=c.scalar(select(invitation_readiness_expression(require_personalization=False)).where(
-            candidates.c.id==ready_id))
-        personalization_required_candidate=c.scalar(select(invitation_readiness_expression(require_personalization=True)).where(
-            candidates.c.id==ready_id))
-    assert generic_candidate is True and personalization_required_candidate is False
+            *candidate_filter_predicates({'primary_status':'PENDING'})))
     client,_=_invitation_api_client(db,monkeypatch)
     response=client.get('/api/dashboard')
     assert response.status_code==200
@@ -5753,3 +5743,115 @@ def test_invitation_generation_resumes_after_restart_and_duplicate_claims_are_id
             invitations.c.batch_id==queued['batch_id']))
     assert generated==1 and invitations_for_batch==2
     assert sum(bool(result and result.get('processed_chunks')) for result in results)<=1
+
+
+def _add_incomplete_business(db,ident,email,website,name):
+    candidate(db,ident=ident,email=email,website=website,name=name,personalization=False,fixture=False)
+    with db.transaction() as c:
+        c.execute(candidates.update().where(candidates.c.id==ident).values(
+            website_status='UNASSESSED',qualification='UNASSESSED'))
+        c.execute(contacts.update().where(contacts.c.candidate_id==ident).values(
+            kind='LEGACY_CHANNEL',purpose='UNCLASSIFIED',verification='UNKNOWN',verified_at=None))
+
+
+def _set_verified_consent(db,ident,interest,authorization,status):
+    invitation=invite(db,[ident],key='simplified-consent-'+ident)
+    with db.transaction() as c:
+        row=c.execute(select(invitations).where(invitations.c.batch_id==invitation['id'])).mappings().one()
+        consent='AUTHORIZED' if status=='AUTHORIZED' else 'DECLINED'
+        c.execute(invitations.update().where(invitations.c.id==row['id']).values(consent_status=consent))
+        c.execute(submissions.insert().values(id='response-'+ident,invitation_id=row['id'],reference=row['reference'],
+            interest=interest,authorization=authorization,submitted_at=now(),received_at=now(),
+            identity_provider='GOOGLE_FORMS_VERIFIED',identity_verified_email='respondent@example.org',
+            identity_reference='verified-response-'+ident,status=status,reason='focused eligibility regression'))
+
+
+def _exercise_simplified_eligibility(db,monkeypatch):
+    from outreach_v2.db import suppressions
+    from outreach_v2.service import contact_readiness_counts,dashboard
+    import uuid
+    token=uuid.uuid4().hex[:12]
+    prefix='simple-eligibility-'+token
+    shared=f'hello-{token}@shared-{token}.org'
+    _add_incomplete_business(db,prefix+'-a',shared,f'https://a-{token}.simple-business.org','Simple '+prefix+' A')
+    _add_incomplete_business(db,prefix+'-b',shared,f'https://b-{token}.simple-business.org','Simple '+prefix+' B')
+    _add_incomplete_business(db,prefix+'-suppressed',f'suppressed-{token}@suppression-{token}.org',
+        f'https://suppressed-{token}.simple-business.org','Simple '+prefix+' Suppressed')
+    _add_incomplete_business(db,prefix+'-accepted',f'accepted-{token}@accepted-{token}.org',
+        f'https://accepted-{token}.simple-business.org','Simple '+prefix+' Accepted')
+    _add_incomplete_business(db,prefix+'-declined',f'declined-{token}@declined-{token}.org',
+        f'https://declined-{token}.simple-business.org','Simple '+prefix+' Declined')
+    _add_incomplete_business(db,prefix+'-sent',f'sent-{token}@sent-{token}.org',
+        f'https://sent-{token}.simple-business.org','Simple '+prefix+' Sent')
+    _set_verified_consent(db,prefix+'-accepted','YES','YES','AUTHORIZED')
+    _set_verified_consent(db,prefix+'-declined','NO','YES','DECLINED')
+    sent_batch=invite(db,[prefix+'-sent'],key='simplified-sent-'+prefix)
+    with db.transaction() as c:
+        sent_inv=c.execute(select(invitations).where(invitations.c.batch_id==sent_batch['id'])).mappings().one()
+        c.execute(invitations.update().where(invitations.c.id==sent_inv['id']).values(
+            send_status='MANUALLY_CONFIRMED_SENT',manual_sent_at=now(),manual_sent_by='focused-test'))
+        c.execute(suppressions.insert().values(email=f'suppressed-{token}@suppression-{token}.org',
+            reason='focused eligibility regression',recorded_at=now()))
+
+    filters={'q':prefix,'primary_status':'PENDING'}
+    pending=list_candidates(db,filters,page_size=100)
+    review=preview_generation(db,{'all_matching':True,'filters':filters})
+    assert pending['total']==pending['eligible_matching']==1
+    assert pending['status_counts']['PENDING']==1
+    assert review['selected_total']==pending['total']
+    assert review['valid_recipient_count']==1 and review['excluded_count']==0
+    generated=reviewed_generate(db,{'all_matching':True,'filters':filters},'simple-generation-'+prefix)
+    with db.transaction() as c:
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.candidate_id.in_([prefix+'-a',prefix+'-b'])))==1
+        saved=c.execute(select(invitations).where(invitations.c.batch_id==generated['id'])).mappings().one()
+        assert saved['candidate_id']==prefix+'-a'
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.candidate_id==prefix+'-b'))==0
+    ready_count=contact_readiness_counts(db)['eligible_for_invitation_drafting']
+    assert dashboard(db)['ready_to_invite']==ready_count
+    assert pending['total']==1
+
+
+def test_simplified_eligibility_pending_preview_generation_and_safeguards_sqlite(db,monkeypatch):
+    _exercise_simplified_eligibility(db,monkeypatch)
+
+
+def test_simplified_eligibility_pending_preview_generation_and_safeguards_postgres(isolated_postgres_db,monkeypatch):
+    _exercise_simplified_eligibility(isolated_postgres_db,monkeypatch)
+
+
+def _exercise_initialized_projection_v26_rebuild(db):
+    from outreach_v2.db import contact_eligibility_cache,contact_eligibility_state,schema_migrations
+    import uuid
+    token=uuid.uuid4().hex[:12]
+    ident='projection-v26-'+token
+    email=f'legacy-{token}@projection-v26-{token}.org'
+    _add_incomplete_business(db,ident,email,f'https://projection-v26-{token}.simple-business.org','Projection V26 '+token)
+    with db.transaction() as c:
+        c.execute(contact_eligibility_cache.delete().where(contact_eligibility_cache.c.candidate_id==ident))
+        c.execute(contact_eligibility_state.update().where(contact_eligibility_state.c.id==1).values(
+            initialized=True,updated_at=now()))
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==26))
+    db.initialize()
+    with db.transaction() as c:
+        assert c.scalar(select(contact_eligibility_state.c.initialized).where(
+            contact_eligibility_state.c.id==1)) is True
+        assert c.scalar(select(func.count()).select_from(contact_eligibility_cache).where(
+            contact_eligibility_cache.c.candidate_id==ident,
+            contact_eligibility_cache.c.email==email))==1
+        assert c.scalar(select(func.count()).select_from(schema_migrations).where(
+            schema_migrations.c.version==26,
+            schema_migrations.c.name=='simplified-public-business-invitation-eligibility'))==1
+    pending=list_candidates(db,{'q':token,'primary_status':'PENDING'})
+    assert pending['total']==1
+    review=preview_generation(db,{'all_matching':True,'filters':{'q':token,'primary_status':'PENDING'}})
+    assert review['selected_total']==1 and review['valid_recipient_count']==1
+
+
+def test_initialized_projection_is_rebuilt_by_v26_sqlite(db):
+    _exercise_initialized_projection_v26_rebuild(db)
+
+
+def test_initialized_projection_is_rebuilt_by_v26_postgres(isolated_postgres_db):
+    _exercise_initialized_projection_v26_rebuild(isolated_postgres_db)

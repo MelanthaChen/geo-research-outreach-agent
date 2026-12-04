@@ -88,7 +88,6 @@ def enqueue(db, selection, request_key, sender_identity=None):
             from .template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
             import os
             template={'subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY,
-                'version':0,
                 'reply_to':os.environ.get('OUTREACH_REPLY_TO',''),
                 'researcher_name':os.environ.get('OUTREACH_RESEARCHER_NAME',''),
                 'university_affiliation':os.environ.get('OUTREACH_UNIVERSITY_AFFILIATION','')}
@@ -160,7 +159,7 @@ def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
     env = __import__('os').environ
     return dict(id=invitation_id, candidate_id=row['id'], batch_id=None, reference=reference,
         recipient=recipient, website=row['website'], company_name=row['name'], subject=subject, body=body,
-        form_url=url, template_version=(f"invitation-template-v{template['version']}" if template else service.VERSION),
+        form_url=url, template_version=(f"invitation-template-v{template['version']}" if template and template.get('version') else service.VERSION),
         questionnaire_id=questionnaire['id'] if questionnaire else None,
         researcher_name=(template['researcher_name'] if template else env.get('OUTREACH_RESEARCHER_NAME')),
         university_affiliation=(template['university_affiliation'] if template else env.get('OUTREACH_UNIVERSITY_AFFILIATION')),

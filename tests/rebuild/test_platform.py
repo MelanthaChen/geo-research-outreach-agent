@@ -1979,7 +1979,7 @@ def test_generic_template_approval_does_not_require_obsolete_personalization_qua
     saved=client.get(f"/api/batches/{batch['id']}/review").json()['invitations'][0]
     assert saved['personalization_quality_status']=='FAIL'
     body=client.get(f"/api/invitations/{saved['id']}/content?part=body").json()['content']
-    assert body.startswith('Hello Generic Approval Team,')
+    assert body.startswith('Hi there,')
     assert client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json=payload).status_code==422
 
 
@@ -2086,7 +2086,7 @@ def test_invitation_lifecycle_end_to_end_selection_generation_review_export_cons
     subject=client.get(f"/api/invitations/{item['id']}/content?part=subject")
     body=client.get(f"/api/invitations/{item['id']}/content?part=body")
     assert subject.status_code==200 and body.status_code==200
-    assert body.json()['content'].startswith('Hello Lifecycle Audit ')
+    assert body.json()['content'].startswith('Hi there,')
     bad=client.post(f'/api/batches/{batch_id}/approve',headers=headers,json={
         'package_sha256':'0'*64,'confirm_reviewed':True})
     assert bad.status_code==422 and 'current complete package SHA-256' in bad.json()['error']

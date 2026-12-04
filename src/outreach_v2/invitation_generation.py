@@ -14,7 +14,7 @@ from .db import (batches, candidates, contacts, email_templates, events, invitat
                  invitation_generation_items, invitations, questionnaires, now, worker_runs)
 from .migrate import dump, parse, sha
 from .package import build_package
-from .template import BULK_SUBJECT, host, render
+from .template import BULK_SUBJECT, render
 from outreach_agent.google_forms_integration import prefilled_form_url
 
 MAX_ITEMS = 3_055
@@ -118,7 +118,7 @@ def enqueue(db, selection, request_key):
                 'completed_items': 0, 'invitation_count': None, 'idempotent_replay': False}
 
 
-def _invitation_row(row, recipient, template, questionnaire):
+def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
     p = parse(row['personalization'])
     fields = parse(questionnaire['field_map']) if questionnaire else {}
     form_url = questionnaire['form_url'] if questionnaire else None
@@ -127,12 +127,20 @@ def _invitation_row(row, recipient, template, questionnaire):
     reference = 'GEO-' + secrets.token_hex(16).upper()
     url = prefilled_form_url(reference, form_url=form_url, entry_id=entry_id)
     subject, body = render(row['name'], row['website'], p, url, reference, record=row, template_config=template)
-    authority = {'method': 'INVITATION_EMAIL_AND_FIRST_PARTY_DOMAIN', 'website': row['website']}
+    if not saved_contact or (saved_contact.get('email') or '').strip().casefold() != recipient.strip().casefold():
+        raise ValueError('Selected recipient contact disappeared while preparing the draft')
+    authority = {'method': 'PUBLIC_FIRST_PARTY_EVIDENCE', 'website': row['website'],
+        'contact_verification': saved_contact.get('verification') or 'UNKNOWN',
+        'contact_verification_current': service.contact_verification_is_fresh(saved_contact),
+        'contact_source_url': saved_contact.get('source_url'),
+        'contact_source_checksum': saved_contact.get('source_checksum')}
     if row['fixture']:
-        binding = service.OWNER_BINDINGS.get(host(row['website']))
-        if not binding or binding['recipient'] != recipient:
+        fixture = service.OWNER_TEST_FIXTURES.get(row['id'])
+        if (not fixture or not service.owner_test_recipient_authorized(c, row, recipient,
+                saved_contacts=[saved_contact] if saved_contact else None)):
             raise ValueError('Owner recipient binding mismatch')
-        authority = {'method': 'OWNER_BINDING', 'website': row['website'], **binding}
+        authority = {'method': 'OWNER_BINDING', 'website': row['website'],
+            'recipient': fixture['recipient'], 'representative': fixture['recipient']}
     env = __import__('os').environ
     return dict(id=invitation_id, candidate_id=row['id'], batch_id=None, reference=reference,
         recipient=recipient, website=row['website'], company_name=row['name'], subject=subject, body=body,
@@ -196,7 +204,9 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                     '_invitation_id':None,'_error':reason})
                 continue
             try:
-                invitation = _invitation_row(row, item['recipient'], config, questionnaire)
+                saved_contact = next((contact for contact in lookup['contacts_by_candidate'].get(row['id'], [])
+                    if (contact.get('email') or '').strip().casefold() == item['recipient'].strip().casefold()), None)
+                invitation = _invitation_row(c, row, item['recipient'], config, questionnaire, saved_contact)
                 invitation['batch_id'] = gen['batch_id']
             except (ValueError, TypeError) as exc:
                 item_updates.append({'_item_id':item['id'],'_status':'FAILED',

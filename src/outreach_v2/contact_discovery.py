@@ -32,11 +32,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from .contact_purpose import GENERAL_LABEL, SPECIFIC_LABEL, UNCLASSIFIED_LABEL, classify_public_contact_purpose
 from .db import (candidates, contacts, contact_discovery_campaigns as campaigns,
     contact_discovery_domains as domains, contact_discovery_findings as findings,
-    contact_discovery_items as items, email_templates, events, invitations, submissions, suppressions, now)
+    contact_discovery_items as items, events, invitations, submissions, suppressions, now)
 from .migrate import dump
-from .service import (EMAIL_CONTACT_KINDS, EMAIL, exact_email_in_evidence,
+from .service import (EMAIL, exact_email_in_evidence,
     has_confirmed_sent_invitation, invitation_contacts, invitation_readiness_expression,
-    is_generic_invitation_template, same_site, supported_general_business_purpose)
+    same_site, supported_general_business_purpose)
 
 log=logging.getLogger(__name__)
 EMAIL_RE=re.compile(r"(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w-])",re.I)
@@ -185,10 +185,7 @@ def campaign_status(db,ident):
                 or_(items.c.status=='MANUAL_REVIEW_REQUIRED',findings.c.review_status=='MANUAL_REVIEW_REQUIRED'))) or 0
         attempted=c.scalar(select(func.count()).select_from(items).where(items.c.campaign_id==ident,items.c.attempts>0)) or 0
         requests=c.scalar(select(func.coalesce(func.sum(items.c.request_count),0)).where(items.c.campaign_id==ident)) or 0
-        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
-            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
-            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        ready_expression=invitation_readiness_expression(require_personalization=not is_generic_invitation_template(active_template))
+        ready_expression=invitation_readiness_expression()
         ready_ids=select(findings.c.candidate_id).where(findings.c.campaign_id==ident,findings.c.review_status=='PERSISTED').distinct()
         newly_ready=c.scalar(select(func.count(func.distinct(candidates.c.id))).where(
             candidates.c.id.in_(ready_ids),ready_expression)) or 0

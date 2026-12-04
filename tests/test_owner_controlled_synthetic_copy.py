@@ -3,7 +3,7 @@ import pytest
 from outreach_v2.owner_test_fixtures import (
     OWNER_TEST_FIXTURES, SYNTHETIC_CLASSIFICATION, synthetic_fixture_copy,
 )
-from outreach_v2.template import render, validate
+from outreach_v2.template import BULK_SUBJECT, render, validate
 
 
 CASES = [
@@ -14,14 +14,6 @@ CASES = [
         'GeoAIResume is a test website demonstrating how an AI-assisted resume platform can present its features, workflows, and product information to visitors.',
         'Its test scenario focuses on helping users explore resume creation, content refinement, and the presentation of professional experience through an AI-assisted workflow.',
         "This website provides a controlled example for studying how AI-powered search systems interpret a digital product's purpose, features, and intended audience.",
-    ),
-    (
-        'whisker-haven-owner-demo-20261023-v1',
-        'Whisker Haven (Fictional Demo)',
-        'https://whisker-haven-demo.vercel.app/',
-        'Whisker Haven is a fictional pet-care business used as a controlled website and email test fixture for the GEO research outreach workflow.',
-        'Its simulated business profile centers on pet-care services, everyday animal well-being, and accessible information for pet owners.',
-        'Whisker Haven provides a controlled local-service example for examining how AI-powered search connects business descriptions, service categories, and customer questions.',
     ),
 ]
 
@@ -50,11 +42,9 @@ def test_exact_owner_fixture_accepts_and_renders_only_classified_synthetic_copy(
             'reply_to': 'reply@example.edu', 'sender': 'sender@example.edu',
             'sender_name': 'Researcher',
         })
-    assert name in subject
-    for text in (summary, detail, relevance):
-        assert text in body
+    assert subject == BULK_SUBJECT
+    assert personalization['recipient_copy']['data_classification'] == SYNTHETIC_CLASSIFICATION
     assert 'SYNTHETIC PERSONALIZATION - NOT VERIFIED WEBSITE EVIDENCE' in body
-    assert 'No website observation is asserted' in body
     assert 'One detail that stood out' not in body
 
 

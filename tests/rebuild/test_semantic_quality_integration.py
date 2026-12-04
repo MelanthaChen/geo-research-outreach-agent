@@ -2,11 +2,11 @@ from outreach_v2.quality import quality_decisions, quality_reasons
 
 
 def personalization():
-    about = "https://lagoon.example/about"
+    about = "https://example-company.test/about"
     facts = [
-        {"id": "about", "statement": "Lagoon is a Brooklyn concept store, gallery, and creation space.",
-         "evidence_excerpt": "Imagined by its founders, Lagoon is a concept store, gallery, and creation space based in Brooklyn.",
-         "source_content": "About Lagoon. Imagined by its founders, Lagoon is a concept store, gallery, and creation space based in Brooklyn.",
+        {"id": "about", "statement": "Example Company is a Brooklyn concept store, gallery, and creation space.",
+         "evidence_excerpt": "Imagined by its founders, Example Company is a concept store, gallery, and creation space based in Brooklyn.",
+         "source_content": "About Example Company. Imagined by its founders, Example Company is a concept store, gallery, and creation space based in Brooklyn.",
          "source_urls": [about], "attribution": "COMPANY_STATED", "classification": "TARGET_BUSINESS",
          "assertion_type": "ATTRIBUTED_COMPANY_DESCRIPTION"},
         {"id": "custom", "statement": "Custom designs can be tailored to a selected silhouette, size, fabric, and color.",
@@ -15,7 +15,7 @@ def personalization():
          "source_urls": [about], "attribution": "COMPANY_STATED", "classification": "PRODUCT_OR_SERVICE",
          "assertion_type": "FIRST_PARTY_PAGE_CLAIM"},
     ]
-    description = "Lagoon New York is a Brooklyn-based concept store that brings together retail, gallery, and creation-space functions."
+    description = "Example Company is a Brooklyn-based concept store that brings together retail, gallery, and creation-space functions."
     strength = "Its custom-design service lets clients choose a silhouette and tailor the garment's size, fabric, and colors."
     relevance = "The public site connects the business identity with a tailored service, giving researchers a concrete case for studying how AI systems represent offerings."
     return {

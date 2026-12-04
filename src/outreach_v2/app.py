@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select,func,exists
 from starlette.concurrency import run_in_threadpool
 from .db import (Database,batches,invitations,jobs,reports,deliveries,worker_runs,events,now,
-    admin_users,admin_invites,email_templates,questionnaires,pilot_cohorts,pilot_members,report_reviews,invitation_corrections,
+    admin_users,admin_invites,email_templates,questionnaires,report_reviews,invitation_corrections,
     personalization_authorizations,personalization_attempts,personalization_campaigns,candidates as candidate_table,
     contacts as contact_table,
     invitation_generation_batches,invitation_generation_items)
@@ -385,15 +385,6 @@ def create_app(database=None):
     def candidates(request:Request):
         params=dict(request.query_params);page=int(params.pop('page',1));size=int(params.pop('page_size',50));cursor=params.pop('cursor',None)
         return service.list_candidates(db,params,page,size,cursor=cursor)
-    @app.get('/api/demo/lagoon')
-    def lagoon_demo():
-        from .demo import lagoon_case
-        return lagoon_case()
-    @app.get('/api/demo/lagoon/package')
-    def lagoon_demo_package():
-        from .demo import build_preview_package
-        return Response(build_preview_package(),media_type='application/zip',
-            headers={'Content-Disposition':'attachment; filename="lagoon-review-preview-not-sent.zip"'})
     @app.get('/api/candidates/{ident:path}')
     def candidate(ident:str):return service.detail(db,ident)
     @app.post('/api/admin/contacts/discover')
@@ -1042,9 +1033,8 @@ def create_app(database=None):
         auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
         from .owner_test_fixtures import OWNER_TEST_FIXTURES
         samples=[]
-        # Prefer GeoAIResume, then use the other established owner fixture if it
-        # is the only one with a saved invitation. This endpoint is read-only.
-        preferred=('geoairesume-owner-test-v1','whisker-haven-owner-demo-20261023-v1')
+        # Keep the owner-controlled preview limited to the GeoAIResume test site.
+        preferred=('geoairesume-owner-test-v1',)
         for ident in preferred:
             if ident not in OWNER_TEST_FIXTURES:continue
             try:
@@ -1248,130 +1238,6 @@ def create_app(database=None):
             c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='QUESTIONNAIRE_MAPPING_VERSION_CREATED',
                 detail=json.dumps({'version':version,'created_by':request.state.session['email']},sort_keys=True),created_at=now()))
         return {'id':ident,'version':version,'active':True}
-
-    @app.post('/api/admin/pilot-cohorts')
-    async def create_pilot_cohort(request:Request):
-        auth.require_role(request.state.session,'ADMIN','OPERATOR')
-        body=await request.json();name=str(body.get('name') or '100-company pilot').strip()
-        if len(name)>120:raise ValueError('Cohort name is too long')
-        from .service import select_pilot_cohort,cohort_member_snapshot
-        with db.transaction(serialized=True) as c:
-            rows=select_pilot_cohort(c,100)
-            if len(rows)!=100:raise ValueError(f'100-company cohort requires 100 eligible companies with at least one valid, purpose-appropriate business email supported by official-site evidence; currently {len(rows)} qualify')
-            cohort_id='pilot-'+uuid.uuid4().hex
-            c.execute(pilot_cohorts.insert().values(id=cohort_id,name=name,target_size=100,
-                created_by=request.state.session['email'],created_at=now()))
-            c.execute(pilot_members.insert(),[{'cohort_id':cohort_id,'candidate_id':r['id'],'position':i+1,
-                'eligibility_snapshot':json.dumps(cohort_member_snapshot(r),sort_keys=True)} for i,r in enumerate(rows)])
-            c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=cohort_id,event='EVIDENCE_BACKED_COMPANY_COHORT_CREATED',
-                detail=json.dumps({'criteria_version':'official-site-contact-evidence-v3','member_count':100,
-                    'created_by':request.state.session['email'],'personalization_run':False,'invitations_created':False},sort_keys=True),created_at=now()))
-        return {'id':cohort_id,'name':name,'target_size':100,'member_count':100,'invitations_created':0,'send_status':'NOT_SENT'}
-
-    @app.get('/api/admin/pilot-cohorts')
-    def list_pilot_cohorts(request:Request):
-        auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
-        with db.transaction() as c:return {'rows':[dict(r) for r in c.execute(select(pilot_cohorts).order_by(pilot_cohorts.c.created_at.desc())).mappings()]}
-
-    @app.get('/api/admin/pilot-cohorts/{ident}')
-    def pilot_cohort_detail(ident:str,request:Request):
-        auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
-        with db.transaction() as c:
-            cohort=c.execute(select(pilot_cohorts).where(pilot_cohorts.c.id==ident)).mappings().first()
-            if not cohort:raise LookupError('Pilot cohort not found')
-            members=c.execute(select(pilot_members.c.position,pilot_members.c.eligibility_snapshot,candidate_table.c.id,
-                candidate_table.c.name,candidate_table.c.website,candidate_table.c.personalization_status,
-                candidate_table.c.personalization_quality_status,
-                candidate_table.c.industry,candidate_table.c.location).select_from(pilot_members).join(candidate_table,
-                candidate_table.c.id==pilot_members.c.candidate_id).where(pilot_members.c.cohort_id==ident)
-                .order_by(pilot_members.c.position)).mappings().all()
-            return {'cohort':dict(cohort),'members':[{**dict(r),'eligibility_snapshot':json.loads(r['eligibility_snapshot'] or '{}')} for r in members]}
-
-    @app.get('/api/admin/pilot-cohorts/{ident}/export.csv')
-    def export_pilot_cohort(ident:str,request:Request):
-        auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
-        with db.transaction() as c:
-            cohort=c.execute(select(pilot_cohorts).where(pilot_cohorts.c.id==ident)).mappings().first()
-            if not cohort:raise LookupError('Pilot cohort not found')
-            rows=c.execute(select(pilot_members.c.position,pilot_members.c.eligibility_snapshot)
-                .where(pilot_members.c.cohort_id==ident).order_by(pilot_members.c.position)).mappings().all()
-        output=io.StringIO(newline='');fields=['position','candidate_id','company_name','business_description','industry','location','website','business_email',
-            'website_status','qualification_status','outreach_eligibility','contact_kind','contact_purpose','contact_verification','contact_source_url','contact_evidence',
-            'contact_source_ref','contact_source_checksum','candidate_source','candidate_source_ref','candidate_source_checksum',
-            'personalization_status','review_status','smb_size_evidence_status','criteria_version']
-        writer=csv.DictWriter(output,fieldnames=fields,extrasaction='ignore');writer.writeheader()
-        for row in rows:writer.writerow({'position':row['position'],**json.loads(row['eligibility_snapshot'] or '{}')})
-        safe=re.sub(r'[^A-Za-z0-9_-]+','-',str(cohort['name'] or 'cohort')).strip('-') or 'cohort'
-        return Response('\ufeff'+output.getvalue(),media_type='text/csv; charset=utf-8',
-            headers={'Content-Disposition':f'attachment; filename="{safe}-100-company-cohort.csv"'})
-
-    @app.post('/api/admin/pilot-cohorts/{ident}/package')
-    async def generate_pilot_package(ident:str,request:Request):
-        auth.require_role(request.state.session,'ADMIN','OPERATOR')
-        with db.transaction() as c:
-            cohort=c.execute(select(pilot_cohorts.c.id).where(pilot_cohorts.c.id==ident)).first()
-            if not cohort:raise LookupError('Pilot cohort not found')
-            ids=[r[0] for r in c.execute(select(pilot_members.c.candidate_id).where(pilot_members.c.cohort_id==ident)
-                .order_by(pilot_members.c.position)).all()]
-        if len(ids)!=100:raise ValueError('Pilot cohort no longer contains exactly 100 saved members')
-        batch=service.generate(db,{'ids':ids},'pilot-cohort-package-'+ident)
-        excluded=json.loads(batch['excluded'])
-        with db.transaction() as c:
-            c.execute(batches.update().where(batches.c.id==batch['id']).values(
-                pilot_review_status='PENDING_REVIEW' if len(excluded)==0 else 'BLOCKED_INCOMPLETE'))
-        manifest=json.loads(__import__('zipfile').ZipFile(__import__('io').BytesIO(batch['package'])).read('manifest.json'))
-        return {'batch_id':batch['id'],'review_status':'PENDING_REVIEW' if not excluded else 'BLOCKED_INCOMPLETE',
-            'invitation_count':manifest['count'],'excluded_count':len(excluded),'download_available':False,'sent':False}
-
-    @app.get('/api/admin/pilot-cohorts/{ident}/review')
-    def pilot_cohort_review(ident:str,request:Request):
-        auth.require_role(request.state.session,'ADMIN','APPROVER','OPERATOR')
-        request_key='pilot-cohort-package-'+ident
-        with db.transaction() as c:
-            batch=c.execute(select(batches).where(batches.c.request_key==request_key)).mappings().first()
-            if not batch: raise LookupError('Pilot package has not been generated')
-            rows=c.execute(select(invitations,candidate_table.c.personalization_quality_status,
-                candidate_table.c.personalization_quality_errors,
-                invitations.c.personalization.label('invitation_personalization')).select_from(
-                invitations.join(candidate_table,candidate_table.c.id==invitations.c.candidate_id))
-                .where(invitations.c.batch_id==batch['id']).order_by(invitations.c.company_name)).mappings().all()
-            invitations_review=[]
-            for row in rows:
-                item=dict(row);state=item.pop('lifecycle_status');item.update(service.invitation_status_payload(item,item,state=state));item['evidence']=json.loads(item.pop('invitation_personalization') or '{}')
-                item['quality_errors']=json.loads(item.pop('personalization_quality_errors') or '[]')
-                invitations_review.append(item)
-            return {'batch_id':batch['id'],'status':batch['pilot_review_status'],'send_status':service.batch_invitation_state_summary(c,batch['id']),
-                'package_sha256':hashlib.sha256(batch['package'] or b'').hexdigest(),
-                'excluded':json.loads(batch['excluded'] or '[]'),'expected_recipients':100,
-                'actual_recipients':len(invitations_review),'invitations':invitations_review}
-
-    @app.post('/api/admin/pilot-cohorts/{ident}/approve')
-    async def approve_pilot_batch(ident:str,request:Request):
-        auth.require_role(request.state.session,'APPROVER','ADMIN')
-        body=await request.json();provided=str(body.get('package_sha256') or '')
-        if body.get('confirm_reviewed') is not True: raise ValueError('Reviewer must explicitly confirm the complete batch was reviewed')
-        request_key='pilot-cohort-package-'+ident
-        stamp=now()
-        with db.transaction(serialized=True) as c:
-            batch=c.execute(select(batches).where(batches.c.request_key==request_key)).mappings().first()
-            if not batch: raise LookupError('Pilot package has not been generated')
-            rows=c.execute(select(invitations.c.id,invitations.c.candidate_id,invitations.c.personalization,
-                invitations.c.website,candidate_table.c.personalization_quality_status).select_from(
-                invitations.join(candidate_table,candidate_table.c.id==invitations.c.candidate_id)).where(invitations.c.batch_id==batch['id'])).all()
-            digest=hashlib.sha256(batch['package'] or b'').hexdigest()
-            if provided!=digest: raise ValueError('Approval must match the current complete package SHA-256')
-            quality_ok=True
-            for row in rows:
-                try: service.validate(json.loads(row.personalization or '{}'),row.website)
-                except (ValueError,TypeError): quality_ok=False
-            if len(rows)!=100 or json.loads(batch['excluded'] or '[]') or any(r.personalization_quality_status!='PASS' for r in rows) or not quality_ok:
-                raise ValueError('Pilot batch must contain exactly 100 quality-passed recipients with no exclusions')
-            c.execute(batches.update().where(batches.c.id==batch['id']).values(pilot_review_status='APPROVED',
-                pilot_review_sha256=digest,pilot_reviewed_by=request.state.session['email'],pilot_reviewed_at=stamp))
-            c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch['id'],event='PILOT_BATCH_APPROVED',
-                detail=json.dumps({'sha256':digest,'count':100,'reviewer':request.state.session['email']},sort_keys=True),created_at=stamp))
-        return {'batch_id':batch['id'],'status':'APPROVED','send_status':'INVITATION_DRAFT',
-            'lifecycle_status':'INVITATION_DRAFT','status_label':'Draft Generated','sent':False,'package_sha256':digest}
 
     @app.post('/api/admin/invitations/{ident}/corrections')
     async def correct_invitation(ident:str,request:Request):

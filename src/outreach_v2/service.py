@@ -6,7 +6,7 @@ from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
 from sqlalchemy import select,func,and_,or_,exists,case,true,union_all,literal
 from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,invitation_corrections,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
-from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site,is_generic_invitation_template
+from .template import validate,render,VERSION,BULK_SUBJECT,EMAIL,same_site
 from .migrate import dump,parse,sha,unpack
 from .owner_test_fixtures import OWNER_TEST_FIXTURES, SYNTHETIC_CLASSIFICATION, synthetic_fixture_copy
 from .contact_purpose import (GENERAL_LABEL, SPECIFIC_LABEL, UNCLASSIFIED_LABEL,
@@ -18,11 +18,11 @@ from outreach_agent.google_forms_integration import prefilled_form_url
 
 FILTERS={'kind','industry','location','contact','primary_status','completed_personalization','q'}
 CONTACT_VERIFICATION_MAX_AGE=timedelta(days=180)
-# Imported historical records preserve their channel type in ``contacts.kind``.
-# Accept the canonical legacy general-business type alongside normalized EMAIL;
-# other role-specific types remain subject to their own explicit restrictions.
-EMAIL_CONTACT_KINDS=frozenset({'EMAIL','GENERAL_BUSINESS_EMAIL'})
 GENERAL_RECIPIENT_MAILBOXES=('info','contact','general','office','hello','business','inquiries','inquiry','enquiries','enquiry')
+INVITATION_BLOCKED_LOCALPARTS=('press','media','pr','newsletter','subscribe','career','careers','recruit','jobs',
+    'privacy','legal','abuse','reservation','reservations','booking','concierge','events','catering','wholesale',
+    'orders','support','helpdesk')
+INVITATION_EMAIL=re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
 def exact_email_in_evidence(email,evidence):
     email=(email or '').strip().casefold()
     if not EMAIL.fullmatch(email) or not isinstance(evidence,str):return False
@@ -49,28 +49,31 @@ def contact_verification_is_fresh(contact,*,at=None):
     if current.tzinfo is None:current=current.replace(tzinfo=timezone.utc)
     return current-stamp<=CONTACT_VERIFICATION_MAX_AGE and stamp<=current+timedelta(minutes=5)
 
-def contact_is_authorized(row,contact,*,suppressed=False):
-    """Whether a saved public business address may be prepared as a draft.
+def same_official_business_site(website,source_url):
+    website=urlparse(website or '')
+    source=urlparse(source_url or '')
+    website_host=(website.hostname or '').casefold().removeprefix('www.')
+    source_host=(source.hostname or '').casefold().removeprefix('www.')
+    return (website.scheme in {'http','https'} and source.scheme in {'http','https'}
+        and bool(website_host and website_host==source_host))
 
-    Verification state is informational here: UNKNOWN/PENDING does not erase an
-    exact address published in first-party evidence. The contact must still be
-    syntactically valid, purpose-appropriate, same-site, and unsuppressed.
-    Paid-personalization and invitation selectors share the public-evidence
-    eligibility gate; verification state remains a separate informational field.
-    """
+def contact_is_authorized(row,contact,*,suppressed=False):
+    """Whether a valid business email was publicly posted on the business site."""
     email=(contact.get('email') or '').strip().casefold()
-    if ((contact.get('kind') or '').strip().upper() not in EMAIL_CONTACT_KINDS
-        or not EMAIL.fullmatch(email) or contact.get('suppressed') or suppressed):return False
+    if not INVITATION_EMAIL.fullmatch(email) or contact.get('suppressed') or suppressed:return False
     verification=(contact.get('verification') or 'UNKNOWN').strip().upper()
     if verification in {'INVALID','REJECTED','SUPPRESSED'}:return False
     if row.get('fixture'):
         return (contact.get('verification') in {'OWNER_AUTHORIZED','VERIFIED'}
             and same_site(row.get('website'),contact.get('source_url')))
-    if not same_site(row.get('website'),contact.get('source_url')):return False
+    if not same_official_business_site(row.get('website'),contact.get('source_url')):return False
     if not exact_email_in_evidence(email,contact.get('evidence')):return False
-    if not supported_general_business_purpose(contact.get('purpose'),email,
-            evidence=contact.get('evidence'),source_url=contact.get('source_url')):return False
-    return True
+    local=email.partition('@')[0]
+    if re.match(r'^(?:'+ '|'.join(re.escape(part) for part in INVITATION_BLOCKED_LOCALPARTS) + r')(?:[._+-]|$)',local):return False
+    if re.search(r'(?i)(?:^|[/._-])(?:press|media|public[-_]?relations|newsletter|subscribe|careers?|recruit(?:ing|ment)?|employment|jobs?|privacy|legal|reservations?|booking|concierge|events?|catering|orders?|support|helpdesk)(?:[/._?&#=-]|$)',contact.get('source_url') or ''):return False
+    host=(email.rsplit('@',1)[-1]).casefold()
+    if any(host==placeholder or host.endswith('.'+placeholder) for placeholder in PLACEHOLDER_HOSTS):return False
+    return not host.endswith(('.example','.test','.invalid','.localhost'))
 
 def contact_assessment(row,contact,*,suppressed=False):
     matched=exact_email_in_evidence(contact.get('email'),contact.get('evidence'))
@@ -88,17 +91,14 @@ def contact_block_reasons_for(contact,row,*,suppressed=False):
     reasons=[];email=(contact.get('email') or '').strip().casefold()
     verification=(contact.get('verification') or 'UNKNOWN').strip().upper()
     if verification in {'INVALID','REJECTED','SUPPRESSED'}:reasons.append('Contact has an explicitly blocked verification status')
-    if (contact.get('kind') or '').strip().upper() not in EMAIL_CONTACT_KINDS:reasons.append('Saved contact kind is not a supported business email channel')
-    if not EMAIL.fullmatch(email):reasons.append('Email address is syntactically invalid')
-    if not exact_email_in_evidence(email,contact.get('evidence')):reasons.append('Exact address is absent from preserved first-party evidence')
-    if not supported_general_business_purpose(contact.get('purpose'),email,
-            evidence=contact.get('evidence'),source_url=contact.get('source_url')):reasons.append('Purpose is not a supported general business channel')
     if contact.get('suppressed') or suppressed:reasons.append('Contact is suppressed')
-    if not same_site(row.get('website'),contact.get('source_url')):reasons.append('Source is not the verified business website')
+    if not INVITATION_EMAIL.fullmatch(email):reasons.append('Email address is syntactically invalid')
+    if not exact_email_in_evidence(email,contact.get('evidence')):reasons.append('Exact address is absent from preserved first-party evidence')
+    if not same_official_business_site(row.get('website'),contact.get('source_url')):reasons.append('Source is not the candidate website')
     return reasons
 
 def _sql_email_pattern():
-    return func.replace(func.replace(func.lower(contacts.c.email),'.',r'\.'),'+',r'\+')
+    return func.replace(func.replace(func.lower(func.trim(contacts.c.email)),'.',r'\.'),'+',r'\+')
 
 def _sql_evidence_matches_contact():
     pattern=(r'(^|[^a-z0-9_.+-])' + _sql_email_pattern() + r'($|[^a-z0-9_.-]|[.](?:$|[\s,;:!?)]))')
@@ -174,22 +174,32 @@ def verified_email_contacts():
     return or_(regular,fixture_owner)
 
 def invitation_contacts():
-    """Evidence-backed contacts usable to prepare an invitation draft.
-
-    UNKNOWN, PENDING, and stale/legacy VERIFIED states remain informational.
-    The address itself must be exact in saved first-party evidence, purpose-
-    appropriate, valid, and unsuppressed. INVALID, REJECTED, and SUPPRESSED
-    states are never eligible. This is the shared eligibility predicate for
-    invitation preparation and paid-personalization screening.
-    """
-    regular=and_(email_contact_evidence(),contacts.c.kind.in_(sorted(EMAIL_CONTACT_KINDS)),
-        contacts.c.email.regexp_match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$'),
-        ~func.upper(func.coalesce(contacts.c.verification,'UNKNOWN')).in_(['INVALID','REJECTED','SUPPRESSED']))
+    """Public business email from the candidate's site, independent of legacy labels."""
+    source_url=func.lower(contacts.c.source_url)
+    domain=func.lower(func.coalesce(candidates.c.domain,''))
+    first_party=or_(*[source_url.like(prefix+domain+'/%') for prefix in
+        ('https://','http://','https://www.','http://www.')],
+        *[source_url==prefix+domain for prefix in
+        ('https://','http://','https://www.','http://www.')])
+    blocked_local=contacts.c.email.regexp_match(r'(?i)^(?:'+ '|'.join(re.escape(part) for part in INVITATION_BLOCKED_LOCALPARTS) + r')(?:[._+-]|@)')
+    blocked_path=contacts.c.source_url.regexp_match(
+        r'(?i)(?:^|[/._-])(?:press|media|public[-_]?relations|newsletter|subscribe|careers?|recruit(?:ing|ment)?|employment|jobs?|privacy|legal|reservations?|booking|concierge|events?|catering|orders?|support|helpdesk)(?:[/._?&#=-]|$)')
+    email=func.lower(func.trim(contacts.c.email))
+    placeholder=or_(*[pattern for host in PLACEHOLDER_HOSTS for pattern in
+        (email.like('%@'+host),email.like('%@%.'+host))],
+        *[email.like('%@%.'+suffix) for suffix in ('example','test','invalid','localhost')])
+    public_contact=and_(contacts.c.candidate_id==candidates.c.id,first_party,
+        email.regexp_match(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'),
+        contacts.c.suppressed.is_(False),
+        ~func.upper(func.coalesce(contacts.c.verification,'UNKNOWN')).in_(['INVALID','REJECTED','SUPPRESSED']),
+        ~blocked_local,~blocked_path,~placeholder,_sql_evidence_matches_contact(),
+        ~exists(select(suppressions.c.email).where(func.lower(suppressions.c.email)==email)))
+    regular=public_contact
     fixture_owner=and_(contacts.c.candidate_id==candidates.c.id,
         candidates.c.fixture.is_(True),contacts.c.verification=='OWNER_AUTHORIZED',
-        contacts.c.kind.in_(sorted(EMAIL_CONTACT_KINDS)),contacts.c.email.regexp_match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$'),
+        contacts.c.email.regexp_match(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'),
         contacts.c.suppressed.is_(False),
-        ~exists(select(suppressions.c.email).where(func.lower(suppressions.c.email)==func.lower(contacts.c.email))))
+        ~placeholder,~exists(select(suppressions.c.email).where(func.lower(suppressions.c.email)==email)))
     return or_(regular,fixture_owner)
 
 def email_contacts():
@@ -203,20 +213,17 @@ def completed_personalization():
         candidates.c.personalization_version>0,candidates.c.fixture.is_(False))
 
 def contact_readiness_counts(db):
-    """Count actual invitation readiness independently from generic-template AI work."""
+    """Count actionable business candidates under the shared invitation rule."""
     with db.transaction() as c:
         refresh_contact_eligibility_projection(c)
-        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
-            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
-            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        readiness=invitation_readiness_expression(
-            require_personalization=not is_generic_invitation_template(active_template))
         scope=and_(candidates.c.kind.in_(['company','hotel']),candidates.c.fixture.is_(False),
-            candidates.c.website_status=='VERIFIED',candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
+            candidates.c.website.regexp_match(r'^https?://[^/\s]+\.[a-zA-Z]{2,}(/|$)'),
+            candidates.c.website_status.is_distinct_from('REJECTED_MISMATCH'),
             candidates.c.suppressed.is_(False))
         total=c.scalar(select(func.count()).select_from(candidates).where(scope)) or 0
-        eligible=c.scalar(select(func.count()).select_from(candidates).where(scope,readiness)) or 0
-    return {'scope':'CURRENT_QUALIFIED_REAL_COMPANIES_AND_HOTELS',
+        eligible=c.scalar(select(func.count()).select_from(candidates).where(scope,
+            *candidate_filter_predicates({'primary_status':'PENDING'}))) or 0
+    return {'scope':'REAL_COMPANIES_AND_HOTELS_WITH_PLAUSIBLE_WEBSITES',
         'scope_count':int(total),
         'eligible_for_invitation_drafting':int(eligible),
         'no_eligible_contact':max(0,int(total-eligible))}
@@ -341,16 +348,17 @@ def explicit_declined_consent(invitation=invitations):
         or_(submissions.c.interest=='NO',submissions.c.authorization=='NO'),
         invitation.c.consent_status=='DECLINED'))
 
-def invitation_readiness_expression(*,require_personalization=True):
-    """Existing invitation eligibility, retained independently of participation."""
-    blocked=[candidates.c.suppressed.is_(True),candidates.c.fixture.is_(True),
-        candidates.c.website_status.is_distinct_from('VERIFIED'),
-        candidates.c.qualification.is_(None),~candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED'])]
-    if require_personalization:
-        blocked.append(candidates.c.personalization_quality_status=='FAIL')
-    conditions=[~has_confirmed_sent_invitation(),~or_(*blocked),has_authorized_email()]
-    if require_personalization:conditions.append(completed_personalization())
-    return and_(*conditions)
+def invitation_readiness_expression():
+    """Shared invitation rule: real business/site, public email, and no opt-out or prior send."""
+    plausible_site=candidates.c.website.regexp_match(r'^https?://[^/\s]+\.[a-zA-Z]{2,}(/|$)')
+    refused=exists(select(invitations.c.id).where(
+        invitations.c.candidate_id==candidates.c.id,explicit_declined_consent(invitations)))
+    already_participating=exists(select(invitations.c.id).where(
+        invitations.c.candidate_id==candidates.c.id,verified_accepted_consent(invitations)))
+    blocked=or_(candidates.c.fixture.is_(True),candidates.c.suppressed.is_(True),
+        ~candidates.c.kind.in_(['company','hotel']),~plausible_site,
+        candidates.c.website_status=='REJECTED_MISMATCH')
+    return and_(~blocked,~has_confirmed_sent_invitation(),~refused,~already_participating,has_authorized_email())
 
 INVITATION_STATES={
     'INVITATION_DRAFT':'Draft Generated',
@@ -541,7 +549,7 @@ def predicates(filters):
         elif key=='completed_personalization' and value=='1':clauses.append(completed_personalization())
     return clauses
 
-def candidate_filter_predicates(filters, *, invitation_template=None):
+def candidate_filter_predicates(filters):
     """Apply the same current invitation gate when users filter to Pending.
 
     Participation status remains independent from invitation lifecycle, but the
@@ -553,15 +561,9 @@ def candidate_filter_predicates(filters, *, invitation_template=None):
     base_filters={key:value for key,value in (filters or {}).items() if not (pending and key=='primary_status')}
     clauses=predicates(base_filters)
     if pending:
-        ready=invitation_readiness_expression(
-            require_personalization=not is_generic_invitation_template(invitation_template))
-        accepted=exists(select(invitations.c.id).where(
-            invitations.c.candidate_id==candidates.c.id,verified_accepted_consent(invitations)))
-        declined=exists(select(invitations.c.id).where(
-            invitations.c.candidate_id==candidates.c.id,explicit_declined_consent(invitations)))
-        # READY already excludes confirmed sends and candidates without an
-        # authorized email; only explicit participation outcomes remain.
-        clauses.extend((~accepted,~declined,ready))
+        ready=invitation_readiness_expression()
+        # READY is shared with preview and generation, including consent guards.
+        clauses.append(ready)
         # Use the same canonical (lowest normalized address) recipient that
         # generation uses, and keep only one candidate per recipient in a
         # bulk Pending selection. The projection has a live SQL fallback until
@@ -602,11 +604,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
             raise ValueError('Invalid candidate pagination cursor') from exc
     with db.transaction() as c:
         refresh_contact_eligibility_projection(c)
-        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
-            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
-            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        require_personalization=not is_generic_invitation_template(active_template)
-        clauses=candidate_filter_predicates(filters,invitation_template=active_template)
+        clauses=candidate_filter_predicates(filters)
         status_counts={key:0 for key in STATUS_LABELS}
         if filters.get('primary_status')=='PENDING':
             total=c.scalar(select(func.count()).select_from(candidates).where(*clauses)) or 0
@@ -621,7 +619,7 @@ def list_candidates(db,filters=None,page=1,page_size=50,cursor=None):
             for item in grouped:
                 if item.status in status_counts:status_counts[item.status]=item.count
             total=sum(status_counts.values())
-            ready_expr=invitation_readiness_expression(require_personalization=require_personalization)
+            ready_expr=invitation_readiness_expression()
             eligible=c.scalar(select(func.count()).select_from(candidates).where(*clauses,ready_expr)) or 0
         completed_count=c.scalar(select(func.count()).select_from(candidates).where(completed_personalization()))
         projected=[column for column in candidates.c if column.name!='personalization']
@@ -702,11 +700,7 @@ def detail(db,ident):
         row['primary_status']=c.scalar(select(primary_status_expression()).where(candidates.c.id==ident))
         row['status_label']=STATUS_LABELS[row['primary_status']]
         row['status_reason']=status_reason(row,row['primary_status'])
-        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
-            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
-            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        row['eligible']=bool(c.scalar(select(invitation_readiness_expression(
-            require_personalization=not is_generic_invitation_template(active_template))).where(candidates.c.id==ident)))
+        row['eligible']=bool(c.scalar(select(invitation_readiness_expression()).where(candidates.c.id==ident)))
         row['invitation_readiness']='READY' if row['eligible'] else 'NOT_READY'
         row.update(contact_readiness(c,row))
         invitation=c.execute(select(invitations.c.id,invitations.c.reference,invitations.c.consent_status)
@@ -788,16 +782,11 @@ def contact_block_reasons(c,row,*,saved_contacts=None,suppressed_emails=None):
     for contact in saved:
         email=(contact['email'] or '').strip().lower()
         if not email:continue
-        if (contact.get('kind') or '').strip().upper() not in EMAIL_CONTACT_KINDS:
-            reasons.append('Saved contact kind is not a supported business email channel')
-        if not EMAIL.fullmatch(email):reasons.append('Saved email address has an invalid format')
+        if not INVITATION_EMAIL.fullmatch(email):reasons.append('Saved email address has an invalid format')
         if contact.get('verification') in {'INVALID','REJECTED','SUPPRESSED'}:
             reasons.append('Contact is marked '+contact['verification'].lower())
         if not exact_email_in_evidence(email,contact.get('evidence')):
             reasons.append('Exact email address is not present in preserved first-party evidence')
-        if not supported_general_business_purpose(contact.get('purpose'),email,
-                evidence=contact.get('evidence'),source_url=contact.get('source_url')):
-            reasons.append('Contact purpose is not a supported general business channel')
         if contact['suppressed'] or contact['verification']=='SUPPRESSED':reasons.append('Saved contact is suppressed')
         if contact['verification']=='REJECTED':reasons.append('Saved contact verification was rejected')
         if contact['verification']=='INVALID':reasons.append('Saved contact is marked invalid')
@@ -805,10 +794,8 @@ def contact_block_reasons(c,row,*,saved_contacts=None,suppressed_emails=None):
             bool(c.scalar(select(suppressions.c.email).where(func.lower(suppressions.c.email)==email))))
         if is_suppressed:
             reasons.append('Email address appears on the global suppression list')
-        if not same_site(row['website'],contact['source_url']) and not (row.get('fixture') and contact['verification']=='OWNER_AUTHORIZED'):
-            reasons.append('Contact source is not on the verified business website')
-        if (contact.get('purpose') or '').strip().upper() in {SPECIFIC_LABEL,'RESTRICTED','RESTRICTED_PURPOSE'}:
-            reasons.append('Contact is for a restricted purpose and cannot be used for invitations')
+        if not same_official_business_site(row['website'],contact['source_url']) and not (row.get('fixture') and contact['verification']=='OWNER_AUTHORIZED'):
+            reasons.append('Contact source is not on the candidate website')
     return list(dict.fromkeys(reasons)) or ['No saved email passed all contact authorization checks']
 
 def _inspect_first_party_contact_page(email,website,source_url,fetcher=None):
@@ -999,8 +986,8 @@ def recover_saved_first_party_contacts(db,limit=25,fetcher=None):
 def contact_readiness(c,row,*,contact_rows=None,suppressed_emails=None):
     """An invitation-contact check independent from semantic personalization."""
     emails=authorized_contact_emails(c,row,contact_rows=contact_rows,suppressed_emails=suppressed_emails)
-    if not emails:return {'contact_readiness':'MISSING_OR_UNAUTHORIZED','contact_readiness_reason':'No usable first-party business email; review contact evidence, purpose, and suppression.'}
-    return {'contact_readiness':'READY','contact_readiness_reason':'An exact, valid, purpose-appropriate address is supported by the official website; the invitation uses a deterministic authorized recipient.'}
+    if not emails:return {'contact_readiness':'MISSING_OR_UNAUTHORIZED','contact_readiness_reason':'No valid, unsuppressed email with exact evidence on the candidate website.'}
+    return {'contact_readiness':'READY','contact_readiness_reason':'An exact, valid, unsuppressed email is supported by the candidate website.'}
 
 def recipient_selection_key(email):
     normalized=(email or '').strip().casefold()
@@ -1009,33 +996,31 @@ def recipient_selection_key(email):
     except ValueError:priority=len(GENERAL_RECIPIENT_MAILBOXES)
     return priority,normalized
 
-def eligible_recipient(c,row,recipient_choice=None,*,lookup=None,invitation_template=None):
+def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
     reasons=[]
     personalization=parse(row['personalization'])
     synthetic_fixture=synthetic_fixture_copy(row,personalization)
-    generic_template=is_generic_invitation_template(invitation_template)
-    if not generic_template:
-        if not synthetic_fixture and (row.get('personalization_analysis_version')!='semantic-openai-v1' or int(row.get('personalization_version') or 0)<1):
-            reasons.append('Personalization is legacy, missing, or outdated; current semantic version required')
-    if row['suppressed']:reasons.append('Candidate suppressed or withdrawn')
-    if row['website_status']!='VERIFIED':reasons.append('Official website not verified')
-    if row['qualification'] not in {'ELIGIBLE','QUALIFIED'}:reasons.append('Candidate not qualified')
+    if (row.get('fixture') and not synthetic_fixture) or row.get('kind') not in {'company','hotel'}:
+        reasons.append('Candidate is not a real company or hotel')
+    if not re.match(r'^https?://[^/\s]+\.[a-zA-Z]{2,}(/|$)',row.get('website') or ''):
+        reasons.append('Candidate does not have a plausible official website URL')
+    if row.get('website_status')=='REJECTED_MISMATCH':reasons.append('Website is a known identity mismatch')
+    if row.get('suppressed'):reasons.append('Candidate suppressed or withdrawn')
     has_prior=(row['id'] in lookup['confirmed_sent_candidate_ids'] if lookup is not None else
         bool(c.scalar(select(has_confirmed_sent_invitation(row['id'])))))
     if has_prior:reasons.append('A confirmed invitation was already sent to this company')
-    if not generic_template:
-        try:validate(personalization,row['website'],record=row)
-        except ValueError as e:reasons.append(str(e))
-        if not synthetic_fixture and row.get('personalization_quality_status')!='PASS':
-            reasons.append('Personalization quality is '+str(row.get('personalization_quality_status') or 'UNVERIFIED')+
-                           (': '+str(row.get('personalization_quality_errors') or 'quality audit required') if row.get('personalization_quality_errors') else ''))
+    if lookup is not None:
+        if row['id'] in lookup['declined_candidate_ids']:reasons.append('A verified respondent explicitly declined')
+        if row['id'] in lookup['accepted_candidate_ids']:reasons.append('A verified respondent already authorized participation')
     saved_contacts=(lookup['contacts_by_candidate'].get(row['id'],[]) if lookup is not None else None)
     emails=authorized_contact_emails(c,row,contact_rows=saved_contacts,
         suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None)
+    if lookup is not None:
+        emails.difference_update(lookup['confirmed_sent_recipients'])
     chosen=(recipient_choice or '').strip().casefold()
     if chosen and chosen not in emails:reasons.append('Selected recipient is not a currently authorized first-party business contact')
-    # Multiple addresses have already passed the same exact-evidence, purpose,
-    # official-site, contact-kind, and suppression checks. Honor an explicit
+    # Multiple addresses have already passed the same exact-evidence,
+    # official-site, and suppression checks. Honor an explicit
     # valid choice; otherwise choose the same canonical address every time.
     recipient=chosen if chosen in emails else (min(emails,key=recipient_selection_key) if emails else None)
     if not emails:
@@ -1052,96 +1037,10 @@ def eligible_recipient(c,row,recipient_choice=None,*,lookup=None,invitation_temp
             reasons.append('Synthetic test copy requires its exact unsuppressed OWNER_AUTHORIZED fixture recipient')
     return recipient,reasons
 
-def select_pilot_cohort(c, limit=100):
-    """Select an invitation-oriented cohort before paid personalization.
-
-    Require at least one exact, valid, purpose-appropriate business email
-    supported by official-site evidence. Multiple valid contacts are
-    allowed; no invitation recipient is selected until explicit batch review.
-    """
-    if limit != 100: raise ValueError('The professor pilot cohort is fixed at 100 companies')
-    rows=c.execute(select(candidates).where(candidates.c.kind=='company',candidates.c.fixture.is_(False),
-        candidates.c.website_status=='VERIFIED',candidates.c.qualification.in_(['ELIGIBLE','QUALIFIED']),
-        candidates.c.suppressed.is_(False),candidates.c.name.is_not(None),candidates.c.website.is_not(None),
-        exists(select(contacts.c.id).where(invitation_contacts())),
-        ~has_confirmed_sent_invitation())
-        .order_by(candidates.c.industry,candidates.c.id)).mappings().all()
-    by_industry={}
-    from .template import host
-    prior_invitations=c.execute(select(invitations.c.website,invitations.c.recipient).select_from(
-        invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(
-            invitation_state_expression().in_(CONFIRMED_SEND_STATES))).all()
-    seen_domains={host(row.website) for row in prior_invitations if host(row.website)}
-    seen_recipients={(row.recipient or '').strip().casefold() for row in prior_invitations if row.recipient}
-    for item in rows:
-        row=dict(item);matching=[]
-        for contact in c.execute(select(contacts).where(contacts.c.candidate_id==row['id'])).mappings():
-            email=(contact['email'] or '').strip().lower()
-            suppressed=bool(c.scalar(select(suppressions.c.email).where(func.lower(suppressions.c.email)==email)))
-            if contact_is_authorized(row,contact,suppressed=suppressed):
-                matching.append(dict(contact))
-        options=sorted({contact['email'].strip().lower() for contact in matching})
-        available=[email for email in options if email not in seen_recipients]
-        domain=host(row.get('website'))
-        if (not available or not domain or domain in seen_domains):
-            continue
-        key=(row.get('industry') or 'Unclassified').strip() or 'Unclassified'
-        row['_cohort_contact_options']=matching
-        by_industry.setdefault(key,[]).append((row,available[0],domain))
-    # Round-robin industries so a long single-industry run cannot monopolize the cohort.
-    selected=[]
-    industries=sorted(by_industry)
-    while industries and len(selected)<limit:
-        remaining=[]
-        for industry in industries:
-            queue=by_industry[industry]
-            while queue:
-                row,recipient,domain=queue.pop(0)
-                if domain in seen_domains or recipient.casefold() in seen_recipients:
-                    continue
-                selected.append(row);seen_domains.add(domain);seen_recipients.add(recipient.casefold())
-                break
-            if queue:remaining.append(industry)
-            if len(selected)>=limit:break
-        industries=remaining
-    return selected
-
-def cohort_member_snapshot(row):
-    """Stable, reviewable cohort evidence snapshot; does not mutate candidate."""
-    contacts_for_candidate=row.get('_cohort_contact_options') or []
-    options=sorted({(contact.get('email') or '').strip().casefold() for contact in contacts_for_candidate})
-    contact=contacts_for_candidate[0] if len(contacts_for_candidate)==1 else None
-    return {
-        'criteria_version':'official-site-contact-evidence-v3',
-        'candidate_id':row['id'],'company_name':row['name'],'business_description':row.get('description'),'industry':row.get('industry'),
-        'location':row.get('location'),'website':row['website'],'website_status':row['website_status'],
-        'qualification_status':row['qualification'],'suppressed':bool(row['suppressed']),
-        'outreach_eligibility':'COHORT_ELIGIBLE_NOT_INVITATION_READY',
-        'business_email':contact['email'] if contact else None,
-        'business_email_options':options,'recipient_selection_required':len(options)>1,
-        'contact_kind':contact.get('kind') if contact else None,'contact_purpose':contact.get('purpose') if contact else None,
-        'contact_verification':contact['verification'] if contact else 'MULTIPLE_VERIFIED_OPTIONS' if options else None,
-        'contact_source_url':contact.get('source_url') if contact else None,
-        'contact_evidence':contact.get('evidence') if contact else None,
-        'contact_source_ref':contact.get('source_ref') if contact else None,
-        'contact_source_checksum':contact.get('source_checksum') if contact else None,
-        'candidate_source':row.get('source'),'candidate_source_ref':row.get('source_ref'),
-        'candidate_source_checksum':row.get('source_checksum'),
-        'personalization_status':('READY' if row.get('personalization_status')=='READY' and
-            row.get('personalization_analysis_version')=='semantic-openai-v1' and int(row.get('personalization_version') or 0)>0 else 'PENDING'),
-        'source_personalization_status':row.get('personalization_status') or 'INCOMPLETE',
-        'review_status':'PENDING','smb_size_evidence_status':'NOT_ESTABLISHED_IN_STORED_RECORD'
-    }
-
-OWNER_BINDINGS={
- 'geo-ai-resume.vercel.app':{'recipient':'yuxuan.chen.1031@outlook.com','representative':'yuxuan.chen.1031@outlook.com'},
- 'whisker-haven-demo.vercel.app':{'recipient':'yuxaun.chen.1031@outlook.com','representative':'yuxaun.chen.1031@outlook.com'}}
-
-def _recipient_review_rows(c,selection,invitation_template):
+def _recipient_review_rows(c,selection):
     if selection.get('all_matching'):
-        clauses=candidate_filter_predicates(selection.get('filters') or {},invitation_template=invitation_template)
-        ready=invitation_readiness_expression(
-            require_personalization=not is_generic_invitation_template(invitation_template))
+        clauses=candidate_filter_predicates(selection.get('filters') or {})
+        ready=invitation_readiness_expression()
         # Count the whole selection and fetch only candidates passing the
         # existing bulk eligibility gate, from the same database snapshot.
         population=select(func.count().label('matching_total')).select_from(candidates).where(*clauses).subquery()
@@ -1189,6 +1088,10 @@ def _generation_lookup(c,rows):
                     invitation_state_expression().in_(CONFIRMED_SEND_STATES))).mappings():
             confirmed_sent_candidate_ids.add(item['candidate_id'])
             if item['recipient']:confirmed_sent_recipients.add(item['recipient'].strip().casefold())
+    accepted_candidate_ids=set(c.execute(select(invitations.c.candidate_id).where(
+        invitations.c.candidate_id.in_(ids),verified_accepted_consent(invitations))).scalars()) if ids else set()
+    declined_candidate_ids=set(c.execute(select(invitations.c.candidate_id).where(
+        invitations.c.candidate_id.in_(ids),explicit_declined_consent(invitations))).scalars()) if ids else set()
     for chunk in _chunks(sorted(emails)):
         for value in c.execute(select(invitations.c.recipient).select_from(
                 invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(
@@ -1201,6 +1104,7 @@ def _generation_lookup(c,rows):
             select(suppressions.c.email).where(func.lower(suppressions.c.email).in_(chunk))).scalars())
     return {'contacts_by_candidate':contacts_by_candidate,
         'confirmed_sent_candidate_ids':confirmed_sent_candidate_ids,
+        'accepted_candidate_ids':accepted_candidate_ids,'declined_candidate_ids':declined_candidate_ids,
         'confirmed_sent_recipients':confirmed_sent_recipients,
         'suppressed_emails':suppressed_emails}
 
@@ -1210,7 +1114,7 @@ def _preview_in_transaction(c,selection,context=None):
         questionnaires.c.version.desc()).limit(1)).mappings().first()
     invitation_template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
         email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-    rows,selected_total=_recipient_review_rows(c,selection,invitation_template)
+    rows,selected_total=_recipient_review_rows(c,selection)
     lookup=_generation_lookup(c,rows)
     requested=list(selection.get('ids') or []) if not selection.get('all_matching') else []
     found={r['id'] for r in rows};excluded=[];eligible_ids=[];seen=set()
@@ -1222,10 +1126,9 @@ def _preview_in_transaction(c,selection,context=None):
     questionnaire_fields=parse(questionnaire['field_map']) if questionnaire else {}
     configured_form=questionnaire['form_url'] if questionnaire else None
     reference_entry=questionnaire_fields.get('invitation_reference_entry_id') if questionnaire else None
-    from .template import host
     for row in rows:
         choice=(selection.get('recipient_choices') or {}).get(row['id'])
-        recipient,reasons=eligible_recipient(c,row,choice,lookup=lookup,invitation_template=invitation_template)
+        recipient,reasons=eligible_recipient(c,row,choice,lookup=lookup)
         if recipient in seen:reasons.append('Duplicate recipient within batch')
         if recipient and recipient.casefold() in lookup['confirmed_sent_recipients']:
             reasons.append('This recipient already has a confirmed sent invitation')
@@ -1246,10 +1149,6 @@ def _preview_in_transaction(c,selection,context=None):
         except ValueError as exc:
             excluded.append({'candidate_id':row['id'],'company':row['name'],
                 'reasons':['Invalid invitation personalization: '+str(exc)]});continue
-        if row['fixture']:
-            binding=OWNER_BINDINGS.get(host(row['website']))
-            if not binding or binding['recipient']!=recipient:
-                excluded.append({'candidate_id':row['id'],'company':row['name'],'reasons':['Owner recipient binding mismatch']});continue
         eligible_ids.append(row['id']);seen.add(recipient)
         if context is not None:context.setdefault('eligible',[]).append((row,recipient))
     for ident in requested:
@@ -1277,94 +1176,6 @@ def preview_generation(db,selection):
     if not isinstance(selection,dict) or set(selection)-{'ids','filters','all_matching','recipient_choices'}:raise ValueError('Invalid selection')
     with db.transaction(serialized=True) as c:return _preview_in_transaction(c,selection)
 
-def generate(db,selection,key):
-    if not isinstance(key,str) or not 16<=len(key)<=128:raise ValueError('A stable request key is required')
-    if set(selection)-{'ids','filters','all_matching','recipient_choices','preview_sha256'}:raise ValueError('Invalid selection')
-    if not selection.get('preview_sha256'):raise ValueError('Review the current recipient preview before generating a batch')
-    selection_core={k:v for k,v in selection.items() if k!='preview_sha256'}
-    selection_hash=sha(dump(selection_core));stamp=now()
-    from .package import build_package
-    from .template import host
-    batch_id='batch-'+uuid.uuid4().hex
-    with db.transaction(serialized=True) as c:
-        prior=c.execute(select(batches).where(batches.c.request_key==key)).mappings().first()
-        if prior:
-            if prior['selection_hash']!=selection_hash:raise ValueError('Request key belongs to a different selection')
-            result=dict(prior);result['_idempotent_replay']=True;return result
-        context={};review=_preview_in_transaction(c,selection,context=context)
-        if review['preview_sha256']!=selection['preview_sha256']:
-            raise ValueError('Recipient eligibility changed after review; refresh the preview before generating')
-        if review['valid_recipient_count']==0:
-            raise ValueError('No eligible invitations: '+dump(review['excluded'])+'; no invitations were created')
-        questionnaire=context.get('questionnaire')
-        invitation_template=context.get('invitation_template')
-        config_fingerprint=sha(dump({'questionnaire':questionnaire,'invitation_template':invitation_template}))
-    # Render and package outside the database transaction. The following short
-    # commit rechecks the preview and active configuration before inserting.
-    questionnaire_fields=parse(questionnaire['field_map']) if questionnaire else {}
-    configured_form=questionnaire['form_url'] if questionnaire else None
-    reference_entry=questionnaire_fields.get('invitation_reference_entry_id') if questionnaire else None
-    generated=[];excluded=list(review['excluded'])
-    for row,recipient in context.get('eligible',[]):
-        p=parse(row['personalization']);invitation_id='inv-'+uuid.uuid4().hex
-        reference='GEO-'+secrets.token_hex(16).upper()
-        url=prefilled_form_url(reference,form_url=configured_form,entry_id=reference_entry)
-        try:subject,body=render(row['name'],row['website'],p,url,reference,record=row,template_config=invitation_template)
-        except ValueError as exc:
-            excluded.append({'candidate_id':row['id'],'company':row['name'],'reasons':['Invalid invitation personalization: '+str(exc)]});continue
-        saved_contact=next((item for item in context['lookup']['contacts_by_candidate'].get(row['id'],[])
-            if (item.get('email') or '').strip().casefold()==recipient),None)
-        if not saved_contact:
-            raise ValueError('Selected recipient contact disappeared while preparing the draft')
-        authority={'method':'PUBLIC_FIRST_PARTY_EVIDENCE','website':row['website'],
-            'contact_verification':saved_contact.get('verification') or 'UNKNOWN',
-            'contact_verification_current':contact_verification_is_fresh(saved_contact),
-            'contact_source_url':saved_contact.get('source_url'),
-            'contact_source_checksum':saved_contact.get('source_checksum')}
-        if row['fixture']:
-            binding=OWNER_BINDINGS.get(host(row['website']))
-            if not binding or binding['recipient']!=recipient:
-                excluded.append({'candidate_id':row['id'],'company':row['name'],'reasons':['Owner recipient binding mismatch']});continue
-            authority.update({'method':'OWNER_BINDING',**binding})
-        generated.append(dict(id=invitation_id,candidate_id=row['id'],batch_id=batch_id,reference=reference,recipient=recipient,
-            website=row['website'],company_name=row['name'],subject=subject,body=body,form_url=url,
-            template_version=(f"invitation-template-v{invitation_template['version']}" if invitation_template else VERSION),
-            questionnaire_id=questionnaire['id'] if questionnaire else None,
-            researcher_name=(invitation_template['researcher_name'] if invitation_template else __import__('os').getenv('OUTREACH_RESEARCHER_NAME')),
-            university_affiliation=(invitation_template['university_affiliation'] if invitation_template else __import__('os').getenv('OUTREACH_UNIVERSITY_AFFILIATION')),
-            reply_to=(invitation_template['reply_to'] if invitation_template else __import__('os').getenv('OUTREACH_REPLY_TO')),
-            sender_name=(invitation_template.get('sender_name') if invitation_template else (__import__('os').getenv('OUTREACH_INVITATION_SENDER_NAME') or __import__('os').getenv('OUTREACH_RESEARCHER_NAME'))),
-            sender_email=(invitation_template['sender'] if invitation_template else (__import__('os').getenv('OUTREACH_INVITATION_SENDER') or __import__('os').getenv('OUTREACH_REPLY_TO'))),
-            personalization=dump(p),generated_at=stamp,exported_at=None,send_status='DRAFT_GENERATED',
-            consent_status='NOT_RECEIVED',authority=dump(authority)))
-    if not generated:raise ValueError('No eligible invitations: '+dump(excluded))
-    package=build_package(generated,excluded,BULK_SUBJECT)
-    with db.transaction(serialized=True) as c:
-        prior=c.execute(select(batches).where(batches.c.request_key==key)).mappings().first()
-        if prior:
-            if prior['selection_hash']!=selection_hash:raise ValueError('Request key belongs to a different selection')
-            result=dict(prior);result['_idempotent_replay']=True;return result
-        current=_preview_in_transaction(c,selection)
-        if current['preview_sha256']!=selection['preview_sha256']:
-            raise ValueError('Recipient eligibility changed while invitations were prepared; refresh the preview before generating')
-        latest_questionnaire=c.execute(select(questionnaires).where(questionnaires.c.active.is_(True)).order_by(questionnaires.c.version.desc()).limit(1)).mappings().first()
-        latest_template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
-            email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        latest_fingerprint=sha(dump({'questionnaire':dict(latest_questionnaire) if latest_questionnaire else None,
-            'invitation_template':dict(latest_template) if latest_template else None}))
-        if latest_fingerprint!=config_fingerprint:
-            raise ValueError('The active invitation template or questionnaire changed while preparing; review again')
-        c.execute(batches.insert().values(id=batch_id,request_key=key,selection_hash=selection_hash,created_at=stamp,
-            bulk_subject=BULK_SUBJECT,pilot_review_status='PENDING_REVIEW'))
-        c.execute(invitations.insert(),generated)
-        c.execute(batches.update().where(batches.c.id==batch_id).values(package=package,excluded=dump(excluded)))
-        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_RECIPIENT_REVIEW_CONFIRMED',
-            detail=dump({'selected_total':review['selected_total'],'valid_recipient_count':len(generated),
-                'generated_count':len(generated),'skipped_count':recipient_exclusion_count(excluded),'failed_count':0,
-                'preview_sha256':review['preview_sha256']}),created_at=stamp))
-        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',detail=dump({'count':len(generated),'excluded':recipient_exclusion_count(excluded)}),created_at=stamp))
-        return dict(c.execute(select(batches).where(batches.c.id==batch_id)).mappings().one())
-
 def batch_by_request_key(db,key):
     if not isinstance(key,str) or not 16<=len(key)<=128:raise ValueError('Invalid request key')
     with db.transaction() as c:
@@ -1376,10 +1187,6 @@ def dashboard(db):
     with db.transaction() as c:
         refresh_contact_eligibility_projection(c)
         run=c.execute(select(worker_runs).order_by(worker_runs.c.started_at.desc()).limit(1)).mappings().first()
-        active_template=c.execute(select(email_templates.c.subject,email_templates.c.body).where(
-            email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))
-            .order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        require_personalization=not is_generic_invitation_template(active_template)
         invitation_counts={key:0 for key in INVITATION_STATES}
         for row in c.execute(invitation_state_counts_query()).all():
             if row.state in invitation_counts:invitation_counts[row.state]=row.count
@@ -1388,7 +1195,7 @@ def dashboard(db):
         return {'companies':c.scalar(select(func.count()).select_from(candidates).where(candidates.c.kind=='company')),
                 'hotels':c.scalar(select(func.count()).select_from(candidates).where(candidates.c.kind=='hotel')),
                 'ready_to_invite':c.scalar(select(func.count()).select_from(candidates).where(
-                    invitation_readiness_expression(require_personalization=require_personalization))),
+                    *candidate_filter_predicates({'primary_status':'PENDING'}))),
                 'completed_personalization':c.scalar(select(func.count()).select_from(candidates).where(completed_personalization())),
                 'invitations_draft_generated':invitation_counts['INVITATION_DRAFT'],
                 'invitations_pending_review':invitation_counts['INVITATION_PENDING_REVIEW'],

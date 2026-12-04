@@ -152,11 +152,6 @@ email_templates = table('email_templates', col('id', String, primary_key=True), 
 questionnaires = table('questionnaires', col('id', String, primary_key=True), col('version', Integer, nullable=False),
     col('form_url', Text, nullable=False), col('field_map', Text, nullable=False), col('active', Boolean, nullable=False, default=False),
     col('created_by', String), col('created_at', nullable=False))
-pilot_cohorts = table('pilot_cohorts', col('id', String, primary_key=True), col('name', String, nullable=False),
-    col('target_size', Integer, nullable=False), col('created_by', String, nullable=False), col('created_at', nullable=False))
-pilot_members = table('pilot_members', Column('cohort_id', String, ForeignKey(f'{SCHEMA}.pilot_cohorts.id'), primary_key=True),
-    Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), primary_key=True), col('position', Integer, nullable=False),
-    col('eligibility_snapshot', Text, nullable=False))
 report_reviews = table('report_reviews', col('id', String, primary_key=True),
     Column('report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), nullable=False, index=True), col('document_sha256', String, nullable=False),
     col('decision', String, nullable=False), col('reviewer_email', String, nullable=False), col('reviewed_at', nullable=False), col('note'))
@@ -266,7 +261,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     (22, 'durable-contact-discovery-campaigns-and-findings', {}),
     (23, 'incremental-contact-eligibility-projection', {}),
     (24, 'case-insensitive-contact-email-invalidation-index', {}),
-    (25, 'case-insensitive-suppression-email-lookup-index', {})]
+    (25, 'case-insensitive-suppression-email-lookup-index', {}),
+    (26, 'simplified-public-business-invitation-eligibility', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -389,6 +385,11 @@ class Database:
                     continue
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
+                if version == 26:
+                    # Eligibility semantics changed; rebuild the existing projection
+                    # once before serving reads under the new predicate.
+                    c.execute(contact_eligibility_state.update().where(
+                        contact_eligibility_state.c.id==1).values(initialized=False,updated_at=now()))
                 if version in (18, 19, 20, 21):
                     # Preserve the versioned template history. Replace only the
                     # exact built-in legacy default; custom/admin-edited copy is

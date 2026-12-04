@@ -4,8 +4,8 @@ from contextlib import contextmanager
 from pathlib import Path
 import pytest
 from sqlalchemy import select,func
-from outreach_v2.db import Database,candidates,contacts,invitations,batches,jobs,submissions,deliveries,reports,report_reviews,sessions,worker_runs,now,sources,source_rows,source_memberships,pilot_members,email_templates,personalization_attempts,events
-from outreach_v2.service import generate,list_candidates,preview_generation
+from outreach_v2.db import Database,candidates,contacts,invitations,batches,jobs,submissions,deliveries,reports,report_reviews,sessions,worker_runs,now,sources,source_rows,source_memberships,email_templates,personalization_attempts,events
+from outreach_v2.service import list_candidates,preview_generation, batch_by_request_key
 from outreach_v2.consent import process
 from outreach_v2.template import render,render_template,BULK_SUBJECT,DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
 from outreach_v2.migrate import Migrator,dump,pack,sha,postgres_text
@@ -45,6 +45,16 @@ def candidate(db,ident='a',email='yuxuan.chen.1031@outlook.com',website='https:/
         c.execute(contacts.insert().values(id='contact-'+ident,candidate_id=ident,kind='EMAIL',email=email,source_url=website,
             evidence=f'For general business inquiries, contact {email} on the verified official website.',verification='OWNER_AUTHORIZED' if fixture else 'VERIFIED',purpose='general business',verified_at=None if fixture else now(),verification_reason='unit-test fresh page verification',authorization_reason='Exact address in first-party evidence; general business purpose.',suppressed=False))
     return ident
+
+def generate(db, selection, key):
+    from outreach_v2.invitation_generation import enqueue, process_pending
+    enqueue(db, selection, key)
+    for _ in range(100):
+        state = process_pending(db, max_batches=4, chunk_size=100)
+        batch = batch_by_request_key(db, key)
+        if not state or state[-1]['status'] not in {'PROCESSING'}:
+            return batch
+    raise AssertionError('Durable invitation generation did not finish')
 
 def invite(db,ids=['a'],key='stable-request-key-123'):
     selection={'ids':ids};preview=preview_generation(db,selection)
@@ -425,20 +435,17 @@ def test_generic_invitation_is_independent_of_personalization_completion(db):
     assert count(db,invitations)==1 and count(db,batches)==1
 
 def test_dashboard_generic_readiness_count_does_not_require_personalization(db,monkeypatch):
-    from outreach_v2.service import invitation_readiness_expression
+    from outreach_v2.service import candidate_filter_predicates
     candidate(db,ident='dashboard-generic-ready',personalization=False)
     candidate(db,ident='dashboard-generic-already-drafted')
     invite(db,['dashboard-generic-already-drafted'],key='dashboard-generic-existing-draft')
     with db.transaction() as c:
         generic_count=c.scalar(select(func.count()).select_from(candidates).where(
-            invitation_readiness_expression(require_personalization=False)))
-        personalized_count=c.scalar(select(func.count()).select_from(candidates).where(
-            invitation_readiness_expression(require_personalization=True)))
-    assert generic_count==personalized_count+1
+            *candidate_filter_predicates({'primary_status':'PENDING'})))
     client,_=_invitation_api_client(db,monkeypatch)
     response=client.get('/api/dashboard')
     assert response.status_code==200
-    assert response.json()['ready_to_invite']==generic_count==2
+    assert response.json()['ready_to_invite']==generic_count==1
     assert response.json()['invitations_pending_review']==1
 
 def test_primary_business_statuses_are_derived_and_mutually_exclusive(db):
@@ -571,10 +578,7 @@ def test_unverified_yes_yes_does_not_count_as_accepted(db):
      'GeoAIResume is a test website demonstrating how an AI-assisted resume platform can present its features, workflows, and product information to visitors.',
      'Its test scenario focuses on helping users explore resume creation, content refinement, and the presentation of professional experience through an AI-assisted workflow.',
      "This website provides a controlled example for studying how AI-powered search systems interpret a digital product's purpose, features, and intended audience."),
-    ('whisker-haven-owner-demo-20261023-v1','Whisker Haven (Fictional Demo)','https://whisker-haven-demo.vercel.app/',
-     'Whisker Haven is a fictional pet-care business used as a controlled website and email test fixture for the GEO research outreach workflow.',
-     'Its simulated business profile centers on pet-care services, everyday animal well-being, and accessible information for pet owners.',
-     'Whisker Haven provides a controlled local-service example for examining how AI-powered search connects business descriptions, service categories, and customer questions.'),
+
 ])
 def test_owner_fixture_batch_generation_uses_exact_synthetic_policy_without_mutating_send_state(
     db, monkeypatch, ident, name, website, summary, detail, relevance
@@ -667,11 +671,11 @@ def test_synthetic_fixture_policy_still_requires_exact_owner_contact(db):
     assert 'Synthetic test copy requires its exact unsuppressed OWNER_AUTHORIZED fixture recipient' in reasons
 
 def test_two_recipient_package_and_exact_binding(db):
-    candidate(db);candidate(db,'b','yuxaun.chen.1031@outlook.com','https://whisker-haven-demo.vercel.app/','Whisker Haven')
+    candidate(db);candidate(db,'b','contact@second.example','https://second.example/','Second Company',fixture=False)
     batch=invite(db,['a','b']);z=zipfile.ZipFile(io.BytesIO(batch['package']))
     rows=list(csv.DictReader(io.StringIO(z.read('invitations.csv').decode('utf-8-sig'))))
     assert len(rows)==2
-    assert [(r['company_name'],r['recipient_email']) for r in rows]==[('GeoAIResume','yuxuan.chen.1031@outlook.com'),('Whisker Haven','yuxaun.chen.1031@outlook.com')]
+    assert [(r['company_name'],r['recipient_email']) for r in rows]==[('GeoAIResume','yuxuan.chen.1031@outlook.com'),('Second Company','contact@second.example')]
     assert len({r['invitation_reference'] for r in rows})==2
     from openpyxl import load_workbook
     workbook=load_workbook(io.BytesIO(z.read('invitations.xlsx')))
@@ -706,7 +710,7 @@ def test_two_recipient_package_and_exact_binding(db):
         saved=c.execute(select(invitations).order_by(invitations.c.candidate_id)).mappings().all()
         assert [json.loads(x['authority'])['method'] for x in saved]==[
             'PUBLIC_FIRST_PARTY_EVIDENCE','PUBLIC_FIRST_PARTY_EVIDENCE']
-        assert [x['website'] for x in saved]==['https://geo-ai-resume.vercel.app','https://whisker-haven-demo.vercel.app/']
+        assert [x['website'] for x in saved]==['https://geo-ai-resume.vercel.app','https://second.example/']
     assert batch['send_status']=='UNVERIFIED'
     assert invite(db,['a','b'])['package']==batch['package']
     assert count(db,invitations)==2
@@ -1605,19 +1609,10 @@ def test_template_preview_renders_current_template_with_existing_owner_invitatio
         saved['id'],saved['reference'],saved['subject'],saved['body'])
 
 
-def test_admin_can_version_existing_questionnaire_and_email_preset_and_create_exact_100_person_pilot(db,monkeypatch):
+def test_admin_can_version_existing_questionnaire_and_email_preset(db,monkeypatch):
     from argon2 import PasswordHasher
     from fastapi.testclient import TestClient
     from outreach_v2.app import create_app
-    for i in range(100):
-        candidate(db,ident=f'pilot-{i:03}',email=f'contact{i}@pilot-example.org',
-            website=f'https://company-{i:03}.pilot-example.org',name=f'Pilot Company {i:03}',fixture=False,personalization=False)
-    candidate(db,ident='pilot-duplicate-domain',email='duplicate@pilot-example.org',
-        website='https://company-000.pilot-example.org',name='Duplicate Domain',fixture=False)
-    candidate(db,ident='pilot-duplicate-recipient',email='contact0@pilot-example.org',
-        website='https://another-company.pilot-example.org',name='Duplicate Recipient',fixture=False)
-    candidate(db,ident='pilot-fixture',email='fixture@pilot-example.org',
-        website='https://fixture-company.pilot-example.org',name='Pilot Fixture',fixture=True)
     monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-test-password'))
     monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false');monkeypatch.setenv('OUTREACH_REPORT_SENDER','reports@businessmail.org')
     for key in ('OUTREACH_GRAPH_TENANT_ID','OUTREACH_GRAPH_CLIENT_ID','OUTREACH_GRAPH_CLIENT_SECRET'):monkeypatch.setenv(key,'test-configured')
@@ -1645,26 +1640,6 @@ def test_admin_can_version_existing_questionnaire_and_email_preset_and_create_ex
     assert report_preview.status_code==200 and report_preview.json()['status']=='REVIEW_PREVIEW_NOT_SENT'
     assert report_preview.json()['subject']=='Sample Company research report' and report_preview.json()['sent'] is False
     assert client.post(f"/api/admin/email-templates/{saved.json()['id']}/activate",headers=headers,json={}).status_code==200
-    cohort=client.post('/api/admin/pilot-cohorts',headers=headers,json={'name':'Cohort 1'})
-    assert cohort.status_code==200 and cohort.json()['member_count']==100
-    assert cohort.json()['invitations_created']==0 and count(db,invitations)==0
-    cohort_id=cohort.json()['id']
-    detail=client.get(f'/api/admin/pilot-cohorts/{cohort_id}')
-    assert detail.status_code==200 and len(detail.json()['members'])==100
-    selected_members=detail.json()['members']
-    assert len({m['website'] for m in selected_members})==100
-    assert 'pilot-duplicate-domain' not in {m['id'] for m in selected_members}
-    assert 'pilot-duplicate-recipient' not in {m['id'] for m in selected_members}
-    assert 'pilot-fixture' not in {m['id'] for m in selected_members}
-    snapshot=selected_members[0]['eligibility_snapshot']
-    assert snapshot['criteria_version']=='official-site-contact-evidence-v3'
-    assert snapshot['contact_verification']=='VERIFIED' and snapshot['contact_source_url'].startswith(snapshot['website'])
-    assert snapshot['personalization_status']=='PENDING' and snapshot['source_personalization_status']=='INCOMPLETE' and snapshot['review_status']=='PENDING'
-    exported=client.get(f'/api/admin/pilot-cohorts/{cohort_id}/export.csv')
-    assert exported.status_code==200 and 'business_email' in exported.text and 'contact_evidence' in exported.text
-    blocked_package=client.post(f'/api/admin/pilot-cohorts/{cohort_id}/package',headers=headers,json={})
-    assert blocked_package.status_code==422
-    assert count(db,invitations)==0 and count(db,batches)==0 and count(db,submissions)==count(db,jobs)==0
     candidate(db,ident='questionnaire-check',email='check@external-example.org',website='https://check.external-example.org',
         name='Questionnaire Check',fixture=False)
     package=invite(db,['questionnaire-check'],key='questionnaire-versioned-package-123')
@@ -1672,8 +1647,6 @@ def test_admin_can_version_existing_questionnaire_and_email_preset_and_create_ex
         saved=c.execute(select(invitations).where(invitations.c.candidate_id=='questionnaire-check')).mappings().one()
     assert saved['questionnaire_id']==second.json()['id']
     assert 'entry.123456' in saved['form_url'] and form.split('/viewform')[0] in saved['form_url']
-    with db.transaction() as c:
-        assert c.scalar(select(func.count()).select_from(pilot_members).where(pilot_members.c.cohort_id==cohort_id))==100
 
 def test_versioned_invitation_template_is_validated_used_and_keeps_shared_bulk_subject(db,monkeypatch):
     from argon2 import PasswordHasher
@@ -2209,7 +2182,7 @@ def test_semantic_backfill_fails_closed_without_exact_authorized_cohort(db, monk
 def test_semantic_business_analysis_requires_verified_email_before_paid_call_for_company_and_hotel(db,monkeypatch,kind):
     from outreach_v2.personalization import backfill
     from outreach_v2.db import personalization_attempts
-    candidate(db,ident='contactless-'+kind,email=None,website='https://www.lagoonny.com/',name='Lagoon New York',
+    candidate(db,ident='contactless-'+kind,email=None,website='https://www.example.test/',name='Example Company',
         personalization=False,fixture=False)
     with db.transaction() as c:
         c.execute(candidates.update().where(candidates.c.id=='contactless-'+kind).values(kind=kind))
@@ -2234,7 +2207,7 @@ def test_semantic_business_analysis_requires_verified_email_before_paid_call_for
             personalization_attempts.c.candidate_id=='contactless-'+kind))
     assert row['personalization_attempts']==0 and attempts==0
     # Invitation readiness remains independently gated on a usable contact.
-    assert list_candidates(db,{'q':'Lagoon New York'})['eligible_matching']==0
+    assert list_candidates(db,{'q':'Example Company'})['eligible_matching']==0
 
 
 def test_semantic_backfill_never_expands_explicit_cohort_across_repeated_runs(db, monkeypatch):
@@ -2292,8 +2265,8 @@ def test_semantic_backfill_stops_before_call_when_run_budget_is_too_small(db, mo
     from outreach_v2.personalization import backfill
     from test_semantic_openai_adapter import profile
     import outreach_v2.personalization as module
-    candidate(db,ident='budget-stop',email='hello@lagoonny.com',website='https://www.lagoonny.com/',
-        name='Lagoon New York',personalization=False,fixture=False)
+    candidate(db,ident='budget-stop',email='hello@example.test',website='https://www.example.test/',
+        name='Example Company',personalization=False,fixture=False)
     monkeypatch.setenv('OUTREACH_AI_PERSONALIZATION_ENABLED','true')
     monkeypatch.setenv('OUTREACH_AI_PERSONALIZATION_MODEL','gpt-5.4-mini-2026-03-17')
     monkeypatch.setenv('OUTREACH_AI_PERSONALIZATION_RUN_BUDGET_USD','0.01')
@@ -2316,8 +2289,8 @@ def test_approved_one_candidate_budget_is_scoped_without_spending_legacy_unknown
     from test_semantic_openai_adapter import profile,response
     import outreach_v2.personalization as module
 
-    candidate(db,ident='approved-budget-pilot',email='hello@lagoonny.com',
-        website='https://www.lagoonny.com/',name='Lagoon New York',personalization=False,fixture=False)
+    candidate(db,ident='approved-budget-pilot',email='hello@example.test',
+        website='https://www.example.test/',name='Example Company',personalization=False,fixture=False)
     candidate(db,ident='semolina-unknown',name='Semolina Kitchen + Bar',personalization=False,fixture=False)
     with db.transaction() as c:
         c.execute(personalization_runs.insert().values(id='historical-unknown-run',started_at=now(),
@@ -2383,8 +2356,8 @@ def test_paid_semantic_pipeline_is_sequential_versioned_and_replays_saved_respon
     from outreach_v2.personalization import backfill
     from test_semantic_openai_adapter import profile, response
     import outreach_v2.personalization as module
-    candidate(db,ident='lagoon-ai',email='hello@lagoonny.com',website='https://www.lagoonny.com/',
-        name='Lagoon New York',personalization=False,fixture=False)
+    candidate(db,ident='example-ai',email='hello@example.test',website='https://www.example.test/',
+        name='Example Company',personalization=False,fixture=False)
     monkeypatch.setenv('OUTREACH_AI_PERSONALIZATION_ENABLED','true')
     monkeypatch.setenv('OUTREACH_AI_PERSONALIZATION_MODEL','gpt-5.4-mini-2026-03-17')
     monkeypatch.setenv('OUTREACH_AI_PERSONALIZATION_RUN_BUDGET_USD','0.20')
@@ -2413,21 +2386,21 @@ def test_paid_semantic_pipeline_is_sequential_versioned_and_replays_saved_respon
                 'estimated_cost_usd':0.00255,'preflight':{'worst_case_usd':0.03825},
                 'structured_output':response(),'rejected_claims':[],'raw_response':raw}
     backend=Backend(); counter=lambda _text:1000
-    first=backfill(db,limit=1,fetcher=lambda url:None,authorized_candidate_ids=['lagoon-ai'],backend_factory=lambda:backend,token_count=counter,time_budget_seconds=30)
+    first=backfill(db,limit=1,fetcher=lambda url:None,authorized_candidate_ids=['example-ai'],backend_factory=lambda:backend,token_count=counter,time_budget_seconds=30)
     assert first['attempted']==1 and backend.calls==1
     with db.transaction() as c:
         attempt=c.execute(select(personalization_attempts)).mappings().one()
-        row=c.execute(select(candidates).where(candidates.c.id=='lagoon-ai')).mappings().one()
+        row=c.execute(select(candidates).where(candidates.c.id=='example-ai')).mappings().one()
         assert attempt['status']=='COMPLETED' and attempt['provider_response']
         assert row['personalization_outcome']=='PERMANENT_EVIDENCE'
         assert row['personalization_retry_after'] is not None
     # This is the actual authorized-batch path: a future local retry timestamp
     # may be bypassed only to replay the exact known-cost provider artifact.
-    second=backfill(db,limit=1,fetcher=lambda url:None,authorized_candidate_ids=['lagoon-ai'],
-        retry_candidate_ids=['lagoon-ai'],backend_factory=lambda:backend,token_count=counter,time_budget_seconds=30)
+    second=backfill(db,limit=1,fetcher=lambda url:None,authorized_candidate_ids=['example-ai'],
+        retry_candidate_ids=['example-ai'],backend_factory=lambda:backend,token_count=counter,time_budget_seconds=30)
     with db.transaction() as c:
-        row=c.execute(select(candidates).where(candidates.c.id=='lagoon-ai')).mappings().one()
-        versions=c.execute(select(personalization_versions).where(personalization_versions.c.candidate_id=='lagoon-ai')).mappings().all()
+        row=c.execute(select(candidates).where(candidates.c.id=='example-ai')).mappings().one()
+        versions=c.execute(select(personalization_versions).where(personalization_versions.c.candidate_id=='example-ai')).mappings().all()
         assert c.scalar(select(func.count()).select_from(personalization_attempts))==1
         assert c.scalar(select(func.count()).select_from(personalization_runs))==2
     assert second['replayed']==1 and second['completed']==1 and backend.calls==1
@@ -2447,8 +2420,8 @@ def test_failed_saved_response_replay_is_marked_rejected_and_not_retried(db, mon
     import outreach_v2.semantic_openai as semantic_module
 
     ident='known-response-replay-fails'
-    candidate(db,ident=ident,email='hello@lagoonny.com',website='https://www.lagoonny.com/',
-        name='Lagoon New York',personalization=False,fixture=False)
+    candidate(db,ident=ident,email='hello@example.test',website='https://www.example.test/',
+        name='Example Company',personalization=False,fixture=False)
     for key,value in {
         'OUTREACH_AI_PERSONALIZATION_ENABLED':'true',
         'OUTREACH_AI_PERSONALIZATION_MODEL':'gpt-5.4-mini-2026-03-17',
@@ -2812,9 +2785,7 @@ def test_multiple_authorized_contacts_use_deterministic_recipient_and_allow_vali
     assert row['primary_status']=='PENDING' and row['eligible'] is True and row['contact_readiness']=='READY'
     with db.transaction() as c:
         saved=c.execute(select(candidates).where(candidates.c.id=='multi-contact')).mappings().one()
-        template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
-            email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
-        recipient,reasons=eligible_recipient(c,saved,invitation_template=template)
+        recipient,reasons=eligible_recipient(c,saved)
     assert recipient=='info@businessmail.org' and reasons==[]
     selection={'ids':['multi-contact']};preview=preview_generation(db,selection)
     assert preview['valid_recipient_count']==1 and preview['excluded_count']==0
@@ -2973,17 +2944,6 @@ def test_generation_timeout_after_commit_reconciles_original_request_key(db,monk
     assert generated['status']=='COMPLETED' and generated['invitation_count']==1
     final=client.get('/api/batches/by-request-key/'+key)
     assert final.json()['generation_status']=='COMPLETED' and final.json()['invitation_count']==1
-
-def test_invitation_oriented_pilot_cohort_uses_first_party_evidence_without_fresh_email_verification(db):
-    from outreach_v2.service import select_pilot_cohort
-    candidate(db,'no-contact-for-pilot',None,website='https://no-contact.example',name='No Contact Business',fixture=False)
-    candidate(db,'contact-for-pilot','pilot@has-contact.org',website='https://has-contact.example',name='Contact Business',fixture=False)
-    with db.transaction() as c:
-        c.execute(contacts.update().where(contacts.c.candidate_id=='no-contact-for-pilot').values(verification='VERIFIED',evidence='No address evidence'))
-        c.execute(contacts.update().where(contacts.c.candidate_id=='contact-for-pilot').values(
-            verification='PENDING',verified_at=None))
-        rows=select_pilot_cohort(c,100)
-    assert [row['id'] for row in rows]==['contact-for-pilot']
 
 def test_first_party_contact_discovery_persists_verifiable_provenance_without_creating_invitation(db):
     from outreach_v2.service import add_contact_from_first_party_page,detail
@@ -3171,7 +3131,7 @@ def test_scoped_one_candidate_authorization_create_approve_and_run_requires_pers
     with db.transaction() as c:
         c.execute(contacts.delete().where(contacts.c.candidate_id=='manifest-no-contact'))
         # The persisted 100-ID authorization is the exact saved manifest; it
-        # need not also have pilot_cohorts/pilot_members rows.
+        # This flow uses the active candidate selection directly.
         manifest=['manifest-pilot','manifest-no-contact']+[f'manifest-member-{i:03}' for i in range(98)]
         manifest_encoded=dump(manifest)
         manifest_hash=hashlib.sha256(json.dumps(manifest,separators=(',',':')).encode()).hexdigest()
@@ -4017,7 +3977,7 @@ def test_changed_evidence_for_a_paid_operation_never_issues_second_provider_call
     from test_semantic_openai_adapter import profile
     import outreach_v2.personalization as module
     ident='paid-evidence-changed'
-    candidate(db,ident=ident,name='Lagoon New York',website='https://www.lagoonny.com/',
+    candidate(db,ident=ident,name='Example Company',website='https://www.example.test/',
         fixture=False,personalization=False)
     for key,value in {
         'OUTREACH_AI_PERSONALIZATION_ENABLED':'true',
@@ -4566,27 +4526,6 @@ def test_contact_deferral_is_audited_once_without_changing_manifest_membership(d
     assert json.loads(events_for_candidate[0]['detail'])=={
         'authorization_id':'contact-deferred-auth','paid_personalization_started':False,
         'reason':'CONTACT_MISSING','manifest_membership_preserved':True}
-
-
-def test_cohort_selection_accepts_multiple_verified_contacts_without_choosing_invitation_recipient(db):
-    from outreach_v2.service import select_pilot_cohort,cohort_member_snapshot
-    for n in range(100):
-        ident=f'multi-contact-cohort-{n:03d}'
-        domain=f'company{n}.com'
-        candidate(db,ident=ident,email=f'info@{domain}',website=f'https://{domain}',
-            name=f'Company {n:03d}',fixture=False,personalization=False)
-    with db.transaction() as c:
-        first='multi-contact-cohort-000'; domain='company0.com'
-        c.execute(contacts.insert().values(id='second-verified-contact',candidate_id=first,kind='EMAIL',
-            email=f'office@{domain}',source_url=f'https://{domain}/contact',
-            evidence=f'For general business inquiries contact office@{domain}',verification='VERIFIED',
-            purpose='general business',verified_at=now(),suppressed=False))
-        selected=select_pilot_cohort(c,100)
-    assert len(selected)==100
-    first_row=next(row for row in selected if row['id']=='multi-contact-cohort-000')
-    snapshot=cohort_member_snapshot(first_row)
-    assert snapshot['business_email'] is None and snapshot['recipient_selection_required'] is True
-    assert snapshot['business_email_options']==['info@company0.com','office@company0.com']
 
 
 def _invitation_api_client(db, monkeypatch):
@@ -5618,7 +5557,7 @@ def test_postgres_lifecycle_status_queries_avoid_grouping_bound_case_expression(
 
 
 def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness(isolated_postgres_db,monkeypatch):
-    from outreach_v2.service import invitation_readiness_expression,list_candidates,preview_generation
+    from outreach_v2.service import candidate_filter_predicates,list_candidates,preview_generation
     import uuid
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Dashboard Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Dashboard Test University')
@@ -5634,12 +5573,7 @@ def test_postgres_dashboard_counts_grouped_lifecycle_alias_and_generic_readiness
     invite(db,[drafted_id],key='pg-dashboard-existing-draft-'+suffix)
     with db.transaction() as c:
         generic_count=c.scalar(select(func.count()).select_from(candidates).where(
-            invitation_readiness_expression(require_personalization=False)))
-        generic_candidate=c.scalar(select(invitation_readiness_expression(require_personalization=False)).where(
-            candidates.c.id==ready_id))
-        personalization_required_candidate=c.scalar(select(invitation_readiness_expression(require_personalization=True)).where(
-            candidates.c.id==ready_id))
-    assert generic_candidate is True and personalization_required_candidate is False
+            *candidate_filter_predicates({'primary_status':'PENDING'})))
     client,_=_invitation_api_client(db,monkeypatch)
     response=client.get('/api/dashboard')
     assert response.status_code==200
@@ -5809,3 +5743,121 @@ def test_invitation_generation_resumes_after_restart_and_duplicate_claims_are_id
             invitations.c.batch_id==queued['batch_id']))
     assert generated==1 and invitations_for_batch==2
     assert sum(bool(result and result.get('processed_chunks')) for result in results)<=1
+
+
+def _add_incomplete_business(db,ident,email,website,name):
+    candidate(db,ident=ident,email=email,website=website,name=name,personalization=False,fixture=False)
+    with db.transaction() as c:
+        c.execute(candidates.update().where(candidates.c.id==ident).values(
+            website_status='UNASSESSED',qualification='UNASSESSED'))
+        c.execute(contacts.update().where(contacts.c.candidate_id==ident).values(
+            kind='LEGACY_CHANNEL',purpose='UNCLASSIFIED',verification='UNKNOWN',verified_at=None))
+
+
+def _set_verified_consent(db,ident,interest,authorization,status):
+    invitation=invite(db,[ident],key='simplified-consent-'+ident)
+    with db.transaction() as c:
+        row=c.execute(select(invitations).where(invitations.c.batch_id==invitation['id'])).mappings().one()
+        consent='AUTHORIZED' if status=='AUTHORIZED' else 'DECLINED'
+        c.execute(invitations.update().where(invitations.c.id==row['id']).values(consent_status=consent))
+        c.execute(submissions.insert().values(id='response-'+ident,invitation_id=row['id'],reference=row['reference'],
+            interest=interest,authorization=authorization,submitted_at=now(),received_at=now(),
+            identity_provider='GOOGLE_FORMS_VERIFIED',identity_verified_email='respondent@example.org',
+            identity_reference='verified-response-'+ident,status=status,reason='focused eligibility regression'))
+
+
+def _exercise_simplified_eligibility(db,monkeypatch):
+    from outreach_v2.db import suppressions
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Eligibility Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Eligibility Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','eligibility-test@example.org')
+    from outreach_v2.service import contact_readiness_counts,dashboard
+    import uuid
+    token=uuid.uuid4().hex[:12]
+    prefix='simple-eligibility-'+token
+    shared=f'hello-{token}@shared-{token}.org'
+    _add_incomplete_business(db,prefix+'-a',shared,f'https://a-{token}.simple-business.org','Simple '+prefix+' A')
+    _add_incomplete_business(db,prefix+'-b',shared,f'https://b-{token}.simple-business.org','Simple '+prefix+' B')
+    _add_incomplete_business(db,prefix+'-suppressed',f'suppressed-{token}@suppression-{token}.org',
+        f'https://suppressed-{token}.simple-business.org','Simple '+prefix+' Suppressed')
+    _add_incomplete_business(db,prefix+'-accepted',f'accepted-{token}@accepted-{token}.org',
+        f'https://accepted-{token}.simple-business.org','Simple '+prefix+' Accepted')
+    _add_incomplete_business(db,prefix+'-declined',f'declined-{token}@declined-{token}.org',
+        f'https://declined-{token}.simple-business.org','Simple '+prefix+' Declined')
+    _add_incomplete_business(db,prefix+'-sent',f'sent-{token}@sent-{token}.org',
+        f'https://sent-{token}.simple-business.org','Simple '+prefix+' Sent')
+    _set_verified_consent(db,prefix+'-accepted','YES','YES','AUTHORIZED')
+    _set_verified_consent(db,prefix+'-declined','NO','YES','DECLINED')
+    sent_batch=invite(db,[prefix+'-sent'],key='simplified-sent-'+prefix)
+    with db.transaction() as c:
+        sent_inv=c.execute(select(invitations).where(invitations.c.batch_id==sent_batch['id'])).mappings().one()
+        c.execute(invitations.update().where(invitations.c.id==sent_inv['id']).values(
+            send_status='MANUALLY_CONFIRMED_SENT',manual_sent_at=now(),manual_sent_by='focused-test'))
+        c.execute(suppressions.insert().values(email=f'suppressed-{token}@suppression-{token}.org',
+            reason='focused eligibility regression',recorded_at=now()))
+
+    filters={'q':prefix,'primary_status':'PENDING'}
+    pending=list_candidates(db,filters,page_size=100)
+    review=preview_generation(db,{'all_matching':True,'filters':filters})
+    assert pending['total']==pending['eligible_matching']==1
+    assert pending['status_counts']['PENDING']==1
+    assert review['selected_total']==pending['total']
+    assert review['valid_recipient_count']==1 and review['excluded_count']==0
+    generated=reviewed_generate(db,{'all_matching':True,'filters':filters},'simple-generation-'+prefix)
+    with db.transaction() as c:
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.candidate_id.in_([prefix+'-a',prefix+'-b'])))==1
+        saved=c.execute(select(invitations).where(invitations.c.batch_id==generated['id'])).mappings().one()
+        assert saved['candidate_id']==prefix+'-a'
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.candidate_id==prefix+'-b'))==0
+    ready_count=contact_readiness_counts(db)['eligible_for_invitation_drafting']
+    assert dashboard(db)['ready_to_invite']==ready_count
+    assert pending['total']==1
+
+
+def test_simplified_eligibility_pending_preview_generation_and_safeguards_sqlite(db,monkeypatch):
+    _exercise_simplified_eligibility(db,monkeypatch)
+
+
+def test_simplified_eligibility_pending_preview_generation_and_safeguards_postgres(isolated_postgres_db,monkeypatch):
+    _exercise_simplified_eligibility(isolated_postgres_db,monkeypatch)
+
+
+def _exercise_initialized_projection_v26_rebuild(db,monkeypatch):
+    from outreach_v2.db import contact_eligibility_cache,contact_eligibility_state,schema_migrations
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Eligibility Test Researcher')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Eligibility Test University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','eligibility-test@example.org')
+    import uuid
+    token=uuid.uuid4().hex[:12]
+    ident='projection-v26-'+token
+    email=f'legacy-{token}@projection-v26-{token}.org'
+    _add_incomplete_business(db,ident,email,f'https://projection-v26-{token}.simple-business.org','Projection V26 '+token)
+    with db.transaction() as c:
+        c.execute(contact_eligibility_cache.delete().where(contact_eligibility_cache.c.candidate_id==ident))
+        c.execute(contact_eligibility_state.update().where(contact_eligibility_state.c.id==1).values(
+            initialized=True,updated_at=now()))
+        c.execute(schema_migrations.delete().where(schema_migrations.c.version==26))
+    db.initialize()
+    with db.transaction() as c:
+        assert c.scalar(select(contact_eligibility_state.c.initialized).where(
+            contact_eligibility_state.c.id==1)) is True
+        assert c.scalar(select(func.count()).select_from(contact_eligibility_cache).where(
+            contact_eligibility_cache.c.candidate_id==ident,
+            contact_eligibility_cache.c.email==email))==1
+        assert c.scalar(select(func.count()).select_from(schema_migrations).where(
+            schema_migrations.c.version==26,
+            schema_migrations.c.name=='simplified-public-business-invitation-eligibility'))==1
+    pending=list_candidates(db,{'q':token,'primary_status':'PENDING'})
+    assert pending['total']==1
+    review=preview_generation(db,{'all_matching':True,'filters':{'q':token,'primary_status':'PENDING'}})
+    assert review['selected_total']==1 and review['valid_recipient_count']==1
+
+
+def test_initialized_projection_is_rebuilt_by_v26_sqlite(db,monkeypatch):
+    _exercise_initialized_projection_v26_rebuild(db,monkeypatch)
+
+
+def test_initialized_projection_is_rebuilt_by_v26_postgres(isolated_postgres_db,monkeypatch):
+    _exercise_initialized_projection_v26_rebuild(isolated_postgres_db,monkeypatch)

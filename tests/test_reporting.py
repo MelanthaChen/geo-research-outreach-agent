@@ -33,7 +33,7 @@ def test_incomplete_report_is_explicit_and_does_not_dump_json(tmp_path):
     output = tmp_path / "incomplete.docx"
     result = {
         "contract_version": "geo-research-integration/v1",
-        "source_profile_id": "whisker-fixture",
+        "source_profile_id": "example-fixture",
         "source_profile_version": "v1",
         "property_id": 3,
         "observed_pages": [{

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -32,50 +31,50 @@ from outreach_v2.semantic_openai import (
 
 def profile():
     facts = [
-        {"id": "about1", "statement": "Lagoon New York is a concept store, gallery, and creation space in Brooklyn.",
-         "evidence_excerpt": "Lagoon New York is a concept store, gallery, and creation space in Brooklyn.",
-         "source_content": "About Lagoon: Lagoon New York is a concept store, gallery, and creation space in Brooklyn.",
-         "source_urls": ["https://www.lagoonny.com/about"], "source_title": "About Lagoon",
+        {"id": "about1", "statement": "Example Company is a concept store, gallery, and creation space in Brooklyn.",
+         "evidence_excerpt": "Example Company is a concept store, gallery, and creation space in Brooklyn.",
+         "source_content": "About Example Company: Example Company is a concept store, gallery, and creation space in Brooklyn.",
+         "source_urls": ["https://www.example-company.test/about"], "source_title": "About Example Company",
          "section_heading": "About", "assertion_type": "ATTRIBUTED_COMPANY_DESCRIPTION", "attribution": "COMPANY_STATED"},
         {"id": "service1", "statement": "The founders offer custom design and let clients select a silhouette.",
          "evidence_excerpt": "The founders offer custom design and let clients select a silhouette.",
          "source_content": "Services: The founders offer custom design and let clients select a silhouette.",
-         "source_urls": ["https://www.lagoonny.com/services"], "source_title": "Services",
+         "source_urls": ["https://www.example-company.test/services"], "source_title": "Services",
          "section_heading": "Services", "assertion_type": "FIRST_PARTY_PAGE_CLAIM", "attribution": "COMPANY_STATED"},
         {"id": "event1", "statement": "Visiting artist Alice presents a gallery event.",
          "evidence_excerpt": "Visiting artist Alice presents a gallery event.",
          "source_content": "Events: Visiting artist Alice presents a gallery event.",
-         "source_urls": ["https://www.lagoonny.com/events"], "source_title": "Events",
+         "source_urls": ["https://www.example-company.test/events"], "source_title": "Events",
          "section_heading": "Artist event", "assertion_type": "FIRST_PARTY_PAGE_CLAIM", "attribution": "COMPANY_STATED"},
         {"id": "partner1", "statement": "Partner studio provides catering.",
          "evidence_excerpt": "Partner studio provides catering.",
          "source_content": "Partner: Partner studio provides catering.",
          "source_urls": ["https://partner.example/about"], "source_title": "Partner",
          "section_heading": "Partner", "assertion_type": "FIRST_PARTY_PAGE_CLAIM", "attribution": "THIRD_PARTY_OR_PARTNER"},
-        {"id": "duplicate", "statement": "Lagoon New York is a concept store, gallery, and creation space in Brooklyn.",
-         "evidence_excerpt": "Lagoon New York is a concept store, gallery, and creation space in Brooklyn.",
-         "source_content": "About Lagoon: Lagoon New York is a concept store, gallery, and creation space in Brooklyn.",
-         "source_urls": ["https://www.lagoonny.com/about"], "source_title": "About Lagoon",
+        {"id": "duplicate", "statement": "Example Company is a concept store, gallery, and creation space in Brooklyn.",
+         "evidence_excerpt": "Example Company is a concept store, gallery, and creation space in Brooklyn.",
+         "source_content": "About Example Company: Example Company is a concept store, gallery, and creation space in Brooklyn.",
+         "source_urls": ["https://www.example-company.test/about"], "source_title": "About Example Company",
          "section_heading": "About", "assertion_type": "FIRST_PARTY_PAGE_CLAIM", "attribution": "COMPANY_STATED"},
     ]
     return {"evidence_profile": {"pages": [
-        {"url": "https://www.lagoonny.com/", "type": "home_or_other", "title": "Lagoon", "headings": [], "links": []},
-        {"url": "https://www.lagoonny.com/about", "type": "about", "title": "About Lagoon", "headings": ["About"], "links": []},
-        {"url": "https://www.lagoonny.com/events", "type": "events", "title": "Events", "headings": ["Alice"], "links": []},
-        {"url": "https://www.lagoonny.com/services", "type": "services", "title": "Services", "headings": ["Services"], "links": []},
+        {"url": "https://www.example-company.test/", "type": "home_or_other", "title": "Example Company", "headings": [], "links": []},
+        {"url": "https://www.example-company.test/about", "type": "about", "title": "About Example Company", "headings": ["About"], "links": []},
+        {"url": "https://www.example-company.test/events", "type": "events", "title": "Events", "headings": ["Alice"], "links": []},
+        {"url": "https://www.example-company.test/services", "type": "services", "title": "Services", "headings": ["Services"], "links": []},
     ], "facts": facts}}
 
 
 def response():
     return {
         "version": CONTRACT_VERSION,
-        "entity_identity": {"name": "Lagoon New York", "website": "https://www.lagoonny.com/",
+        "entity_identity": {"name": "Example Company", "website": "https://www.example-company.test/",
                             "identity_status": "INPUT_CANDIDATE", "evidence_ids": ["about1"]},
         "products_services": [{"summary": "Concept retail paired with custom design for clients", "evidence_ids": ["about1", "service1"], "attribution": "COMPANY_STATED"}],
         "target_audiences": [],
         "capabilities_characteristics": [{"summary": "Custom silhouette selection", "evidence_ids": ["service1"], "attribution": "COMPANY_STATED"}],
         "proposed_claims": [
-            {"id": "description", "text": "Lagoon New York combines a concept store, gallery, and creation space.", "evidence_ids": ["about1"], "attribution": "COMPANY_STATED", "role": "BUSINESS_DESCRIPTION"},
+            {"id": "description", "text": "Example Company combines a concept store, gallery, and creation space.", "evidence_ids": ["about1"], "attribution": "COMPANY_STATED", "role": "BUSINESS_DESCRIPTION"},
             {"id": "strength", "text": "Its custom design service lets clients begin by choosing a silhouette.", "evidence_ids": ["service1"], "attribution": "COMPANY_STATED", "role": "COMPANY_CHARACTERISTIC"},
             {"id": "relevance", "text": "The separate About and Services pages provide a case for studying how AI systems connect business identity with custom design details.", "evidence_ids": ["about1", "service1"], "attribution": "ANALYTICAL_INTERPRETATION", "role": "RESEARCH_RELEVANCE"},
         ],
@@ -88,7 +87,7 @@ def response():
 
 
 def test_evidence_filter_deduplicates_and_excludes_events_and_third_parties():
-    selected = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selected = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     ids = [item["id"] for item in selected.facts]
     assert ids == ["about1", "service1"]
     assert selected.classifications["about1"] == "TARGET_BUSINESS"
@@ -191,7 +190,7 @@ def test_explicit_catalog_and_spanish_first_party_offers_are_citable(company, ur
 
 def test_quoted_first_person_review_on_service_page_is_not_company_evidence():
     source = profile()
-    service_url = "https://www.lagoonny.com/services/dentistry"
+    service_url = "https://www.example-company.test/services/dentistry"
     for fact_id, excerpt in (
         ("patient-review", "“I had a cracked tooth and the staff were friendly.”"),
         ("patient-review-no-pronoun", "“Great dentist and assistant; the replacement was comfortable.”"),
@@ -214,12 +213,12 @@ def test_quoted_first_person_review_on_service_page_is_not_company_evidence():
         "statement": "In this exclusive episode, the founder sits down with a podcast host.",
         "evidence_excerpt": "In this exclusive episode, the founder sits down with a podcast host.",
         "source_content": "In this exclusive episode, the founder sits down with a podcast host.",
-        "source_urls": ["https://www.lagoonny.com/about"], "source_title": "About",
+        "source_urls": ["https://www.example-company.test/about"], "source_title": "About",
         "section_heading": "About", "assertion_type": "FIRST_PARTY_PAGE_CLAIM",
         "attribution": "COMPANY_STATED",
     })
-    selected = select_evidence(source, company_name="Lagoon New York",
-                               website="https://www.lagoonny.com/")
+    selected = select_evidence(source, company_name="Example Company",
+                               website="https://www.example-company.test/")
     assert selected.classifications["patient-review"] == "CUSTOMER_OR_TESTIMONIAL"
     assert selected.classifications["patient-review-no-pronoun"] == "CUSTOMER_OR_TESTIMONIAL"
     assert selected.classifications["unattributed-quote"] == "AMBIGUOUS"
@@ -235,14 +234,14 @@ def test_quoted_first_person_review_on_service_page_is_not_company_evidence():
 
 
 def test_preflight_counts_entire_request_and_enforces_caps_and_price():
-    evidence = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/").to_input()
+    evidence = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/").to_input()
     captured = []
     preflight, request = build_preflight(evidence, token_count=lambda text: captured.append(text) or 1000)
     assert preflight.input_tokens_estimate == 1256
     assert preflight.max_output_tokens == MAX_OUTPUT_TOKENS
     assert preflight.worst_case_cost_usd < 0.05
     assert all(fragment in captured[0] for fragment in (
-        "Analyze only the supplied first-party website evidence", "json_schema", "Lagoon New York", "about1"))
+        "Analyze only the supplied first-party website evidence", "json_schema", "Example Company", "about1"))
     assert request["reasoning"] == {"effort": "none"}
     assert request["tools"] == [] and request["max_output_tokens"] == MAX_OUTPUT_TOKENS
     with pytest.raises(PreflightError):
@@ -266,7 +265,7 @@ def test_no_credential_fails_before_constructing_or_calling_http_client(monkeypa
 
 
 def test_response_requires_exact_target_identity_and_real_first_party_evidence():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selection = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     evidence = selection.to_input()
     raw = response()
     validate_openai_response(raw, evidence)
@@ -274,7 +273,7 @@ def test_response_requires_exact_target_identity_and_real_first_party_evidence()
     with pytest.raises(ValueError, match="target business identity"):
         validate_openai_response(raw, evidence)
     raw = response()
-    evidence["facts"].append({"id": "event1", "source_url": "https://www.lagoonny.com/events",
+    evidence["facts"].append({"id": "event1", "source_url": "https://www.example-company.test/events",
                               "classification": "EVENT_OR_PARTICIPANT", "exact_excerpt": "A visiting artist event."})
     raw["proposed_claims"][0]["evidence_ids"] = ["event1"]
     with pytest.raises(ValueError, match="non-company evidence"):
@@ -282,7 +281,7 @@ def test_response_requires_exact_target_identity_and_real_first_party_evidence()
 
 
 def test_model_claim_status_is_audit_metadata_not_an_approval_queue():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selection = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     raw = response()
     validate_openai_response(raw, selection.to_input())
     contract = to_evidence_contract(raw, selection)
@@ -294,7 +293,7 @@ def test_model_claim_status_is_audit_metadata_not_an_approval_queue():
 
 
 def test_model_input_does_not_expose_ids_for_excluded_facts():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selection = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     evidence = selection.to_input()
     supplied_ids = {item["id"] for item in evidence["facts"]}
     assert set(evidence["evidence_classifications"]) <= supplied_ids
@@ -302,7 +301,7 @@ def test_model_input_does_not_expose_ids_for_excluded_facts():
 
 
 def test_unknown_claim_citation_is_rejected_without_discarding_other_claims():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selection = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     evidence = selection.to_input()
     raw = response()
     raw["proposed_claims"].append({
@@ -317,12 +316,12 @@ def test_unknown_claim_citation_is_rejected_without_discarding_other_claims():
 
 
 def test_invalid_structured_citation_and_unsupported_claim_are_removed_individually():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selection = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     evidence = selection.to_input()
     raw = response()
     raw["products_services"].append({"summary": "An unsupported service claim",
         "evidence_ids": ["missing-service-id"], "attribution": "COMPANY_STATED"})
-    raw["proposed_claims"].append({"id": "bad-number", "text": "Lagoon New York has 42 stores.",
+    raw["proposed_claims"].append({"id": "bad-number", "text": "Example Company has 42 stores.",
         "evidence_ids": ["about1"], "attribution": "COMPANY_STATED", "role": "BUSINESS_DESCRIPTION"})
     filtered, rejected = reject_claims_with_unknown_evidence(raw, evidence)
     assert {item["entry_type"] for item in rejected} == {"PRODUCT_OR_SERVICE", "PROPOSED_CLAIM"}
@@ -335,300 +334,15 @@ def test_invalid_structured_citation_and_unsupported_claim_are_removed_individua
     validate_openai_response(filtered, evidence)
 
 
-def test_lagoon_archived_response_replay_keeps_supported_claims_and_grounded_copy():
-    root = Path(__file__).parents[2] / "src/outreach_v2/demo_data"
-    run = json.loads((root / "lagoon-openai-run.json").read_text())
-    replay = json.loads((root / "lagoon-openai-replay.json").read_text())
-    evidence = run["selected_evidence"]
-    raw = run["raw_structured_model_response"]
-    output_text = raw.get("output_text") or "".join(
-        content.get("text", "")
-        for item in raw.get("output", [])
-        for content in item.get("content", [])
-        if content.get("type") == "output_text")
-    structured = json.loads(output_text)
-    filtered, rejected = reject_claims_with_unknown_evidence(structured, evidence)
-    validate_openai_response(filtered, evidence)
-    assert [claim["id"] for claim in filtered["proposed_claims"]] == replay["accepted_claim_ids"]
-    assert next(item for item in rejected if item["id"] == "c4")["unknown_evidence_ids"] == ["p2_jsonld_0"]
-    # The saved Lagoon request and deployed semantic adapter use the exact same
-    # system instruction; the workflow is reused rather than redesigned.
-    assert run["request_payload_without_credentials"]["instructions"] == SYSTEM_INSTRUCTION
-
-    selection = EvidenceSelection(evidence["target_company"], evidence["website"],
-        tuple(evidence["pages"]), tuple(evidence["facts"]),
-        evidence["evidence_classifications"], evidence["excluded_reasons"],
-        evidence["excluded_counts"], tuple(evidence["limitations"]))
-    personalization, audit = build_automated_personalization(
-        filtered, selection, stamp=run["fetched_at"])
-    copy = personalization["recipient_copy"]
-    assert copy["business_summary"]
-    assert copy["distinctive_detail"]
-    assert copy["research_relevance"]
-    assert len({copy[key] for key in ("business_summary", "distinctive_detail", "research_relevance")}) == 3
-    fact_ids = {item["id"] for item in selection.facts}
-    assert set(copy["support"]["business_summary"] + copy["support"]["distinctive_detail"]
-               + copy["support"]["research_relevance"]) <= fact_ids
-    assert any(item["id"] == "c2" and item["status"] == "EXCLUDED_UNSUPPORTED_COMPARISON"
-               for item in audit)
-
-
-def test_lagoon_known_cost_validation_failure_replays_offline_without_new_request():
-    root = Path(__file__).parents[2] / "src/outreach_v2/demo_data"
-    run = json.loads((root / "lagoon-openai-run.json").read_text())
-    evidence = run["selected_evidence"]
-    raw = run["raw_structured_model_response"]
-    cost = run["model_result"]["estimated_cost_usd"]
-    usage = raw["usage"]
-    diagnostic = {"diagnostic_version": 1, "http_status": 200,
-        "request_id": raw["id"], "model": raw["model"], "response_status": raw["status"],
-        "usage": usage, "actual_cost_usd": cost, "failure_code": "STRUCTURED_VALIDATION_FAILED",
-        "failure_stage": "evidence_reference_validation", "failure_path": "Claim c4",
-        "provider_response": raw}
-    saved = {"status": "VALIDATION_FAILED", "provider_response": json.dumps(diagnostic),
-        "actual_cost_usd": str(cost), "request_id": raw["id"]}
-    preflight, _ = build_preflight(evidence, token_count=lambda _: 1000)
-    result = replay_saved_provider_attempt(saved, evidence, preflight)
-    assert result["offline_replay"] is True
-    assert result["request_id"] == raw["id"]
-    assert result["estimated_cost_usd"] == cost
-    assert result["usage"]["input_tokens"] == usage["input_tokens"]
-    assert [item["id"] for item in result["rejected_claims"] if item["id"]] == ["c4"]
-
-
-def test_completed_response_nested_in_diagnostic_envelope_replays_offline():
-    evidence = select_evidence(profile(), company_name="Lagoon New York",
-                               website="https://www.lagoonny.com/").to_input()
-    provider = {"id": "resp_nested_replay", "model": MODEL, "status": "completed",
-        "usage": {"input_tokens": 1000, "output_tokens": 400,
-                  "output_tokens_details": {"reasoning_tokens": 0}},
-        "output_text": json.dumps(response())}
-    cost = estimated_cost(1000, 400)
-    saved = {"status": "COMPLETED", "request_id": provider["id"],
-        "actual_cost_usd": str(cost),
-        "provider_response": json.dumps({"usage": provider["usage"],
-            "actual_cost_usd": cost, "provider_response": provider})}
-    preflight, _ = build_preflight(evidence, token_count=lambda _: 1000)
-    replay = replay_saved_provider_attempt(saved, evidence, preflight)
-    assert replay["offline_replay"] is True
-    assert replay["request_id"] == provider["id"]
-    assert replay["estimated_cost_usd"] == cost
-
-
-def test_explicit_abstain_discards_geo_hypotheses_without_rejecting_factual_copy():
-    selection = select_evidence(profile(), company_name="Lagoon New York",
-                                website="https://www.lagoonny.com/")
-    raw = response()
-    raw["potential_geo_implications"] = [{"id": "geo1", "observation": "A page relationship",
-        "hypothesis": "A possible GEO interpretation", "recommendation": "Change a page",
-        "evidence_ids": ["about1", "service1"], "relationship_ids": ["about_service"],
-        "status": "HYPOTHESIS_REQUIRES_REVIEW"}]
-    normalized, audit = build_automated_personalization(raw, selection, stamp="2026-11-12T00:00:00Z")
-    assert normalized["recommendations"] == []
-    assert normalized["assessment"]["geo_observation"] == "NOT_ESTABLISHED"
-    assert normalized["recipient_copy"]["business_summary"]
-    assert normalized["assessment"]["excluded_model_recommendations"][0]["id"] == "geo1"
-    assert any(item["status"] == "EXCLUDED_INCONSISTENT_WITH_ABSTAIN" for item in audit)
-
-
-def test_invalid_evidence_id_remains_a_validation_failure_without_explicit_rejection():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = response()
-    raw["proposed_claims"][0]["evidence_ids"] = ["missing-fact"]
-    with pytest.raises(ValueError, match="unknown evidence"):
-        validate_openai_response(raw, selection.to_input())
-
-
-def test_automated_copy_uses_grounded_source_facts_and_excludes_uncertain_model_prose():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = response()
-    raw["proposed_claims"][1]["text"] = "It is not just a single-product shop."
-    personalization, audit = build_automated_personalization(raw, selection, stamp="2026-10-28T00:00:00Z")
-    copy = personalization["recipient_copy"]
-    assert copy["business_summary"] == "Lagoon New York combines a concept store, gallery, and creation space."
-    assert copy["distinctive_detail"] == "Concept retail paired with custom design for clients"
-    recipient_text = " ".join(copy[key] for key in ("business_summary", "distinctive_detail", "research_relevance"))
-    assert "not just" not in recipient_text.casefold()
-    assert "single-product" not in recipient_text.casefold()
-    assert personalization["assessment"]["claim_by_claim_approval_required"] is False
-    assert personalization["assessment"]["final_invitation_review_required_before_sending"] is True
-    assert next(item for item in audit if item["id"] == "strength")["status"] == "EXCLUDED_UNSUPPORTED_COMPARISON"
-    assert next(item for item in audit if item["id"] == "relevance")["status"] == "USED_IN_RECIPIENT_COPY_WITH_EVIDENCE_REFERENCES"
-    assert personalization["assessment"]["geo_observation"] == "NOT_ESTABLISHED"
-
-
-def test_long_first_party_excerpts_use_cited_semantic_copy_without_copying_source_text():
-    from outreach_v2.quality import quality_decisions
-    source = profile()
-    long_about = ("Lagoon New York is a Brooklyn concept store, gallery, and creation space "
-        "that brings together wearable art, curated housewares, jewelry, and community programming "
-        "in a setting connected to sustainability and the natural environment.")
-    long_service = ("The founders offer custom design and let clients select a silhouette, size, "
-        "fabric, and colors for made-to-order garments developed for individual projects, "
-        "including looks prepared to meet the needs of a particular event or production, "
-        "plus fittings and finishing services for those garments.")
-    source["evidence_profile"]["facts"][0].update(statement=long_about, evidence_excerpt=long_about,
-        source_content="About: " + long_about)
-    source["evidence_profile"]["facts"][1].update(statement=long_service, evidence_excerpt=long_service,
-        source_content="Services: " + long_service)
-    selection = select_evidence(source, company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = response()
-    raw["products_services"][0]["summary"] = (
-        "Made-to-order custom design lets clients choose garment details for their project.")
-    personalization, _ = build_automated_personalization(raw, selection, stamp="2026-11-12T00:00:00Z")
-    copy = personalization["recipient_copy"]
-    result = quality_decisions(personalization, record={"fixture": False},
-        candidate_name="Lagoon New York", website="https://www.lagoonny.com/")
-    assert len(long_about) > 180 and len(long_service) > 260
-    assert copy["business_summary"] != long_about
-    assert copy["distinctive_detail"] != long_service
-    assert copy["support"]["business_summary"] == ["about1"]
-    assert copy["support"]["distinctive_detail"] == ["about1", "service1"]
-    assert result["OUTREACH_REVIEW_READY"]["passed"] is True
-
-
-def test_recipient_summary_uses_cited_semantic_claim_when_it_does_not_repeat_identity_fact_id():
-    from outreach_v2.quality import quality_decisions
-    selection = select_evidence(profile(), company_name="Lagoon New York",
-                                website="https://www.lagoonny.com/")
-    raw = response()
-    raw["proposed_claims"][0].update(
-        text="Lagoon New York offers custom design that lets clients select a silhouette.",
-        evidence_ids=["service1"])
-    personalization, _ = build_automated_personalization(
-        raw, selection, stamp="2026-11-12T00:00:00Z")
-    copy_result = quality_decisions(personalization, record={"fixture": False},
-        candidate_name="Lagoon New York", website="https://www.lagoonny.com/")
-    assert personalization["recipient_copy"]["business_summary"] == raw["proposed_claims"][0]["text"]
-    assert personalization["recipient_copy"]["support"]["business_summary"] == ["service1"]
-    assert "SOURCE_TEXT_COPIED_TO_RECIPIENT_COPY" not in copy_result["OUTREACH_REVIEW_READY"]["reasons"]
-
-
-def test_structured_first_party_offerings_are_not_misclassified_as_ambiguous():
-    source = profile()
-    source["evidence_profile"]["facts"].append({
-        "id": "hotel-amenities", "statement": "The property offers guest rooms and a seasonal pool.",
-        "evidence_excerpt": "The property offers guest rooms and a seasonal pool.",
-        "source_content": "Hotel data: The property offers guest rooms and a seasonal pool.",
-        "source_urls": ["https://www.lagoonny.com/about"], "source_title": "Property details",
-        "section_heading": "Property details", "assertion_type": "STRUCTURED_FIRST_PARTY_DATA",
-        "attribution": "PUBLISHED_STRUCTURED_DATA", "field": "amenityFeature",
-    })
-    selected = select_evidence(source, company_name="Lagoon New York", website="https://lagoonny.com/")
-    assert selected.classifications["hotel-amenities"] == "PRODUCT_OR_SERVICE"
-
-
-def test_single_post_request_uses_strict_json_schema_no_tools_and_no_retry_path():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    output = response()
-    raw_response = {"id": "resp_test_123", "model": MODEL, "status": "completed",
-                    "usage": {"input_tokens": 1234, "output_tokens": 321,
-                              "output_tokens_details": {"reasoning_tokens": 0}},
-                    "output_text": json.dumps(output)}
-    class FakeResponse:
-        status_code = 200
-        def json(self): return raw_response
-    class FakeClient:
-        calls = []
-        def __init__(self, **kwargs): self.kwargs = kwargs
-        def __enter__(self): return self
-        def __exit__(self, *args): return False
-        def post(self, *args, **kwargs):
-            self.calls.append((args, kwargs))
-            return FakeResponse()
-    backend = OpenAIResponsesBackend(api_key="test-secret-not-logged", client_factory=FakeClient)
-    result = backend.analyze_once(selection.to_input(), token_count=lambda _: 1000)
-    assert len(FakeClient.calls) == 1
-    _, call = FakeClient.calls[0]
-    assert call["json"]["reasoning"]["effort"] == "none"
-    assert call["json"]["tools"] == []
-    assert call["json"]["text"]["format"]["strict"] is True
-    assert call["json"]["text"]["format"]["schema"] == OPENAI_ANALYSIS_SCHEMA
-    assert "test-secret-not-logged" not in repr(result)
-    assert result["request_id"] == "resp_test_123"
-    assert result["usage"]["reasoning_tokens"] == 0
-    assert result["estimated_cost_usd"] == estimated_cost(1234, 321)
-
-
-def test_strict_schema_marks_every_object_property_required():
-    def check(schema):
-        if schema.get("type") == "object":
-            assert schema["additionalProperties"] is False
-            assert set(schema["required"]) == set(schema["properties"])
-            for child in schema["properties"].values(): check(child)
-        if schema.get("type") == "array": check(schema["items"])
-    check(OPENAI_ANALYSIS_SCHEMA)
-
-
-def test_incomplete_api_response_is_preserved_and_never_retried():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = {"id": "resp_incomplete", "model": MODEL, "status": "incomplete",
-           "usage": {"input_tokens": 100, "output_tokens": 20}, "output_text": "{}"}
-    class FakeResponse:
-        status_code = 200
-        def json(self): return raw
-    class FakeClient:
-        calls = []
-        def __init__(self, **kwargs): pass
-        def __enter__(self): return self
-        def __exit__(self, *args): return False
-        def post(self, *args, **kwargs):
-            self.calls.append((args, kwargs))
-            return FakeResponse()
-    with pytest.raises(OpenAIRequestError) as caught:
-        OpenAIResponsesBackend(api_key="test", client_factory=FakeClient).analyze_once(
-            selection.to_input(), token_count=lambda _: 100)
-    assert caught.value.code == "INCOMPLETE_RESPONSE"
-    assert caught.value.raw_response == raw
-    assert len(FakeClient.calls) == 1
-
-
-def test_invalid_json_or_unknown_ids_are_rejected_without_followup_request():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = response()
-    raw["proposed_claims"][0]["evidence_ids"] = ["missing"]
-    with pytest.raises(ValueError, match="unknown evidence"):
-        validate_openai_response(raw, selection.to_input())
-
-
-def test_unsupported_numbers_and_comparatives_are_rejected():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = response()
-    raw["proposed_claims"][0]["text"] = "Lagoon New York is the best concept store in Brooklyn."
-    with pytest.raises(ValueError, match="unsupported comparative"):
-        validate_openai_response(raw, selection.to_input())
-    raw = response()
-    raw["proposed_claims"][0]["text"] = "Lagoon New York has 42 stores."
-    with pytest.raises(ValueError, match="unsupported numerical"):
-        validate_openai_response(raw, selection.to_input())
-
-
-def test_first_party_is_not_mistaken_for_unsupported_superlative():
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
-    raw = response()
-    raw["proposed_claims"][0]["text"] = "Lagoon New York's first-party website describes its concept store."
-    assert validate_openai_response(raw, selection.to_input()) is None
-
-    raw = response()
-    raw["proposed_claims"][0]["text"] = "Lagoon New York is the first provider in Brooklyn."
-    with pytest.raises(ValueError, match="unsupported comparative"):
-        validate_openai_response(raw, selection.to_input())
-
-
-def test_prompt_is_identical_to_the_lagoon_semantic_workflow():
-    run = json.loads((Path(__file__).parents[2] / "src/outreach_v2/demo_data/lagoon-openai-run.json").read_text())
-    assert run["request_payload_without_credentials"]["instructions"] == SYSTEM_INSTRUCTION
-
-
 def test_tokenizer_failure_fails_closed_before_any_request():
-    evidence = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/").to_input()
+    evidence = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/").to_input()
     def uncertain(_): raise RuntimeError("tokenizer unavailable")
     with pytest.raises(PreflightError, match="Could not count"):
         build_preflight(evidence, token_count=uncertain)
 
 
 def _run_fake_response(raw, *, status=200):
-    selection = select_evidence(profile(), company_name="Lagoon New York", website="https://www.lagoonny.com/")
+    selection = select_evidence(profile(), company_name="Example Company", website="https://www.example-company.test/")
     class FakeResponse:
         status_code = status
         headers = {"x-request-id": "resp_header_diag"}

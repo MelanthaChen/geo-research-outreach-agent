@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 import pytest
-from sqlalchemy import select,func
+from sqlalchemy import select,func,event
 from outreach_v2.db import Database,candidates,contacts,invitations,batches,jobs,submissions,deliveries,reports,report_reviews,sessions,worker_runs,now,sources,source_rows,source_memberships,email_templates,personalization_attempts,events
 from outreach_v2.service import list_candidates,preview_generation, batch_by_request_key
 from outreach_v2.consent import process
@@ -21,7 +21,18 @@ def db(tmp_path):
     os.environ.setdefault('OUTREACH_RESEARCHER_NAME','Yuxuan Chen')
     os.environ.setdefault('OUTREACH_UNIVERSITY_AFFILIATION','Northeastern University')
     os.environ.setdefault('OUTREACH_REPLY_TO','chen.yuxuan9@northeastern.edu')
-    result=Database('sqlite:///'+str(tmp_path/'test.db'));result.initialize();return result
+    result=Database('sqlite:///'+str(tmp_path/'test.db'))
+    def register_sqlite_functions(connection, _):
+        def split_part(value, delimiter, field):
+            if value is None or delimiter is None or field is None:
+                return None
+            parts=str(value).split(str(delimiter)); index=int(field)
+            if index == 0:return ''
+            if index < 0:index=len(parts)+index+1
+            return parts[index-1] if 1 <= index <= len(parts) else ''
+        connection.create_function('split_part',3,split_part)
+    event.listen(result.engine,'connect',register_sqlite_functions)
+    result.initialize();return result
 
 def candidate(db,ident='a',email='yuxuan.chen.1031@outlook.com',website='https://geo-ai-resume.vercel.app',name='GeoAIResume',suppressed=False,personalization=True,fixture=False):
     source_excerpt='GeoAIResume offers online tools that help job seekers build and organize professional resumes for their applications.'

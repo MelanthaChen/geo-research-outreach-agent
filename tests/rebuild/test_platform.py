@@ -5886,8 +5886,7 @@ def test_sending_group_export_and_confirmation_are_scoped_and_idempotent(db, mon
         current_rows = c.execute(select(invitations.c.id, invitations.c.reference).where(
             invitations.c.batch_id == batch['id'])).all()
     assert {(row.id, row.reference) for row in current_rows} == {(row.id, row.reference) for row in prior_rows}
-    excel = client.get(f"/api/batches/{batch['id']}/sending-groups/{group_number}/download")
-    assert excel.status_code == 200 and 'spreadsheetml' in excel.headers['content-type']
+    assert client.get(f"/api/batches/{batch['id']}/sending-groups/{group_number}/download").status_code == 404
     with db.transaction() as c:
         assert c.scalar(select(func.count()).select_from(invitations).where(
             invitations.c.batch_id == batch['id'], invitations.c.send_status == 'DRAFT_GENERATED')) == 2
@@ -5907,3 +5906,68 @@ def test_sending_group_export_and_confirmation_are_scoped_and_idempotent(db, mon
         assert c.scalar(select(func.count()).select_from(events).where(
             events.c.event == 'INVITATION_MANUALLY_MARKED_SENT',
             events.c.entity_id.in_(select(invitations.c.id).where(invitations.c.batch_id == batch['id'])))) == 2
+
+
+def test_split_workbook_groups_allow_partial_confirmation_and_keep_original_zip(db, monkeypatch):
+    from openpyxl import load_workbook
+    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS', 'chen.yuxuan9@northeastern.edu')
+    ids=['split-group-a','split-group-b','split-group-c']
+    for ident in ids:
+        candidate(db,ident,email=f'{ident}@split-groups.org',website='https://split-groups.org',name=ident,fixture=False)
+    selection={'ids':ids}
+    preview=preview_generation(db,selection)
+    batch=generate(db,{**selection,'recipients_per_file':2,'preview_sha256':preview['preview_sha256']},
+        'split-groups-request-key')
+    client,headers=_invitation_api_client(db,monkeypatch)
+    review=client.get(f"/api/batches/{batch['id']}/review").json()
+    assert client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json={
+        'package_sha256':review['package_sha256'],'confirm_reviewed':True}).status_code==200
+    original=client.get(f"/api/batches/{batch['id']}/download")
+    assert original.status_code==200
+    with zipfile.ZipFile(io.BytesIO(original.content)) as archive:
+        assert {'Invitation_Template.docx','Part_01.xlsx','Part_02.xlsx'}<=set(archive.namelist())
+        part_ids={}
+        for name in ('Part_01.xlsx','Part_02.xlsx'):
+            sheet=load_workbook(io.BytesIO(archive.read(name)),read_only=True).active
+            part_ids[name]={row[0] for row in sheet.iter_rows(min_row=2,values_only=True)}
+    assert sum(map(len,part_ids.values()))==3 and len(set.union(*part_ids.values()))==3
+    with db.transaction() as c:
+        group_one=c.execute(select(invitations.c.id).where(
+            invitations.c.batch_id==batch['id'],invitations.c.sending_group==1).order_by(invitations.c.id)).scalars().all()
+        group_two=c.execute(select(invitations.c.id).where(
+            invitations.c.batch_id==batch['id'],invitations.c.sending_group==2)).scalars().all()
+    assert len(group_one)==2 and len(group_two)==1
+    assert part_ids['Part_01.xlsx']==set(group_one) and part_ids['Part_02.xlsx']==set(group_two)
+    groups=client.get(f"/api/batches/{batch['id']}/sending-groups").json()
+    assert [(g['recipient_count'],g['sent_count'],g['remaining_count']) for g in groups['groups']]==[(2,0,2),(1,0,1)]
+
+    partial=client.post(f"/api/batches/{batch['id']}/mark-sent",headers=headers,json={
+        'sending_group':1,'invitation_ids':[group_one[0]],'confirm_sent':True})
+    assert partial.status_code==200 and partial.json()['selected_count']==1
+    assert partial.json()['invitation_counts']['INVITATION_MANUALLY_SENT']==1
+    cross_group=client.post(f"/api/batches/{batch['id']}/mark-sent",headers=headers,json={
+        'sending_group':1,'invitation_ids':group_two,'confirm_sent':True})
+    assert cross_group.status_code==422 and 'belong to the selected sending group' in cross_group.json()['error']
+    repeated=client.post(f"/api/batches/{batch['id']}/mark-sent",headers=headers,json={
+        'sending_group':1,'invitation_ids':[group_one[0]],'confirm_sent':True})
+    assert repeated.status_code==200 and repeated.json()['selected_count']==0
+    assert repeated.json()['idempotent_replay'] is True
+    finish_group=client.post(f"/api/batches/{batch['id']}/mark-sent",headers=headers,json={
+        'sending_group':1,'confirm_sent':True})
+    assert finish_group.status_code==200 and finish_group.json()['sent_count']==2
+    finish_batch=client.post(f"/api/batches/{batch['id']}/mark-sent",headers=headers,json={
+        'sending_group':2,'confirm_sent':True})
+    assert finish_batch.status_code==200 and finish_batch.json()['status']=='INVITATION_MANUALLY_SENT'
+    final_groups=client.get(f"/api/batches/{batch['id']}/sending-groups").json()
+    assert final_groups['sent_count']==3 and final_groups['remaining_count']==0
+    parent=next(row for row in client.get('/api/batches?page=1&page_size=100').json()['rows'] if row['id']==batch['id'])
+    assert parent['send_status']=='INVITATION_MANUALLY_SENT'
+    assert parent['invitation_counts']['INVITATION_MANUALLY_SENT']==3 and parent['unsent_count']==0
+    with db.transaction() as c:
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==batch['id'],invitations.c.send_status=='MANUALLY_CONFIRMED_SENT'))==3
+    repeated_zip=client.get(f"/api/batches/{batch['id']}/download")
+    assert repeated_zip.status_code==200 and repeated_zip.content==original.content
+    with zipfile.ZipFile(io.BytesIO(repeated_zip.content)) as archive:
+        assert {'Part_01.xlsx','Part_02.xlsx'}<=set(archive.namelist())
+        assert len(json.loads(archive.read('manifest.json'))['invitations'])==3

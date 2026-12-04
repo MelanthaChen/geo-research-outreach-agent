@@ -17,8 +17,7 @@ from .package import build_package
 from .template import BULK_SUBJECT, render
 from outreach_agent.google_forms_integration import prefilled_form_url
 
-MAX_ITEMS = 3_055
-DEFAULT_CHUNK_SIZE = 25
+DEFAULT_CHUNK_SIZE = 250
 MAX_BATCH_ATTEMPTS = 8
 HEARTBEAT_STALE_AFTER = timedelta(minutes=2)
 WORKER_LEASE = timedelta(minutes=3)
@@ -33,7 +32,7 @@ def worker_limits():
         size=int(os.environ.get('OUTREACH_INVITATION_GENERATION_CHUNK_SIZE',str(DEFAULT_CHUNK_SIZE)))
     except (TypeError,ValueError) as exc:
         raise ValueError('Invitation generation worker limits must be integers') from exc
-    if not 1<=chunks<=4 or not 1<=size<=100:
+    if not 1<=chunks<=4 or not 1<=size<=1000:
         raise ValueError('Invitation generation worker limits exceed safe bounds')
     return chunks,size
 
@@ -50,7 +49,7 @@ def enqueue(db, selection, request_key):
     """Validate the reviewed preview and durably snapshot the eligible candidates."""
     if not isinstance(request_key, str) or not 16 <= len(request_key) <= 128:
         raise ValueError('A stable request key is required')
-    if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256'}:
+    if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256', 'recipients_per_file'}:
         raise ValueError('Invalid selection')
     if not selection.get('preview_sha256'):
         raise ValueError('Review the current recipient preview before generating a batch')
@@ -71,11 +70,13 @@ def enqueue(db, selection, request_key):
                     'idempotent_replay': True}
 
         context = {}
-        review = service._preview_in_transaction(c, selection, context=context)
+        review_selection={k:v for k,v in selection.items() if k!='recipients_per_file'}
+        review = service._preview_in_transaction(c, review_selection, context=context)
         if review['preview_sha256'] != selection['preview_sha256']:
             raise ValueError('Recipient eligibility changed after review; refresh the preview before generating')
-        if review['valid_recipient_count'] > MAX_ITEMS:
-            raise ValueError(f'One durable invitation batch is limited to {MAX_ITEMS} eligible recipients')
+        recipients_per_file=selection_core.get('recipients_per_file',250)
+        if type(recipients_per_file) is not int or not 1<=recipients_per_file<=10000:
+            raise ValueError('Recipients per Excel file must be an integer from 1 to 10000')
         eligible = context.get('eligible', [])
         if not eligible:
             raise ValueError('No eligible invitations: ' + dump(review['excluded']) + '; no invitations were created')
@@ -89,6 +90,7 @@ def enqueue(db, selection, request_key):
             'questionnaire': dict(questionnaire) if questionnaire else None,
             'template': dict(template) if template else None,
             'bulk_subject': BULK_SUBJECT,
+            'recipients_per_file': recipients_per_file,
             'selection': selection_core,
         }
         c.execute(batches.insert().values(id=batch_id, request_key=request_key, selection_hash=selection_hash,
@@ -156,8 +158,8 @@ def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
 
 
 def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
-    if type(chunk_size) is not int or not 1 <= chunk_size <= 100:
-        raise ValueError('Invitation generation chunk size must be between 1 and 100')
+    if type(chunk_size) is not int or not 1 <= chunk_size <= 1000:
+        raise ValueError('Invitation generation chunk size must be between 1 and 1000')
     token = uuid.uuid4().hex
     stamp = now()
     finalization=None
@@ -208,6 +210,7 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                     if (contact.get('email') or '').strip().casefold() == item['recipient'].strip().casefold()), None)
                 invitation = _invitation_row(c, row, item['recipient'], config, questionnaire, saved_contact)
                 invitation['batch_id'] = gen['batch_id']
+                invitation['sending_group'] = item['ordinal'] // snapshot.get('recipients_per_file',250) + 1
             except (ValueError, TypeError) as exc:
                 item_updates.append({'_item_id':item['id'],'_status':'FAILED',
                     '_invitation_id':None,'_error':str(exc)[:500]})
@@ -247,7 +250,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             return {'batch_id': gen['batch_id'], 'status': 'PROCESSING',
                     'completed_items': gen['completed_items'] + len(pending), 'total_items': gen['total_items']}
         invitations_for_package = [dict(r) for r in c.execute(select(invitations).where(
-            invitations.c.batch_id == gen['batch_id']).order_by(invitations.c.company_name)).mappings()]
+            invitations.c.batch_id == gen['batch_id']).order_by(invitations.c.sending_group,
+                invitations.c.company_name,invitations.c.id)).mappings()]
         excluded = parse(gen['excluded_snapshot'])
         for item in c.execute(select(invitation_generation_items).where(
                 invitation_generation_items.c.batch_id == gen['batch_id'],
@@ -278,7 +282,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                     lease_until=(datetime.now(timezone.utc)+WORKER_LEASE).isoformat())).rowcount
             if changed!=1:raise RuntimeError('Invitation package finalization lease was lost')
 
-    package=build_package(package_rows,excluded,bulk_subject,progress_callback=package_heartbeat)
+    package=build_package(package_rows,excluded,bulk_subject,
+        recipients_per_file=snapshot.get('recipients_per_file',250),progress_callback=package_heartbeat)
     digest=hashlib.sha256(package).hexdigest()
     final_status='COMPLETED_WITH_EXCLUSIONS' if has_exclusions else 'COMPLETED'
     with db.transaction(serialized=True) as c:

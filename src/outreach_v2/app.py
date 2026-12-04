@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import FileResponse,JSONResponse,Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select,func,exists
+from sqlalchemy import select,func,exists,bindparam
 from starlette.concurrency import run_in_threadpool
 from .db import (Database,batches,invitations,jobs,reports,deliveries,worker_runs,events,now,
     admin_users,admin_invites,email_templates,questionnaires,report_reviews,invitation_corrections,
@@ -775,11 +775,12 @@ def create_app(database=None):
     async def mark_invitations_sent(ident:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
         body=await request.json()
-        if not isinstance(body,dict) or set(body)-{'invitation_ids','whole_batch','confirm_sent','note','request_id'}:
+        if not isinstance(body,dict) or set(body)-{'invitation_ids','whole_batch','confirm_sent','note','request_id','sending_group'}:
             raise ValueError('Invalid manual sent confirmation payload')
-        ids=body.get('invitation_ids');whole_batch=body.get('whole_batch') is True;note=str(body.get('note') or '').strip()
-        if body.get('confirm_sent') is not True or (whole_batch and ids is not None) or (not whole_batch and (not isinstance(ids,list) or not ids or len(ids)!=len(set(ids)))):
-            raise ValueError('Explicitly confirm either the whole batch or a unique selected invitation subset')
+        ids=body.get('invitation_ids');whole_batch=body.get('whole_batch') is True;group_mode=body.get('sending_group') is not None;note=str(body.get('note') or '').strip()
+        if (body.get('confirm_sent') is not True or sum((whole_batch,group_mode,isinstance(ids,list)))!=1
+                or (isinstance(ids,list) and (not ids or len(ids)!=len(set(ids))))):
+            raise ValueError('Explicitly confirm the whole batch, one sending group, or a unique selected invitation subset')
         with db.transaction(serialized=True) as c:
             batch=c.execute(select(batches).where(batches.c.id==ident)).mappings().first()
             if not batch:raise LookupError('Batch not found')
@@ -793,15 +794,44 @@ def create_app(database=None):
                     invitations.c.batch_id==ident,service.invitation_state_expression().in_(eligible_states))
                     .order_by(invitations.c.id)).all()
                 ids=[row.id for row in rows]
+            elif body.get('sending_group') is not None:
+                group=body.get('sending_group')
+                if type(group) is not int or group<1:raise ValueError('Sending group number must be positive')
+                group_ids=c.execute(select(invitations.c.id).where(invitations.c.batch_id==ident,
+                    invitations.c.sending_group==group)).scalars().all()
+                ids=body.get('invitation_ids') if isinstance(body.get('invitation_ids'),list) else group_ids
+                if any(value not in group_ids for value in ids):raise ValueError('Selected invitations must belong to the selected sending group')
+                rows=c.execute(select(invitations.c.id,invitations.c.send_status,
+                    service.invitation_state_expression().label('lifecycle_status')).select_from(
+                    invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(
+                    invitations.c.batch_id==ident,invitations.c.id.in_(ids))).all()
             else:
                 rows=c.execute(select(invitations.c.id,invitations.c.send_status,
                     service.invitation_state_expression().label('lifecycle_status')).select_from(
                     invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(
                     invitations.c.batch_id==ident,invitations.c.id.in_(ids))).all()
             if len(rows)!=len(ids):raise ValueError('Every selected invitation must belong to this batch')
+            if not rows and (group_mode or whole_batch):
+                total=c.scalar(select(func.count()).select_from(invitations).where(invitations.c.batch_id==ident)) or 0
+                confirmed=c.scalar(select(func.count()).select_from(invitations.join(batches,
+                    invitations.c.batch_id==batches.c.id)).where(invitations.c.batch_id==ident,
+                    service.invitation_state_expression().in_(('INVITATION_MANUALLY_SENT','INVITATION_PROVIDER_SENT')))) or 0
+                return {'status':'INVITATION_MANUALLY_SENT' if confirmed==total else 'PARTIALLY_SENT',
+                    'send_status':'INVITATION_MANUALLY_SENT' if confirmed==total else 'PARTIALLY_SENT',
+                    'status_label':'Already confirmed','selected_count':0,'sent_count':confirmed,
+                    'total_count':total,'verified_delivery':False,
+                    'actor':request.state.session['email'],'recorded_at':now(),'idempotent_replay':True}
             if not rows:raise ValueError('No unconfirmed invitations are available to mark as sent')
-            if any(row.lifecycle_status not in {'INVITATION_DRAFT','INVITATION_PENDING_REVIEW','INVITATION_EXPORTED'} for row in rows):
+            active_states={'INVITATION_DRAFT','INVITATION_PENDING_REVIEW','INVITATION_EXPORTED'}
+            sent_states={'INVITATION_MANUALLY_SENT','INVITATION_PROVIDER_SENT'}
+            if any(row.lifecycle_status not in active_states|sent_states for row in rows):
                 raise ValueError('A selected invitation is already sent or discarded; only active unsent invitations may be marked')
+            rows=[row for row in rows if row.lifecycle_status in active_states]
+            if not rows:
+                return {'status':'PARTIALLY_SENT','send_status':'PARTIALLY_SENT','status_label':'Already confirmed',
+                    'selected_count':0,'sent_count':len(ids),'total_count':len(ids),'verified_delivery':False,
+                    'actor':request.state.session['email'],'recorded_at':now(),'idempotent_replay':True}
+            ids=[row.id for row in rows]
             selected_senders=c.execute(select(invitations.c.sender_email).where(
                 invitations.c.batch_id==ident,invitations.c.id.in_(ids))).scalars().all()
             verified=_verified_invitation_senders()
@@ -820,7 +850,7 @@ def create_app(database=None):
             provider_sent=c.scalar(select(func.count()).select_from(invitations.join(batches,invitations.c.batch_id==batches.c.id)).where(invitations.c.batch_id==ident,
                 service.invitation_state_expression()=='INVITATION_PROVIDER_SENT')) or 0
             confirmed_sent=manually_sent+provider_sent
-            c.execute(batches.update().where(batches.c.id==ident).values(send_status='OPERATOR_REPORTED' if manually_sent==total else 'PARTIALLY_SENT',
+            c.execute(batches.update().where(batches.c.id==ident).values(send_status='OPERATOR_REPORTED' if confirmed_sent==total else 'PARTIALLY_SENT',
                 send_evidence=note or 'Selected invitation(s) manually confirmed sent',send_recorded_at=stamp))
             c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_BATCH_PARTIALLY_SENT' if confirmed_sent<total else 'INVITATION_BATCH_MANUALLY_CONFIRMED_SENT',
                 detail=dump({'actor':actor,'timestamp':stamp,'selected_invitation_ids':ids,'sent_count':confirmed_sent,'total_count':total,'note':note or None,'whole_batch_confirmation':whole_batch}),created_at=stamp))
@@ -828,6 +858,62 @@ def create_app(database=None):
         return {'status':state,'send_status':state,'status_label':('Partially Sent' if confirmed_sent<total else 'Sent (Manually Confirmed)'),
             'selected_count':len(ids),'sent_count':confirmed_sent,'total_count':total,'verified_delivery':False,
             'actor':actor,'recorded_at':stamp}
+
+    @app.get('/api/batches/{ident}/sending-groups')
+    def invitation_sending_groups(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN','APPROVER','OPERATOR')
+        with db.transaction(serialized=True) as c:
+            batch=c.execute(select(batches.c.id,batches.c.pilot_review_status,batches.c.discarded_at).where(
+                batches.c.id==ident)).mappings().first()
+            if not batch:raise LookupError('Batch not found')
+            rows=c.execute(select(invitations.c.id,invitations.c.send_status,invitations.c.generated_at,
+                invitations.c.sending_group,service.invitation_state_expression().label('state')).select_from(
+                invitations.join(batches,batches.c.id==invitations.c.batch_id)).where(invitations.c.batch_id==ident)
+                .order_by(invitations.c.generated_at,invitations.c.id)).mappings().all()
+            missing=[r for r in rows if r['sending_group'] is None]
+            if missing:
+                assignments=[{'_id':r['id'],'_group':i//250+1} for i,r in enumerate(rows)]
+                c.execute(invitations.update().where(invitations.c.id==bindparam('_id'),
+                    invitations.c.sending_group.is_(None)).values(
+                    sending_group=bindparam('_group')),assignments)
+                rows=[dict(r)|{'sending_group':i//250+1} for i,r in enumerate(rows)]
+            groups={}
+            for row in rows:
+                g=groups.setdefault(row['sending_group'],{'group_number':row['sending_group'],'recipient_count':0,'sent_count':0})
+                g['recipient_count']+=1
+                if row['state'] in {'INVITATION_MANUALLY_SENT','INVITATION_PROVIDER_SENT'}:g['sent_count']+=1
+            result=[]
+            for group in sorted(groups.values(),key=lambda x:x['group_number']):
+                group['remaining_count']=group['recipient_count']-group['sent_count']
+                group['download_url']=f"/api/batches/{ident}/sending-groups/{group['group_number']}/download"
+                group['mark_sent_available']=batch['pilot_review_status']=='APPROVED' and not batch['discarded_at'] and group['remaining_count']>0
+                result.append(group)
+            return {'batch_id':ident,'groups':result,'recipient_count':len(rows),
+                'sent_count':sum(g['sent_count'] for g in result),
+                'remaining_count':sum(g['remaining_count'] for g in result)}
+
+    @app.get('/api/batches/{ident}/sending-groups/{group_number}/download')
+    def download_sending_group(ident:str,group_number:int,request:Request):
+        auth.require_role(request.state.session,'ADMIN','APPROVER','OPERATOR')
+        import zipfile
+        with db.transaction() as c:
+            batch=c.execute(select(batches).where(batches.c.id==ident)).mappings().first()
+            if not batch:raise LookupError('Batch not found')
+            if batch['pilot_review_status']!='APPROVED' or batch['discarded_at']:
+                raise PermissionError('An approved active batch is required to export a sending group')
+            rows=[dict(r) for r in c.execute(select(invitations).select_from(invitations.join(batches,
+                batches.c.id==invitations.c.batch_id)).where(
+                invitations.c.batch_id==ident,invitations.c.sending_group==group_number,
+                service.invitation_state_expression().in_(('INVITATION_DRAFT','INVITATION_PENDING_REVIEW',
+                    'INVITATION_EXPORTED'))).order_by(
+                    invitations.c.generated_at,invitations.c.id)).mappings()]
+            if not rows:raise LookupError('Sending group has no remaining unsent invitations')
+        from .package import build_package
+        payload=build_package(rows,[],batch['bulk_subject'] or '',recipients_per_file=len(rows))
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            excel=archive.read('Part_01.xlsx')
+        return Response(excel,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={'Content-Disposition':f'attachment; filename="Part_{group_number:02}.xlsx"'})
     @app.post('/api/batches/{ident}/discard')
     async def discard_batch(ident:str,request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')

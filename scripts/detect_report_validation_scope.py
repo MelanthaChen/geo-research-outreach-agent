@@ -43,6 +43,7 @@ def main() -> None:
     )
     invitation = any(
         any(token in path.lower() for token in ("invitation", "approve_batch", "generation", "generate", "batch"))
+        or path == "src/outreach_v2/template.py"
         or Path(path).name in {"pyproject.toml", "uv.lock", "setup.py"}
         for path in changed
     )

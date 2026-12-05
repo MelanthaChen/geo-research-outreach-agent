@@ -1806,6 +1806,59 @@ def test_fixed_professor_template_allows_email_only_sender_identity():
         sender='g.shan@northeastern.edu',sender_name='',reply_to='reply@northeastern.edu',
         researcher_name='Research team',university_affiliation='Northeastern University')
 
+def test_current_approved_invitation_template_validates_previews_and_generates(db,monkeypatch):
+    """Version 12's three placeholders work consistently without legacy personalization fields."""
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.template import validate_invitation_template
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-test-password'))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','researcher@northeastern.edu')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Yuxuan Chen')
+    body=('Hi there,\n\nWe invite {{company_name}} to consider the study.\n\n'
+        'Participation form: {{form_url}}\nInvitation reference: {{reference}}')
+    identity={'sender':'researcher@northeastern.edu','sender_name':'Yuxuan Chen',
+        'reply_to':'reply@northeastern.edu','researcher_name':'Yuxuan Chen',
+        'university_affiliation':'Northeastern University'}
+    validate_invitation_template(DEFAULT_INVITATION_SUBJECT,body,**identity)
+    for invalid in (body.replace('{{form_url}}',''),body.replace('{{reference}}','')):
+        with pytest.raises(ValueError,match='missing required personalization'):
+            validate_invitation_template(DEFAULT_INVITATION_SUBJECT,invalid,**identity)
+    with pytest.raises(ValueError,match='professor-approved subject'):
+        validate_invitation_template('Changed subject',body,**identity)
+
+    client=TestClient(create_app(db))
+    login=client.post('/api/auth/login',json={'email':'chen.yuxuan9@northeastern.edu',
+        'password':'local-only-test-password'})
+    headers={'X-CSRF-Token':login.json()['csrf']}
+    saved=client.post('/api/admin/email-templates',headers=headers,json={
+        'kind':'INVITATION','subject':DEFAULT_INVITATION_SUBJECT,'body':body,**identity})
+    assert saved.status_code==200,saved.text
+    template_id=saved.json()['id']
+    preview=client.post('/api/admin/email-templates/'+template_id+'/preview',headers=headers,json={
+        'subject':DEFAULT_INVITATION_SUBJECT,'body':body,'company_name':'Preview Company',**identity})
+    assert preview.status_code==200,preview.text
+    preview=preview.json()
+    assert preview['subject']==DEFAULT_INVITATION_SUBJECT
+    assert 'Hi there,' in preview['body'] and 'Preview Company' in preview['body']
+    assert 'entry.1505759718=PREVIEW-NOT-SENDABLE' in preview['questionnaire_url']
+    assert 'Invitation reference: PREVIEW-NOT-SENDABLE' in preview['body']
+    rejected_preview=client.post('/api/admin/email-templates/'+template_id+'/preview',headers=headers,json={
+        'subject':DEFAULT_INVITATION_SUBJECT,'body':body.replace('{{reference}}',''),**identity})
+    assert rejected_preview.status_code==422
+
+    candidate(db,ident='current-template-generation',email='owner@current-template.org',
+        website='https://current-template.org',name='Current Template Company')
+    batch=invite(db,['current-template-generation'],key='current-template-generation-key')
+    with db.transaction() as c:
+        invitation=c.execute(select(invitations).where(invitations.c.batch_id==batch['id'])).mappings().one()
+    assert invitation['subject']==DEFAULT_INVITATION_SUBJECT
+    assert 'Hi there,' in invitation['body']
+    assert 'Invitation reference: '+invitation['reference'] in invitation['body']
+    assert 'entry.1505759718='+invitation['reference'] in invitation['form_url']
+    assert 'recipient_name' not in invitation['body'] and 'participation_interest' not in invitation['body']
+
 def test_invitation_template_draft_preview_uses_canonical_renderer_without_persistence(db,monkeypatch):
     from argon2 import PasswordHasher
     from fastapi.testclient import TestClient

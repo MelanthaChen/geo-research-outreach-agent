@@ -37,7 +37,7 @@ jobs:
       - name: Validate Outreach frontend
         if: steps.changed.outputs.frontend == 'true'
         run: |
-          python -m pytest tests/rebuild/test_sidebar_cleanup.py -q
+          python -m pytest tests/rebuild/test_sidebar_cleanup.py tests/test_template_editor_permission_refresh.py -q
           node --check src/outreach_v2/static/app.js
 
       - name: Install Outreach regression dependencies

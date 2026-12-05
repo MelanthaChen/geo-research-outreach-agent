@@ -4,7 +4,7 @@ from collections import Counter
 import re
 from datetime import datetime,timedelta,timezone
 from urllib.parse import urlparse
-from sqlalchemy import select,func,and_,or_,exists,case,true,union_all,literal
+from sqlalchemy import select,func,and_,or_,exists,case,true,literal
 from .db import candidates,contacts,invitations,batches,jobs,submissions,reports,deliveries,suppressions,events,worker_runs,questionnaires,email_templates,now,invitation_generation_batches,invitation_generation_items,contact_eligibility_cache,contact_eligibility_dirty,contact_eligibility_state
 from .template import render,VERSION,BULK_SUBJECT,EMAIL,same_site
 from .migrate import dump,parse,sha,unpack
@@ -21,13 +21,19 @@ CONTACT_VERIFICATION_MAX_AGE=timedelta(days=180)
 GENERAL_RECIPIENT_MAILBOXES=('info','contact','general','office','hello','business','inquiries','inquiry','enquiries','enquiry')
 INVITATION_BLOCKED_LOCALPARTS=('press','media','pr','newsletter','subscribe','career','careers','recruit','jobs',
     'privacy','legal','abuse','reservation','reservations','booking','concierge','events','catering','wholesale',
-    'orders','support','helpdesk')
+    'orders','support','helpdesk','admin')
 INVITATION_EMAIL=re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
 def exact_email_in_evidence(email,evidence):
     email=(email or '').strip().casefold()
     if not EMAIL.fullmatch(email) or not isinstance(evidence,str):return False
     pattern=r'(?<![a-z0-9_.+-])'+re.escape(email)+r'(?![a-z0-9_-])(?!\.[a-z0-9-])'
     return re.search(pattern,evidence,re.I) is not None
+
+def _email_has_context(email, *texts, pattern):
+    address=re.escape((email or '').strip().casefold())
+    if not address:return False
+    nearby=rf'(?:{address}.{{0,150}}{pattern}|{pattern}.{{0,150}}{address})'
+    return any(isinstance(text,str) and re.search(nearby,text,re.I) for text in texts)
 
 def supported_general_business_purpose(purpose,email=None,*,evidence='',source_url=''):
     """Purpose check over the exact address's preserved first-party context.
@@ -69,8 +75,12 @@ def contact_is_authorized(row,contact,*,suppressed=False):
     if not same_official_business_site(row.get('website'),contact.get('source_url')):return False
     if not exact_email_in_evidence(email,contact.get('evidence')):return False
     local=email.partition('@')[0]
-    if re.match(r'^(?:'+ '|'.join(re.escape(part) for part in INVITATION_BLOCKED_LOCALPARTS) + r')(?:[._+-]|$)',local):return False
-    if re.search(r'(?i)(?:^|[/._-])(?:press|media|public[-_]?relations|newsletter|subscribe|careers?|recruit(?:ing|ment)?|employment|jobs?|privacy|legal|reservations?|booking|concierge|events?|catering|orders?|support|helpdesk)(?:[/._?&#=-]|$)',contact.get('source_url') or ''):return False
+    general=_email_has_context(email,contact.get('evidence'),contact.get('purpose'),pattern=GENERAL_CONTEXT_PATTERN)
+    restricted=_email_has_context(email,contact.get('evidence'),contact.get('purpose'),pattern=RESTRICTED_CONTEXT_PATTERN)
+    blocked_local=re.match(r'^(?:'+ '|'.join(re.escape(part) for part in INVITATION_BLOCKED_LOCALPARTS) + r')(?:[._+-]|$)',local)
+    blocked_path=re.search(r'(?i)(?:^|[/._-])(?:press|media|public[-_]?relations|newsletter|subscribe|careers?|recruit(?:ing|ment)?|employment|jobs?|privacy|legal|reservations?|booking|concierge|events?|catering|orders?|support|helpdesk)(?:[/._?&#=-]|$)',contact.get('source_url') or '')
+    if blocked_local and not general:return False
+    if (restricted or blocked_path) and not general:return False
     host=(email.rsplit('@',1)[-1]).casefold()
     if any(host==placeholder or host.endswith('.'+placeholder) for placeholder in PLACEHOLDER_HOSTS):return False
     return not host.endswith(('.example','.test','.invalid','.localhost'))
@@ -195,7 +205,13 @@ def invitation_contacts():
         email.regexp_match(r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$'),
         contacts.c.suppressed.is_(False),
         ~func.upper(func.coalesce(contacts.c.verification,'UNKNOWN')).in_(['INVALID','REJECTED','SUPPRESSED']),
-        ~blocked_local,~blocked_path,~placeholder,_sql_evidence_matches_contact(),
+        ~and_(blocked_local,~or_(_sql_email_near_context(contacts.c.evidence,GENERAL_CONTEXT_PATTERN),
+            _sql_email_near_context(contacts.c.purpose,GENERAL_CONTEXT_PATTERN))),
+        ~and_(or_(_sql_email_near_context(contacts.c.evidence,RESTRICTED_CONTEXT_PATTERN),
+            _sql_email_near_context(contacts.c.purpose,RESTRICTED_CONTEXT_PATTERN),blocked_path),
+            ~or_(_sql_email_near_context(contacts.c.evidence,GENERAL_CONTEXT_PATTERN),
+                _sql_email_near_context(contacts.c.purpose,GENERAL_CONTEXT_PATTERN))),
+        ~placeholder,_sql_evidence_matches_contact(),
         ~exists(select(suppressions.c.email).where(func.lower(suppressions.c.email)==email)))
     regular=public_contact
     fixture_owner=and_(contacts.c.candidate_id==candidates.c.id,
@@ -229,16 +245,15 @@ def authorized_email_count():
     return select(func.count(func.distinct(func.lower(contacts.c.email)))).where(invitation_contacts()).correlate(candidates).scalar_subquery()
 
 def eligible_contact_population():
-    """Use the projection for reads, with an authoritative fallback before backfill."""
-    initialized=func.coalesce(select(contact_eligibility_state.c.initialized).where(
-        contact_eligibility_state.c.id==1).scalar_subquery(),False)
-    cached=select(contact_eligibility_cache.c.candidate_id.label('candidate_id'),
-        contact_eligibility_cache.c.email.label('email')).where(initialized)
-    live=select(contacts.c.candidate_id.label('candidate_id'),
-        func.lower(contacts.c.email).label('email')).select_from(
-            contacts.join(candidates,candidates.c.id==contacts.c.candidate_id)).where(
-                ~initialized,invitation_contacts())
-    return union_all(cached,live).subquery()
+    """Read the projection, which startup backfills before the app serves traffic.
+
+    Keeping the live evidence predicate out of every candidate query avoids
+    expanding the full contact, suppression, and send-evidence rules into
+    deeply nested SQLite SQL. The cache is maintained transactionally by the
+    existing invalidation triggers.
+    """
+    return select(contact_eligibility_cache.c.candidate_id.label('candidate_id'),
+        contact_eligibility_cache.c.email.label('email')).subquery()
 
 def has_authorized_email():
     contact_rows=eligible_contact_population()
@@ -316,7 +331,23 @@ def has_confirmed_sent_invitation(candidate_id=candidates.c.id):
     return exists(select(sent_invitation.c.id).select_from(
         sent_invitation.join(sent_batch,sent_invitation.c.batch_id==sent_batch.c.id)).where(
             sent_invitation.c.candidate_id==candidate_id,
-            invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES)))
+            confirmed_send_evidence(sent_invitation,sent_batch)))
+
+def confirmed_send_evidence(invitation,batch):
+    """Compact predicate for persisted manual/provider send evidence."""
+    legacy_manual_event=exists(select(events.c.id).where(events.c.entity_id==batch.c.id,
+        events.c.event=='OPERATOR_REPORTED_SEND'))
+    manual_correction_event=exists(select(events.c.id).where(events.c.entity_id==invitation.c.id,
+        events.c.event=='INVITATION_MANUAL_SEND_CONFIRMATION_CORRECTED'))
+    provider_event=exists(select(events.c.id).where(events.c.entity_id==invitation.c.id,
+        events.c.event.in_(['INVITATION_PROVIDER_SEND_ACCEPTED','INVITATION_PROVIDER_DELIVERED'])))
+    manual=or_(and_(invitation.c.send_status=='MANUALLY_CONFIRMED_SENT',
+            invitation.c.manual_sent_at.is_not(None),invitation.c.manual_sent_by.is_not(None)),
+        and_(batch.c.send_status=='OPERATOR_REPORTED',batch.c.send_recorded_at.is_not(None),
+            batch.c.send_evidence.is_not(None),legacy_manual_event,~manual_correction_event))
+    provider=or_(and_(invitation.c.send_status=='PROVIDER_CONFIRMED_SENT',
+            invitation.c.provider_message_id.is_not(None)),provider_event)
+    return or_(manual,provider)
 
 def confirmed_sent_recipients():
     sent_invitation=invitations.alias('sent_recipient_set_invitation')
@@ -324,7 +355,7 @@ def confirmed_sent_recipients():
     return select(func.lower(sent_invitation.c.recipient)).select_from(
         sent_invitation.join(sent_batch,sent_invitation.c.batch_id==sent_batch.c.id)).where(
             sent_invitation.c.recipient.is_not(None),
-            invitation_state_expression(sent_invitation,sent_batch).in_(CONFIRMED_SEND_STATES))
+            confirmed_send_evidence(sent_invitation,sent_batch))
 
 def verified_accepted_consent(invitation=invitations):
     """Consent accepted by verified historical YES+YES or current authorization YES."""
@@ -459,11 +490,12 @@ def primary_status_expression():
         invitations.c.candidate_id==candidates.c.id,verified_accepted_consent(invitations)))
     declined=exists(select(invitations.c.id).where(
         invitations.c.candidate_id==candidates.c.id,explicit_declined_consent(invitations)))
-    genuinely_sent=exists(select(invitations.c.id).select_from(invitations.join(
-        batches,batches.c.id==invitations.c.batch_id)).where(
-            invitations.c.candidate_id==candidates.c.id,
-            or_(invitation_state_expression()=='INVITATION_MANUALLY_SENT',
-                invitation_state_expression()=='INVITATION_PROVIDER_SENT')))
+    status_invitation=invitations.alias('status_invitation')
+    status_batch=batches.alias('status_batch')
+    genuinely_sent=exists(select(status_invitation.c.id).select_from(status_invitation.join(
+        status_batch,status_batch.c.id==status_invitation.c.batch_id)).where(
+            status_invitation.c.candidate_id==candidates.c.id,
+            confirmed_send_evidence(status_invitation,status_batch)))
     return case(
         (accepted,'ACCEPTED'),
         (declined,'REJECTED'),
@@ -971,7 +1003,12 @@ def recipient_selection_key(email):
 
 def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
     reasons=[]
-    if row.get('fixture') or row.get('kind') not in {'company','hotel'}:
+    owner_fixture=OWNER_TEST_FIXTURES.get(row.get('id')) if row.get('fixture') else None
+    owner_authorized=bool(owner_fixture and owner_test_recipient_authorized(c,row,
+        owner_fixture['recipient'],saved_contacts=(lookup['contacts_by_candidate'].get(row['id'],[])
+            if lookup is not None else None),
+        suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None))
+    if (row.get('fixture') and not owner_authorized) or row.get('kind') not in {'company','hotel'}:
         reasons.append('Candidate is not a real company or hotel')
     if not re.match(r'^https?://[^/\s]+\.[a-zA-Z]{2,}(/|$)',row.get('website') or ''):
         reasons.append('Candidate does not have a plausible official website URL')
@@ -986,8 +1023,11 @@ def eligible_recipient(c,row,recipient_choice=None,*,lookup=None):
     saved_contacts=(lookup['contacts_by_candidate'].get(row['id'],[]) if lookup is not None else None)
     emails=authorized_contact_emails(c,row,contact_rows=saved_contacts,
         suppressed_emails=lookup['suppressed_emails'] if lookup is not None else None)
-    if lookup is not None:
-        emails.difference_update(lookup['confirmed_sent_recipients'])
+    sent_recipients=(lookup['confirmed_sent_recipients'] if lookup is not None else
+        {str(value).strip().casefold() for value in c.execute(confirmed_sent_recipients()).scalars() if value})
+    reused=emails & sent_recipients
+    if reused:reasons.append('A confirmed sent invitation already uses this recipient email')
+    emails.difference_update(sent_recipients)
     chosen=(recipient_choice or '').strip().casefold()
     if chosen and chosen not in emails:reasons.append('Selected recipient is not a currently authorized first-party business contact')
     # Multiple addresses have already passed the same exact-evidence,

@@ -376,7 +376,7 @@ def evidence_site(base, name):
 
 
 def test_company_participation_status_uses_consent_and_send_evidence_not_batch_lifecycle(db):
-    from outreach_v2.service import detail, invitation_history_reconciliation, primary_status_expression
+    from outreach_v2.service import detail, invitation_history_reconciliation, primary_status_expression, refresh_contact_eligibility_projection
     candidate(db,'participation-pending','pending@participation.org','https://pending.participation.org','Pending')
     candidate(db,'participation-draft','draft@participation.org','https://draft.participation.org','Draft')
     candidate(db,'participation-exported','exported@participation.org','https://exported.participation.org','Exported')
@@ -395,6 +395,7 @@ def test_company_participation_status_uses_consent_and_send_evidence_not_batch_l
     rejected=invite(db,['participation-rejected'],'participation-rejected-key')
     with db.transaction() as c:
         c.execute(contacts.delete().where(contacts.c.candidate_id=='participation-no-contact'))
+        # The installed deletion trigger queues this candidate for projection refresh.
         for batch_id in (draft['id'],discarded['id']):
             c.execute(batches.update().where(batches.c.id==batch_id).values(
                 discarded_at=now(),discarded_by='admin@example.org'))
@@ -420,6 +421,7 @@ def test_company_participation_status_uses_consent_and_send_evidence_not_batch_l
         c.execute(contacts.delete().where(contacts.c.candidate_id.in_(
             ['participation-accepted','participation-rejected'])))
         c.execute(contacts.delete().where(contacts.c.candidate_id=='participation-no-contact'))
+        refresh_contact_eligibility_projection(c)
         assert c.scalar(select(primary_status_expression()).where(candidates.c.id=='participation-no-contact'))=='NO_CONTACT'
         # A newly found first-party contact makes a previously No Contact business Pending.
         c.execute(contacts.insert().values(id='contact-participation-no-contact',
@@ -1388,10 +1390,11 @@ def test_invitation_template_draft_preview_uses_canonical_renderer_without_persi
     assert response.status_code==200
     preview=response.json()
     assert preview['subject']==DEFAULT_INVITATION_SUBJECT
-    assert preview['body'].startswith('Hello Example Business Team,\n\n')
+    assert preview['body'].startswith('Hi there,\n\n')
     assert '{{label}}' not in preview['body'] and 'REVIEW PREVIEW' not in preview['body']
     assert preview['body'].endswith('Temporary unsaved editor change.')
-    assert 'Example Business' in preview['body'], preview['body']
+    assert 'Example Business' not in preview['body'], preview['body']
+    assert 'Click here:' in preview['body']
     assert preview['reference']=='PREVIEW-NOT-SENDABLE'
     assert 'entry.1505759718=PREVIEW-NOT-SENDABLE' in preview['questionnaire_url']
     assert preview['sent'] is False and preview['persisted_invitation'] is False
@@ -1436,6 +1439,66 @@ def test_manual_sent_confirmation_is_scoped_and_never_sends_email(db,monkeypatch
 
 
 
+
+
+def _add_incomplete_business(db,ident,email,website,name):
+    candidate(db,ident=ident,email=email,website=website,name=name,fixture=False)
+    with db.transaction() as c:
+        c.execute(candidates.update().where(candidates.c.id==ident).values(
+            website_status='UNASSESSED',qualification='UNASSESSED'))
+        c.execute(contacts.update().where(contacts.c.candidate_id==ident).values(
+            kind='LEGACY_CHANNEL',purpose='UNCLASSIFIED',verification='UNKNOWN',verified_at=None))
+
+
+def _assert_large_invitation_approval_is_batched(db,monkeypatch):
+    from sqlalchemy import event
+    monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Yuxuan Chen')
+    monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Northeastern University')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','chen.yuxuan9@northeastern.edu')
+    candidate(db,ident='large-approval-candidate',email='review@large-approval.org',
+        website='https://large-approval.org',name='Large Approval',fixture=False)
+    batch=invite(db,['large-approval-candidate'],key='large-approval-fixture-key')
+    with db.transaction() as c:
+        base=dict(c.execute(select(invitations).where(invitations.c.batch_id==batch['id'])).mappings().one())
+        candidate_base=dict(c.execute(select(candidates).where(candidates.c.id=='large-approval-candidate')).mappings().one())
+        rows=[];candidate_rows=[]
+        for index in range(1,2951):
+            suffix=f'{index:04d}';candidate_id=f'large-approval-candidate-{suffix}'
+            company=f'Large Approval {suffix}';website=f'https://large-approval-{suffix}.org'
+            candidate_row=dict(candidate_base);candidate_row.update(id=candidate_id,name=company,website=website,
+                domain=f'large-approval-{suffix}.org',updated_at=now())
+            candidate_rows.append(candidate_row)
+            row=dict(base);row.update(id=f"{base['id']}-{suffix}",candidate_id=candidate_id,
+                recipient=f'review+{suffix}@large-approval.org',website=website,company_name=company,
+                reference=f"{base['reference']}-{suffix}")
+            row['form_url']=base['form_url'].replace(base['reference'],row['reference'])
+            row['body']=base['body'].replace(base['company_name'],company).replace(base['reference'],row['reference'])
+            rows.append(row)
+        c.execute(candidates.insert(),candidate_rows)
+        c.execute(invitations.insert(),rows)
+    client,headers=_invitation_api_client(db,monkeypatch)
+    review=client.get(f"/api/batches/{batch['id']}/review?page=1&page_size=1").json()
+    statements=[]
+    def capture(_conn,_cursor,statement,_parameters,_context,_many):
+        if statement.lstrip().lower().startswith('select'):statements.append(statement.lower())
+    event.listen(db.engine,'before_cursor_execute',capture)
+    try:
+        response=client.post(f"/api/batches/{batch['id']}/approve",headers=headers,json={
+            'package_sha256':review['package_sha256'],'confirm_reviewed':True})
+    finally:event.remove(db.engine,'before_cursor_execute',capture)
+    assert response.status_code==200,response.text
+    candidate_reads=[statement for statement in statements if 'candidates' in statement]
+    # Approval validates the persisted invitation/package snapshot directly;
+    # candidate reads would make approval depend on mutable source rows.
+    assert candidate_reads==[]
+    assert len(statements)<10
+    with db.transaction() as c:
+        saved=c.execute(select(batches).where(batches.c.id==batch['id'])).mappings().one()
+        assert saved['pilot_review_status']=='APPROVED'
+        assert saved['pilot_review_sha256']==review['package_sha256']
+        assert saved['pilot_reviewed_by']=='chen.yuxuan9@northeastern.edu'
+        assert c.scalar(select(func.count()).select_from(invitations).where(
+            invitations.c.batch_id==batch['id'],invitations.c.manual_sent_at.is_not(None)))==0
 
 
 def test_large_invitation_approval_uses_batched_candidate_reads(db,monkeypatch):
@@ -1663,7 +1726,7 @@ def test_recipient_requires_complete_exact_address_in_preserved_evidence(db,evid
     ('reservations@businessmail.org','PURPOSE_SPECIFIC','Reservations: reservations@businessmail.org.',0),
     ('info@mysite.com','GENERAL_BUSINESS','Contact us at info@mysite.com.',0),
     ('info@businessmail.org','PR','Press questions: info@businessmail.org.',0),
-    ('support@businessmail.org','PURPOSE_SPECIFIC','For general inquiries, contact support@businessmail.org.',0),
+    ('support@businessmail.org','PURPOSE_SPECIFIC','For general inquiries, contact support@businessmail.org.',1),
 ])
 def test_recipient_purpose_and_placeholder_domains_are_rejected(db,email,purpose,evidence,expected):
     from outreach_v2.service import preview_generation
@@ -1678,7 +1741,7 @@ def test_recipient_purpose_and_placeholder_domains_are_rejected(db,email,purpose
     ('enquiries@businessmail.org','General enquiries: enquiries@businessmail.org','General enquiries: enquiries@businessmail.org.','https://business.example/contact',1),
     ('team@businessmail.org','Questions? Reach us at team@businessmail.org','Questions? Reach us at team@businessmail.org.','https://business.example/about',1),
     ('admin@businessmail.org','Admin email: admin@businessmail.org','admin@businessmail.org','https://business.example/',0),
-    ('info@businessmail.org','info@businessmail.org','info@businessmail.org','https://business.example/',0),
+    ('info@businessmail.org','info@businessmail.org','info@businessmail.org','https://business.example/',1),
     ('reservations@businessmail.org','For reservations email reservations@businessmail.org','For reservations email reservations@businessmail.org.','https://business.example/contact',0),
     ('support@businessmail.org','For general inquiries contact support@businessmail.org','For general inquiries contact support@businessmail.org.','https://business.example/contact',1),
 ])
@@ -2142,6 +2205,11 @@ def isolated_postgres_db():
     url=os.environ.get('OUTREACH_TEST_POSTGRES_URL')
     if not url:pytest.skip('OUTREACH_TEST_POSTGRES_URL is not configured; this test must use an isolated disposable PostgreSQL database')
     result=Database(url);result.initialize()
+    from outreach_v2.db import metadata
+    with result.transaction(serialized=True) as connection:
+        for table in reversed(metadata.sorted_tables):
+            if table.name not in {'schema_migrations','contact_eligibility_state'}:
+                connection.execute(table.delete())
     yield result
     result.engine.dispose()
 
@@ -2202,27 +2270,28 @@ def test_postgres_company_participation_status_is_independent_of_invitation_batc
 
 
 
-def test_postgres_v18_template_migration_preserves_old_draft_and_uses_professor_copy_for_new_draft(isolated_postgres_db,monkeypatch):
+def test_postgres_v18_marker_replay_preserves_saved_template_and_invitation_snapshots(isolated_postgres_db,monkeypatch):
     from uuid import uuid4
     from outreach_v2.db import schema_migrations
-    from outreach_v2.template import (PREVIOUS_PROFESSOR_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_BODY,
-        LEGACY_DEFAULT_INVITATION_SUBJECT)
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+    historical_body=DEFAULT_INVITATION_BODY.replace('Hi there,','Dear {{company_name}} Team,')
     monkeypatch.setenv('OUTREACH_RESEARCHER_NAME','Postgres Test Researcher')
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
     monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
     db=isolated_postgres_db;ident='pg-v18-template-'+uuid4().hex[:10]
     with db.transaction() as c:
         c.execute(email_templates.insert().values(id='pg-v18-legacy-'+uuid4().hex,version=1,
-            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            subject=DEFAULT_INVITATION_SUBJECT,body=historical_body,
             sender='researcher@example.org',sender_name='Postgres Test Researcher',active=True,
             created_by='postgres-test',created_at=now(),template_kind='INVITATION',
             reply_to='researcher@example.org',researcher_name='Postgres Test Researcher',
             university_affiliation='Test University'))
-    candidate(db,ident,email=f'contact@{ident}.example.org',website=f'https://{ident}.example.org',name='Template Migration Co')
+    candidate(db,ident,email=f'contact@{ident}.businessmail.org',website=f'https://{ident}.businessmail.org',name='Template Migration Co')
     old_batch=invite(db,[ident],f'pg-v18-old-{uuid4().hex[:12]}-key')
     with db.transaction() as c:
         old=c.execute(select(invitations).where(invitations.c.candidate_id==ident)).mappings().one()
         old_snapshot=(old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])
+        old_reference=old['reference']
         c.execute(schema_migrations.delete().where(schema_migrations.c.version==18))
     db.initialize()
     with db.transaction() as c:
@@ -2231,7 +2300,7 @@ def test_postgres_v18_template_migration_preserves_old_draft_and_uses_professor_
             unchanged['body'],unchanged['form_url'])==old_snapshot
         active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
             email_templates.c.active.is_(True))).mappings().one()
-        assert active['body']==PREVIOUS_PROFESSOR_INVITATION_BODY
+        assert active['body']==historical_body
     assert old_batch['id']==old_snapshot[1]
     new_batch=invite(db,[ident],f'pg-v18-new-{uuid4().hex[:12]}-key')
     with db.transaction() as c:
@@ -2239,34 +2308,32 @@ def test_postgres_v18_template_migration_preserves_old_draft_and_uses_professor_
     assert new_batch['id']!=old_batch['id'] and len(drafts)==2
     old_body=next(row for row in drafts if row['batch_id']==old_batch['id'])['body']
     new_body=next(row for row in drafts if row['batch_id']==new_batch['id'])['body']
-    assert 'We are inviting Template Migration Co to participate' in old_body
-    assert 'Harvard Business School and Northeastern University' not in old_body
-    assert 'Harvard Business School and Northeastern University' in new_body
+    rendered_prefix='Dear Template Migration Co Team,'
+    assert old_body.startswith(rendered_prefix) and new_body.startswith(rendered_prefix)
+    assert f'Invitation reference: {old_reference}' in old_body
+    assert f'Invitation reference: {next(row for row in drafts if row["batch_id"]==new_batch["id"])["reference"]}' in new_body
     assert '{{' not in new_body
 
 
-def test_postgres_v19_activates_known_legacy_variant_without_rewriting_draft(isolated_postgres_db):
+def test_postgres_v19_marker_replay_preserves_active_template_without_new_version(isolated_postgres_db):
     from uuid import uuid4
     from outreach_v2.db import schema_migrations
-    from outreach_v2.template import (PREVIOUS_PROFESSOR_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
-        LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
     db=isolated_postgres_db;tag=uuid4().hex[:10]
-    legacy_body=' '.join(LEGACY_DEFAULT_INVITATION_BODY.replace(
-        '\nBest regards\n','\nBest regards,\n').split())
+    legacy_body=' '.join(DEFAULT_INVITATION_BODY.replace('Hi there,','Dear {{company_name}} Team,').split())
     with db.transaction() as c:
         # Keep reruns deterministic if a prior interrupted test left templates.
         c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
             email_templates.c.active.is_(True)).values(active=False))
         c.execute(email_templates.insert().values(id='pg-v19-legacy-'+tag,version=1,
-            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=legacy_body,
+            subject=DEFAULT_INVITATION_SUBJECT,body=legacy_body,
             sender='research@example.org',sender_name='Researcher',active=True,
             created_by='postgres-test',created_at=now(),template_kind='INVITATION',
             reply_to='research@example.org',researcher_name='Feng Zhu',
             university_affiliation='Harvard Business School'))
-        expected_version=(c.scalar(select(func.max(email_templates.c.version)).where(
-            email_templates.c.template_kind=='INVITATION')) or 0)+1
-    candidate(db,'pg-v19-template-'+tag,email=f'contact-{tag}@template.example.org',
-        website=f'https://{tag}.template.example.org',name='Template Migration Co')
+        expected_version=1
+    candidate(db,'pg-v19-template-'+tag,email=f'contact-{tag}@template.businessmail.org',
+        website=f'https://{tag}.template.businessmail.org',name='Template Migration Co')
     old_batch=invite(db,['pg-v19-template-'+tag],f'pg-v19-before-{tag}-key')
     with db.transaction() as c:
         old=c.execute(select(invitations).where(invitations.c.batch_id==old_batch['id'])).mappings().one()
@@ -2278,29 +2345,28 @@ def test_postgres_v19_activates_known_legacy_variant_without_rewriting_draft(iso
         active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
             email_templates.c.active.is_(True))).mappings().one()
     assert (old['id'],old['batch_id'],old['template_version'],old['subject'],old['body'],old['form_url'])==frozen
-    assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==PREVIOUS_PROFESSOR_INVITATION_BODY
+    assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==legacy_body
     assert active['version']==expected_version
 
 
-def test_postgres_v20_promotes_clean_template_and_preserves_invitation_snapshot(isolated_postgres_db):
+def test_postgres_v20_marker_replay_preserves_template_and_invitation_snapshot(isolated_postgres_db):
     from uuid import uuid4
     from outreach_v2.db import schema_migrations
-    from outreach_v2.template import (PREVIOUS_PROFESSOR_INVITATION_BODY,DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT,
-        LEGACY_DEFAULT_INVITATION_BODY,LEGACY_DEFAULT_INVITATION_SUBJECT)
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
     db=isolated_postgres_db;tag=uuid4().hex[:10]
-    assert DEFAULT_INVITATION_BODY.startswith('Hello {{company_name}} Team,')
+    historical_body=DEFAULT_INVITATION_BODY.replace('Hi there,','Dear {{company_name}} Team,')
     with db.transaction() as c:
         c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION',
             email_templates.c.active.is_(True)).values(active=False))
         version=(c.scalar(select(func.max(email_templates.c.version)).where(
             email_templates.c.template_kind=='INVITATION')) or 0)+1
         c.execute(email_templates.insert().values(id='pg-v20-legacy-'+tag,version=version,
-            subject=LEGACY_DEFAULT_INVITATION_SUBJECT,body=LEGACY_DEFAULT_INVITATION_BODY,
+            subject=DEFAULT_INVITATION_SUBJECT,body=historical_body,
             sender='sender@example.org',sender_name='Researcher',active=True,created_by='postgres-test',
             created_at=now(),template_kind='INVITATION',reply_to='reply@example.org',
             researcher_name='Feng Zhu',university_affiliation='Harvard Business School'))
-    candidate(db,'pg-v20-template-'+tag,email=f'contact-{tag}@template.example.org',
-        website=f'https://{tag}.template.example.org',name='Template Preservation Co')
+    candidate(db,'pg-v20-template-'+tag,email=f'contact-{tag}@template.businessmail.org',
+        website=f'https://{tag}.template.businessmail.org',name='Template Preservation Co')
     batch=invite(db,['pg-v20-template-'+tag],f'pg-v20-before-{tag}-key')
     with db.transaction() as c:
         prior=c.execute(select(invitations).where(invitations.c.batch_id==batch['id'])).mappings().one()
@@ -2312,8 +2378,7 @@ def test_postgres_v20_promotes_clean_template_and_preserves_invitation_snapshot(
         active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',
             email_templates.c.active.is_(True))).mappings().one()
     assert (prior['id'],prior['template_version'],prior['subject'],prior['body'])==frozen
-    assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==PREVIOUS_PROFESSOR_INVITATION_BODY
-    assert active['body'].startswith('Dear {{recipient_name}},') and '{{label}}' not in active['body']
+    assert active['subject']==DEFAULT_INVITATION_SUBJECT and active['body']==historical_body
 
 
 
@@ -2324,12 +2389,12 @@ def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_y
     monkeypatch.setenv('OUTREACH_UNIVERSITY_AFFILIATION','Test University')
     monkeypatch.setenv('OUTREACH_REPLY_TO','researcher@example.org')
     db=isolated_postgres_db
-    candidate(db,'pg-pr43-form-target',email='contact@form-target.example.org',
-        website='https://form-target.example.org',name='Form Target')
-    candidate(db,'pg-pr43-form-unrelated',email='contact@form-unrelated.example.org',
-        website='https://form-unrelated.example.org',name='Form Unrelated')
-    candidate(db,'pg-pr43-form-history',email='contact@form-history.example.org',
-        website='https://form-history.example.org',name='Form History')
+    candidate(db,'pg-pr43-form-target',email='contact@form-target.businessmail.org',
+        website='https://form-target.businessmail.org',name='Form Target')
+    candidate(db,'pg-pr43-form-unrelated',email='contact@form-unrelated.businessmail.org',
+        website='https://form-unrelated.businessmail.org',name='Form Unrelated')
+    candidate(db,'pg-pr43-form-history',email='contact@form-history.businessmail.org',
+        website='https://form-history.businessmail.org',name='Form History')
     invite(db,['pg-pr43-form-target'],'pg-pr43-form-target-invitation-key')
     invite(db,['pg-pr43-form-unrelated'],'pg-pr43-form-unrelated-invitation-key')
     invite(db,['pg-pr43-form-history'],'pg-pr43-form-history-invitation-key')
@@ -2346,7 +2411,7 @@ def test_postgres_current_form_response_import_keeps_unmatched_no_unlinked_and_y
     yes_row={'Timestamp':'2026-12-02T12:01:00Z',CURRENT_INTEREST_HEADER:'Yes, I agree to participate.',
         'Invitation Reference':next(row['reference'] for row in invitation_rows(db)
             if row['candidate_id']=='pg-pr43-form-target'),'Your full name':'Example Person',
-        'Your job title':'Owner','Your business email address':'person@form-target.example.org'}
+        'Your job title':'Owner','Your business email address':'person@form-target.businessmail.org'}
     assert process(db,yes_row)=='BLOCKED_CONSENT'
     assert count(db,jobs)==0
     with db.transaction() as c:

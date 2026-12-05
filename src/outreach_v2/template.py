@@ -19,6 +19,10 @@ GENERIC_INVITATION_BODY_SEQUENCE = ('company_name','company_name','form_url','re
 HISTORICAL_INVITATION_BODY_FIELDS = frozenset({
     'recipient_name','company_name','form_url','reference'
 })
+CURRENT_INVITATION_BODY_FIELDS = frozenset({
+    'company_name','form_url','reference','researcher_name',
+    'university_affiliation','reply_to','sender_name'
+})
 LEGACY_INVITATION_BODY_FIELDS=frozenset({'company_name','business_summary','distinctive_detail',
     'research_relevance','form_url','reference','researcher_name','university_affiliation','reply_to'})
 REPORT_TEMPLATE_FIELDS = frozenset({'company_name','recipient','report_name','researcher_name','university_affiliation','reply_to','sender_name'})
@@ -46,6 +50,14 @@ PREVIOUS_PROFESSOR_INVITATION_BODY=(
 DEFAULT_INVITATION_BODY=PREVIOUS_PROFESSOR_INVITATION_BODY.replace(
     'Dear {{recipient_name}},','Hello {{company_name}} Team,',1)
 
+def _uses_current_invitation_contract(subject, body):
+    variables=_TEMPLATE_VARIABLE.findall(body or '')
+    return (str(subject or '').strip()==DEFAULT_INVITATION_SUBJECT
+        and set(variables).issubset(CURRENT_INVITATION_BODY_FIELDS)
+        and variables.count('company_name')==1
+        and variables.count('form_url')==1
+        and variables.count('reference')==1)
+
 def validate_invitation_template(subject, body, *, sender, sender_name, reply_to, researcher_name, university_affiliation):
     """Fail closed on missing identity, unknown substitutions, and generic templates."""
     for label, value, limit in (('subject',subject,200),('body',body,20000)):
@@ -66,9 +78,10 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
     body_sequence=tuple(_TEMPLATE_VARIABLE.findall(body))
     generic_contract=(body_sequence==GENERIC_INVITATION_BODY_SEQUENCE
         and body.startswith('Hello {{company_name}} Team,'))
+    current_contract=_uses_current_invitation_contract(subject,body)
     historical_contract=HISTORICAL_INVITATION_BODY_FIELDS.issubset(body_variables)
     legacy_contract=LEGACY_INVITATION_BODY_FIELDS.issubset(body_variables)
-    if not (generic_contract or historical_contract or legacy_contract):
+    if not (current_contract or generic_contract or historical_contract or legacy_contract):
         raise ValueError('Invitation body is missing required personalization or participation variables')
     if generic_contract and subject.strip()!=DEFAULT_INVITATION_SUBJECT:
         raise ValueError('The professor-approved generic invitation must use the fixed approved subject')
@@ -87,13 +100,14 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
         raise ValueError('Legacy invitation must preserve separate consent questions and the questionnaire link')
 
 def is_generic_invitation_template(template):
-    """Recognize the current no-AI, three-field invitation contract."""
+    """Recognize approved templates that do not need generated personalization."""
     template=template or {}
     body=template.get('body') or DEFAULT_INVITATION_BODY
     subject=template.get('subject') or DEFAULT_INVITATION_SUBJECT
-    return (tuple(_TEMPLATE_VARIABLE.findall(body))==GENERIC_INVITATION_BODY_SEQUENCE
+    return (_uses_current_invitation_contract(subject,body)
+        or (tuple(_TEMPLATE_VARIABLE.findall(body))==GENERIC_INVITATION_BODY_SEQUENCE
         and body.startswith('Hello {{company_name}} Team,')
-        and subject.strip()==DEFAULT_INVITATION_SUBJECT)
+        and subject.strip()==DEFAULT_INVITATION_SUBJECT))
 
 def render_template(template, values):
     """Substitute only template-owned variables; inserted company text stays literal."""

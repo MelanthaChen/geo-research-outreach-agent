@@ -47,6 +47,7 @@ jobs:
         if: steps.changed.outputs.invitation == 'true'
         run: |
           python -m pytest \
+            tests/rebuild/test_platform.py::test_current_approved_invitation_template_validates_previews_and_generates \
             tests/rebuild/test_platform.py::test_generic_template_approval_does_not_require_obsolete_personalization_quality \
             tests/rebuild/test_platform.py::test_invitation_lifecycle_end_to_end_selection_generation_review_export_consent_and_regeneration \
             tests/rebuild/test_platform.py::test_creation_approval_and_download_never_mark_invitation_sent \

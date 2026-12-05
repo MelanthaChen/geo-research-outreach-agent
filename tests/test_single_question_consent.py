@@ -26,9 +26,10 @@ def add_candidate(db, ident='single-auth'):
             purpose='general business',suppressed=False,verified_at=now()))
     return email
 
-def make_invitation(db, ident='single-auth'):
+def make_invitation(db, ident='single-auth', sender_identity=None):
     selection={'ids':[ident]}; preview=preview_generation(db,selection)
-    enqueue(db,{**selection,'preview_sha256':preview['preview_sha256']},'focused-'+ident+'-request')
+    enqueue(db,{**selection,'preview_sha256':preview['preview_sha256']},'focused-'+ident+'-request',
+        sender_identity=sender_identity)
     result=process_pending(db,max_batches=1,chunk_size=10)
     assert result and result[0]['status']=='COMPLETED'
     batch=batch_by_request_key(db,'focused-'+ident+'-request')
@@ -80,8 +81,9 @@ def test_generated_invitation_uses_saved_sender_and_recipient_link(db):
             sender='saved-sender@example.edu',sender_name='Saved Sender',reply_to='reply@example.edu',
             researcher_name='Test Researcher',university_affiliation='Test University',
             template_kind='INVITATION',active=True,created_by='focused-test',created_at=now()))
-    inv,batch=make_invitation(db,'saved-sender-candidate')
-    assert inv['sender_email']=='saved-sender@example.edu' and inv['sender_name']=='Saved Sender'
+    inv,batch=make_invitation(db,'saved-sender-candidate',
+        sender_identity={'email':'admin@example.edu','full_name':'Admin Sender'})
+    assert inv['sender_email']=='admin@example.edu' and inv['sender_name']=='Admin Sender'
     assert inv['recipient']==email and inv['body'].startswith('Hi there,')
     assert inv['form_url'] in inv['body'] and inv['reference'] in inv['form_url']
     assert inv['reference'] in inv['form_url']

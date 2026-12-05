@@ -94,8 +94,8 @@ def enqueue(db, selection, request_key, sender_identity=None):
         import os
         fallback_email=(sender_identity or {}).get('email') or os.environ.get('OUTREACH_INVITATION_SENDER') or os.environ.get('OUTREACH_REPLY_TO')
         fallback_name=(sender_identity or {}).get('full_name') or os.environ.get('OUTREACH_RESEARCHER_NAME','')
-        if not template.get('sender'):template['sender']=fallback_email
-        if not template.get('sender_name'):template['sender_name']=fallback_name
+        template['sender']=fallback_email
+        template['sender_name']=fallback_name
         batch_id = 'batch-' + uuid.uuid4().hex
         stamp = now()
         snapshot = {

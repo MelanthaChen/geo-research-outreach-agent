@@ -96,6 +96,25 @@ def _invitation_sender_allowed(connection,sender):
     target=str(sender or '').strip().casefold()
     return any(choice['email'].casefold()==target for choice in _invitation_sender_choices(connection))
 
+def _default_sender_name(email):
+    configured=os.environ.get('OUTREACH_INVITATION_SENDER','').strip()
+    configured_name=os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
+    if email.casefold()==configured.casefold() and configured_name:return configured_name
+    local=email.split('@',1)[0]
+    return ' '.join(re.sub(r'\d+$','',part).capitalize() for part in re.split(r'[^A-Za-z]+',local) if re.sub(r'\d+$','',part))
+
+def _sender_configuration(connection,email):
+    entity='admin-sender:'+email.strip().casefold()
+    row=connection.execute(select(events.c.detail).where(events.c.entity_id==entity,
+        events.c.event=='ADMIN_SENDER_CONFIGURATION_SAVED').order_by(events.c.created_at.desc()).limit(1)).scalar_one_or_none()
+    if row:
+        try:
+            saved=json.loads(row)
+            if saved.get('sender') and saved.get('sender_name'):
+                return {'email':saved['sender'],'full_name':saved['sender_name']}
+        except (TypeError,ValueError):pass
+    return {'email':email,'full_name':_default_sender_name(email)}
+
 def _persisted_final_fill_manifest(connection):
     from .personalization_batch import FINAL_FILL_CANDIDATE_IDS,hashlib_ids
     ids=list(FINAL_FILL_CANDIDATE_IDS)
@@ -476,10 +495,8 @@ def create_app(database=None):
     async def generate(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
         body = await request.json()
-        sender_identity={'email':request.state.session['email'],
-            'full_name':(os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
-                if request.state.session['email'].casefold()==os.environ.get('OUTREACH_INVITATION_SENDER','').strip().casefold()
-                else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()}
+        with db.transaction() as c:
+            sender_identity=_sender_configuration(c,request.state.session['email'])
         return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'),sender_identity)
 
     def prepare_batch(body, request_key, sender_identity):
@@ -1133,9 +1150,9 @@ def create_app(database=None):
         with db.transaction() as c:
             invitation_choices=_invitation_sender_choices(c)
             rows=[dict(r) for r in c.execute(select(email_templates).order_by(email_templates.c.version.desc())).mappings()]
-        active_invitation=next((r for r in rows if r['template_kind']=='INVITATION' and r['active']),None)
-        effective_sender=(active_invitation or {}).get('sender') or request.state.session['email']
-        effective_name=(active_invitation or {}).get('sender_name') or (os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip() if effective_sender.casefold()==invitation_sender.casefold() else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()
+        with db.transaction() as c:
+            sender_configuration=_sender_configuration(c,request.state.session['email'])
+        effective_sender=sender_configuration['email'];effective_name=sender_configuration['full_name']
         for choice in invitation_choices:
             if choice['email'].casefold()==effective_sender.casefold() and effective_name:choice['display_name']=effective_name
         senders.extend(invitation_choices)
@@ -1185,33 +1202,18 @@ def create_app(database=None):
         if kind not in {'REPORT','INVITATION'}:raise ValueError('Template kind must be REPORT or INVITATION')
         if sender_only:
             if kind!='INVITATION':raise ValueError('Sender-only save applies to invitation mail')
-            with db.transaction() as c:
-                active=c.execute(select(email_templates).where(email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))).mappings().first()
-                base=dict(active) if active else {}
-            if not base:
-                from .template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
-                base={'subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY,'reply_to':os.environ.get('OUTREACH_REPLY_TO',''),
-                    'researcher_name':os.environ.get('OUTREACH_RESEARCHER_NAME',''),'university_affiliation':os.environ.get('OUTREACH_UNIVERSITY_AFFILIATION','')}
             sender_name=str(body.get('sender_name') or '').strip()
             if not sender_name:raise ValueError('Enter the sender’s full name as well as the From email address')
-            from .template import validate_invitation_template
-            validate_invitation_template(base['subject'],base['body'],sender=sender,sender_name=sender_name,reply_to=base.get('reply_to'),
-                researcher_name=base.get('researcher_name'),university_affiliation=base.get('university_affiliation'))
             with db.transaction(serialized=True) as c:
                 if not _invitation_sender_allowed(c,sender):raise ValueError('Invitation sender must be the configured sender or an ACTIVE ADMIN identity')
                 configured_sender=os.environ.get('OUTREACH_INVITATION_SENDER','').strip()
                 configured_name=os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
                 if sender.casefold()==configured_sender.casefold() and configured_name and sender_name.casefold()!=configured_name.casefold():
                     raise ValueError('Sender full name must match the configured researcher identity')
-                version=(c.scalar(select(func.max(email_templates.c.version)).where(email_templates.c.template_kind=='INVITATION')) or 0)+1
-                ident='email-template-'+uuid.uuid4().hex
-                c.execute(email_templates.update().where(email_templates.c.template_kind=='INVITATION').values(active=False))
-                c.execute(email_templates.insert().values(id=ident,version=version,subject=base['subject'],body=base['body'],sender=sender,
-                    sender_name=sender_name or None,active=True,created_by=request.state.session['email'],created_at=now(),template_kind='INVITATION',
-                    reply_to=base.get('reply_to'),researcher_name=base.get('researcher_name'),university_affiliation=base.get('university_affiliation')))
-                c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_SENDER_CONFIGURATION_SAVED',
+                actor=request.state.session['email'];ident='admin-sender:'+actor.strip().casefold()
+                c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='ADMIN_SENDER_CONFIGURATION_SAVED',
                     detail=json.dumps({'sender':sender,'sender_name':sender_name,'created_by':request.state.session['email']},sort_keys=True),created_at=now()))
-            return {'id':ident,'version':version,'kind':'INVITATION','active':True,'sender':sender,'sender_name':sender_name,
+            return {'id':ident,'kind':'INVITATION','sender':sender,'sender_name':sender_name,
                 'delivery_authorized':sender.casefold() in _verified_invitation_senders()}
         reply_to=str(body.get('reply_to') or '').strip()
         sender_name=str(body.get('sender_name') or '').strip()

@@ -14,12 +14,12 @@ function updateSelection(){
  $('selectionCount').textContent=`${count.toLocaleString()} selected`;
  $('selectAll').disabled=!total;
  $('generate').disabled=!count||!selectedSenderEmail||reviewInFlight;
- $('senderStatus').textContent=senderChoices.length?(selectedSenderEmail?'This sender will be used for this batch.':'Choose an authorized sender before reviewing recipients.'):'No active authorized sender identities are available.';
+ $('senderStatus').textContent=senderChoices.length?(selectedSenderEmail?'Manual export identity selected; Outlook mailbox permission is separate.':'Choose a project sender before reviewing recipients.'):'No active project sender identities with saved names are available.';
 }
 async function loadInvitationSenders(){
- const select=$('senderSelect'),previous=selectedSenderEmail;select.disabled=true;select.replaceChildren(new Option('Loading authorized senders…',''));
+ const select=$('senderSelect'),previous=selectedSenderEmail;select.disabled=true;select.replaceChildren(new Option('Loading sender identities…',''));
  const data=await(await api('invitation-senders')).json();senderChoices=Array.isArray(data.senders)?data.senders:[];
- select.replaceChildren(new Option(senderChoices.length?'Choose a sender':'No authorized senders available',''));
+ select.replaceChildren(new Option(senderChoices.length?'Choose a sender':'No sender identities available',''));
  for(const sender of senderChoices){const label=sender.sender_name?`${sender.sender_name} <${sender.email}>`:sender.email;select.append(new Option(label,sender.email))}
  selectedSenderEmail=senderChoices.some(sender=>sender.email.toLowerCase()===previous.toLowerCase())?previous:'';
  select.value=selectedSenderEmail;select.disabled=!senderChoices.length;

@@ -1081,6 +1081,11 @@ def test_report_delivery_requires_approval_of_exact_docx_version(db,monkeypatch)
     reapproved=approver.post(f"/api/reports/{report['id']}/review",headers=approver_headers,
         json={'decision':'APPROVED','document_sha256':report['sha256']})
     assert reapproved.status_code==200
+    monkeypatch.delenv('OUTREACH_VERIFIED_INVITATION_SENDERS',raising=False)
+    monkeypatch.setenv('OUTREACH_REPORT_DELIVERY_ENABLED','false')
+    with pytest.raises(ConfigurationBlocked,match='Automatic report delivery is disabled'):
+        delivery_step(db,leased,forbidden_mail_factory)
+    assert count(db,deliveries)==0
     monkeypatch.setenv('OUTREACH_REPORT_DELIVERY_ENABLED','true')
     delivery_step(db,leased,lambda:mail)
     assert [call[0] for call in mail.calls]==['configure','reconcile','create','send']
@@ -1327,7 +1332,8 @@ def test_email_template_sender_choices_include_active_admins_but_not_inactive_an
     assert rendered['sender']=='g.shan@northeastern.edu'
     assert rendered['body'].startswith('Hi there,') and 'Click here' in rendered['body']
     assert 'G Shan <g.shan@northeastern.edu>' not in rendered['body']
-    assert 'ADMIN identity only' in rendered['delivery_status']
+    assert 'Active project identity' in rendered['delivery_status']
+    assert rendered['mailbox_delivery_authorized'] is False
     assert 'G Shan' in rendered['body'] and 'Yuxuan Chen' not in rendered['body']
     monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','gshan@hbs.edu')
     verified=client.get('/api/admin/email-templates').json()['authorized_senders']
@@ -1339,7 +1345,7 @@ def test_companies_sender_selection_is_explicit_authorized_and_flows_to_approved
     monkeypatch.setenv('OUTREACH_INVITATION_SENDER','sender-a@example.org')
     monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Sender A')
     monkeypatch.setenv('OUTREACH_REPLY_TO','sender-a@example.org')
-    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','sender-a@example.org,sender-b@example.org')
+    monkeypatch.delenv('OUTREACH_VERIFIED_INVITATION_SENDERS',raising=False)
     with db.transaction() as c:
         c.execute(admin_users.insert().values(id='sender-admin-b',email='sender-b@example.org',
             password_hash='unused',role='ADMIN',status='ACTIVE',created_by='test',created_at=now()))
@@ -1358,6 +1364,7 @@ def test_companies_sender_selection_is_explicit_authorized_and_flows_to_approved
     assert choices.status_code==200
     identities={item['email']:item for item in choices.json()['senders']}
     assert set(identities)=={'sender-a@example.org','sender-b@example.org'}
+    assert all(item['project_authorized'] and not item['mailbox_delivery_authorized'] for item in identities.values())
     assert (identities['sender-a@example.org']['sender_name'],identities['sender-a@example.org']['reply_to'])==('Sender A','sender-a@example.org')
     assert (identities['sender-b@example.org']['sender_name'],identities['sender-b@example.org']['reply_to'])==('Sender B','sender-b@example.org')
     assert client.post('/api/batches',headers={**headers,'Idempotency-Key':'missing-sender-selection-key'},
@@ -1396,6 +1403,7 @@ def test_companies_sender_dropdown_has_no_implicit_default_and_carries_selection
     assert 'id="senderSelect"' in html and '>Send from<' in html
     assert "api('invitation-senders')" in app
     assert "new Option(senderChoices.length?'Choose a sender'" in app
+    assert 'Outlook mailbox permission is separate' in app
     assert 'selectedSenderEmail=senderChoices.some' in app
     assert "sender_email:state.senderEmail" in app
 
@@ -1409,7 +1417,7 @@ def test_companies_sender_list_supports_operator_and_approver_without_granting_g
     monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
     monkeypatch.setenv('OUTREACH_INVITATION_SENDER','sender@example.org')
     monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Authorized Sender')
-    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','sender@example.org')
+    monkeypatch.delenv('OUTREACH_VERIFIED_INVITATION_SENDERS',raising=False)
     with db.transaction() as c:
         for role in ('OPERATOR','APPROVER'):
             c.execute(admin_users.insert().values(id=f'sender-role-{role.lower()}',
@@ -1423,6 +1431,8 @@ def test_companies_sender_list_supports_operator_and_approver_without_granting_g
         assert client.get('/api/candidates',headers=headers).status_code==200
         senders=client.get('/api/invitation-senders',headers=headers)
         assert senders.status_code==200 and [s['email'] for s in senders.json()['senders']]==['sender@example.org']
+        assert senders.json()['senders'][0]['project_authorized'] is True
+        assert senders.json()['senders'][0]['mailbox_delivery_authorized'] is False
         if role=='APPROVER':
             assert client.post('/api/batches/preview',headers=headers,json={'ids':[]}).status_code==403
 

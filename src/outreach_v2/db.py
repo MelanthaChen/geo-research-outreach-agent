@@ -22,13 +22,6 @@ candidates = table('candidates', col('id', String, primary_key=True), col('kind'
     col('description'), col('website_status', String, default='UNKNOWN'), col('qualification', String, default='UNKNOWN'),
     col('geography', String, default='UNKNOWN'), col('suppressed', Boolean, nullable=False, default=False),
     col('source', String), col('source_ref', String), col('source_checksum', String),
-    col('personalization', default='{}'), col('personalization_status', String, default='INCOMPLETE'),
-    col('personalization_quality_status', String, default='UNVERIFIED'), col('personalization_quality_errors', Text, default='[]'),
-    col('personalization_at'), col('personalization_error'), col('personalization_outcome'),
-    col('personalization_version', Integer, nullable=False, default=0, server_default='0'),
-    col('personalization_analysis_version', String), col('personalization_fingerprint', String),
-    col('personalization_attempts', Integer, nullable=False, default=0, server_default='0'),
-    col('personalization_retry_after'), col('personalization_lease_token'), col('personalization_lease_until'),
     col('fixture', Boolean, default=False, nullable=False),
     col('created_at', nullable=False), col('updated_at', nullable=False))
 contacts = table('contacts', col('id', String, primary_key=True),
@@ -48,20 +41,19 @@ source_memberships = table('source_memberships', col('id', String, primary_key=T
     col('offset', Integer), col('count', Integer), col('payload', LargeBinary))
 suppressions = table('suppressions', col('email', String, primary_key=True), col('reason'), col('recorded_at'))
 batches = table('batches', col('id', String, primary_key=True), col('request_key', String, unique=True, nullable=False),
-    col('selection_hash', String, nullable=False), col('created_at'), col('exported_at'), col('send_status', default='UNVERIFIED'),
+    col('selection_hash', String, nullable=False), col('created_at'), col('send_status', default='UNVERIFIED'),
     col('send_evidence'), col('send_recorded_at'), col('excluded', default='[]'), col('package', LargeBinary), col('bulk_subject'),
     col('pilot_review_status', String, default='NOT_REQUIRED'), col('pilot_review_sha256'), col('pilot_reviewed_by'), col('pilot_reviewed_at'),
-    col('discarded_at'), col('discarded_by'), col('discard_reason'), col('first_downloaded_at'), col('last_downloaded_at'),col('last_downloaded_by'),
-    col('download_count', Integer, nullable=False, default=0, server_default='0'))
+    col('discarded_at'), col('discarded_by'), col('discard_reason'))
 invitations = table('invitations', col('id', String, primary_key=True),
     Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), nullable=False, index=True),
     Column('batch_id', String, ForeignKey(f'{SCHEMA}.batches.id'), nullable=False, index=True),
     col('reference', String, unique=True, nullable=False), col('recipient', String, nullable=False),
     col('website', nullable=False), col('company_name', nullable=False), col('subject'), col('body'), col('form_url'),
-    col('template_version'), col('questionnaire_id'), col('personalization'), col('generated_at'), col('exported_at'), col('send_status', default='UNVERIFIED'),
+    col('template_version'), col('questionnaire_id'), col('generated_at'), col('send_status', default='UNVERIFIED'),
     col('consent_status', default='NOT_RECEIVED'), col('authority', default='{}'), col('researcher_name'), col('university_affiliation'), col('reply_to'), col('sender_email'), col('sender_name'),
     col('manual_sent_at'), col('manual_sent_by'), col('manual_send_note'), col('manual_send_corrected_at'),
-    col('manual_send_corrected_by'), col('provider_message_id'))
+    col('manual_send_corrected_by'), col('provider_message_id'), col('sending_group', Integer))
 submissions = table('submissions', col('id', String, primary_key=True),
     Column('invitation_id', String, ForeignKey(f'{SCHEMA}.invitations.id'), index=True), col('reference'),
     col('interest'), col('authorization'), col('representative_name'), col('representative_role'), col('representative_email'),
@@ -88,40 +80,6 @@ deliveries = table('deliveries', col('id', String, primary_key=True),
     col('error'), col('next_attempt_at'), col('attempts', Integer, default=0))
 events = table('events', col('id', String, primary_key=True), col('entity_id', String, index=True),
     col('event'), col('detail'), col('created_at'))
-personalization_versions = table('personalization_versions', col('id', String, primary_key=True),
-    Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), nullable=False, index=True),
-    col('version', Integer, nullable=False), col('analysis_version', String, nullable=False),
-    col('evidence_fingerprint', String, nullable=False), col('personalization', Text, nullable=False),
-    col('quality_status', String, nullable=False), col('quality_errors', Text, nullable=False),
-    col('provider', String), col('model', String), col('request_id', String), col('usage', Text),
-    col('estimated_cost_usd', String), col('created_at', nullable=False),
-    UniqueConstraint('candidate_id', 'version', name='uq_personalization_version'))
-personalization_runs = table('personalization_runs', col('id', String, primary_key=True),
-    col('started_at', nullable=False), col('finished_at'), col('status', nullable=False),
-    col('candidate_limit', Integer, nullable=False), col('run_budget_usd', String, nullable=False),
-    col('cumulative_budget_usd', String, nullable=False), col('reserved_usd', String, nullable=False, default='0'),
-    col('actual_cost_usd', String, nullable=False, default='0'), col('detail', Text))
-personalization_attempts = table('personalization_attempts', col('id', String, primary_key=True),
-    Column('candidate_id', String, ForeignKey(f'{SCHEMA}.candidates.id'), nullable=False, index=True),
-    Column('run_id', String, ForeignKey(f'{SCHEMA}.personalization_runs.id'), nullable=False, index=True),
-    col('evidence_fingerprint', String, nullable=False), col('operation_id', String, nullable=False), col('model', String, nullable=False),
-    col('status', String, nullable=False), col('reserved_usd', String, nullable=False),
-    col('actual_cost_usd', String), col('request_id', String), col('usage', Text),
-    col('provider_response', Text), col('error_code', String), col('created_at', nullable=False), col('finished_at'),
-    UniqueConstraint('candidate_id', 'evidence_fingerprint', 'operation_id', name='uq_personalization_attempt_operation'))
-personalization_authorizations = table('personalization_authorizations', col('id', String, primary_key=True),
-    col('candidate_ids', Text, nullable=False), col('candidate_ids_sha256', String, nullable=False),
-    col('total_budget_usd', String, nullable=False), col('status', String, nullable=False),
-    col('created_by', String, nullable=False), col('created_at', nullable=False), col('campaign_id', String),
-    col('approved_by'), col('approved_at'))
-personalization_campaigns = table('personalization_campaigns', col('id', String, primary_key=True),
-    col('source_job_id', String, nullable=False), col('source_run_version', String, nullable=False),
-    col('source_manifest_sha256', String, nullable=False, unique=True), col('source_candidate_ids', Text, nullable=False),
-    col('execution_candidate_ids', Text, nullable=False), col('execution_candidate_ids_sha256', String, nullable=False),
-    col('source_candidate_count', Integer, nullable=False), col('company_count', Integer, nullable=False),
-    col('hotel_count', Integer, nullable=False), col('criteria_json', Text, nullable=False),
-    col('status', String, nullable=False), col('created_by', String, nullable=False), col('created_at', nullable=False),
-    col('approved_by'), col('approved_at'), col('authorization_id', String), col('last_checkpoint_at'), col('completed_at'))
 sessions = table('sessions', col('token_hash', String, primary_key=True), col('csrf_hash'), col('email'),
     col('expires_at'), col('created_at'))
 auth_attempts = table('auth_attempts', col('id', String, primary_key=True), col('source', String, index=True),
@@ -155,11 +113,6 @@ questionnaires = table('questionnaires', col('id', String, primary_key=True), co
 report_reviews = table('report_reviews', col('id', String, primary_key=True),
     Column('report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), nullable=False, index=True), col('document_sha256', String, nullable=False),
     col('decision', String, nullable=False), col('reviewer_email', String, nullable=False), col('reviewed_at', nullable=False), col('note'))
-invitation_corrections = table('invitation_corrections', col('id', String, primary_key=True),
-    Column('invitation_id', String, ForeignKey(f'{SCHEMA}.invitations.id'), nullable=False, index=True),
-    col('version', Integer, nullable=False), col('source_sha256', String, nullable=False), col('proposed_sha256', String, nullable=False),
-    col('subject'), col('body'), col('recipient'), col('evidence'), col('package', LargeBinary), col('status', String, nullable=False),
-    col('created_by', String, nullable=False), col('created_at', nullable=False), col('approved_by'), col('approved_at'))
 invitation_generation_batches = table('invitation_generation_batches',
     Column('batch_id', String, ForeignKey(f'{SCHEMA}.batches.id'), primary_key=True),
     col('status', String, nullable=False), col('selection_snapshot', Text, nullable=False),
@@ -209,24 +162,10 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
 }), (2, 'lean-operational-evidence-references', {
     'candidates': {'source_ref': 'TEXT', 'source_checksum': 'TEXT'},
     'contacts': {'source_ref': 'TEXT', 'source_checksum': 'TEXT'}
-}), (3, 'bounded-personalization-claims-and-outcomes', {
-    'candidates': {
-        'personalization_outcome': 'TEXT',
-        'personalization_attempts': 'INTEGER NOT NULL DEFAULT 0',
-        'personalization_retry_after': 'TEXT',
-        'personalization_lease_token': 'TEXT',
-        'personalization_lease_until': 'TEXT'
-    }
-}), (4, 'multi-admin-pilot-and-versioned-report-review', {
+}), (3, 'obsolete-personalization-ledger-retired', {}), (4, 'multi-admin-pilot-and-versioned-report-review', {
     'reports': {'approval_required': 'BOOLEAN NOT NULL DEFAULT TRUE'},
     'invitations': {'questionnaire_id': 'TEXT'}
-}), (5, 'evidence-quality-gate-and-versioned-pilot-review', {
-    'candidates': {'personalization_quality_status': "TEXT NOT NULL DEFAULT 'UNVERIFIED'", 'personalization_quality_errors': "TEXT NOT NULL DEFAULT '[]'"},
-    'batches': {'pilot_review_status': "TEXT NOT NULL DEFAULT 'NOT_REQUIRED'", 'pilot_review_sha256': 'TEXT', 'pilot_reviewed_by': 'TEXT', 'pilot_reviewed_at': 'TEXT'},
-    'invitations': {'researcher_name': 'TEXT', 'university_affiliation': 'TEXT', 'reply_to': 'TEXT'}
-}), (6, 'audited-semantic-personalization-ledger', {
-    'candidates': {'personalization_version': "INTEGER NOT NULL DEFAULT 0", 'personalization_analysis_version': 'TEXT', 'personalization_fingerprint': 'TEXT'}
-}), (7, 'versioned-invitation-template-and-sender-identity', {
+}), (5, 'obsolete-personalization-quality-retired', {}), (6, 'obsolete-personalization-version-retired', {}), (7, 'versioned-invitation-template-and-sender-identity', {
     'email_templates': {'template_kind': "TEXT NOT NULL DEFAULT 'REPORT'", 'reply_to': 'TEXT',
         'researcher_name': 'TEXT', 'university_affiliation': 'TEXT'},
     'invitations': {'sender_email': 'TEXT'}
@@ -241,14 +180,10 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     }
 }), (10, 'immutable-report-regeneration-versions', {
     'reports': {'renderer_version': 'TEXT', 'regenerated_from': 'TEXT'}
-}), (11, 'historical-screening-personalization-campaign', {
-    'personalization_authorizations': {'campaign_id': 'TEXT'}
-}), (12, 'candidate-name-id-pagination-index', {}), (13, 'dated-evidence-backed-recipient-authorization', {
+}), (11, 'obsolete-personalization-campaign-retired', {}), (12, 'candidate-name-id-pagination-index', {}), (13, 'dated-evidence-backed-recipient-authorization', {
     'contacts': {'verified_at': 'TEXT', 'verification_reason': 'TEXT', 'authorization_reason': 'TEXT'}
 }), (14, 'durable-chunked-invitation-generation', {}), (15, 'audited-manual-invitation-lifecycle', {
-    'batches': {'discarded_at': 'TEXT', 'discarded_by': 'TEXT', 'discard_reason': 'TEXT',
-        'first_downloaded_at': 'TEXT', 'last_downloaded_at': 'TEXT', 'last_downloaded_by':'TEXT',
-        'download_count': "INTEGER NOT NULL DEFAULT 0"},
+    'batches': {'discarded_at': 'TEXT', 'discarded_by': 'TEXT', 'discard_reason': 'TEXT'},
     'invitations': {'manual_sent_at': 'TEXT', 'manual_sent_by': 'TEXT', 'manual_send_note': 'TEXT',
         'manual_send_corrected_at':'TEXT','manual_send_corrected_by':'TEXT',
         'provider_message_id': 'TEXT'}
@@ -262,7 +197,10 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     (23, 'incremental-contact-eligibility-projection', {}),
     (24, 'case-insensitive-contact-email-invalidation-index', {}),
     (25, 'case-insensitive-suppression-email-lookup-index', {}),
-    (26, 'simplified-public-business-invitation-eligibility', {})]
+    (26, 'simplified-public-business-invitation-eligibility', {}),
+    (27, 'invitation-sending-groups', {'invitations': {'sending_group': 'INTEGER'}}),
+    (28, 'universal-invitation-greeting', {}),
+    (29, 'remove-personalization-download-tracking-and-corrections', {})]
 
 class Database:
     def __init__(self, url=None):
@@ -283,6 +221,36 @@ class Database:
         with self._initialization_connection() as c:
             if self.postgres:
                 c.execute(text(f'CREATE SCHEMA IF NOT EXISTS {SCHEMA}'))
+            # Never run earlier schema migrations over obsolete payloads before
+            # the external backup/archive has been verified.
+            inspector=inspect(c)
+            present=set(inspector.get_table_names(schema='public')) if self.postgres else set(inspector.get_table_names())
+            legacy_v1_tables={'website_pages','responses','outreach','contacts','discovery_records','website_snapshots','companies'}
+            obsolete_v2_tables={'personalization_attempts','personalization_versions','personalization_runs',
+                'personalization_authorizations','personalization_campaigns','invitation_corrections'}
+            obsolete_column_names={'personalization','personalization_status','personalization_quality_status',
+                'personalization_quality_errors','personalization_at','personalization_error','personalization_outcome',
+                'personalization_version','personalization_analysis_version','personalization_fingerprint',
+                'personalization_attempts','personalization_retry_after','personalization_lease_token',
+                'personalization_lease_until','download_count','first_downloaded_at','last_downloaded_at','last_downloaded_by','exported_at'}
+            has_legacy=bool(present & legacy_v1_tables) if self.postgres else False
+            v2_present=set(inspector.get_table_names(schema=SCHEMA if self.postgres else None))
+            has_legacy |= bool(v2_present & obsolete_v2_tables)
+            for table_name in ('candidates','invitations','batches'):
+                if table_name in v2_present:
+                    schema_name=SCHEMA if self.postgres else None
+                    has_legacy |= bool({column['name'] for column in inspector.get_columns(table_name,schema=schema_name)} & obsolete_column_names)
+            if 'events' in v2_present:
+                has_legacy |= bool(c.scalar(text(f"SELECT EXISTS(SELECT 1 FROM {SCHEMA + '.' if self.postgres else ''}events WHERE event='INVITATION_PACKAGE_DOWNLOADED')")))
+            if {'invitation_generation_items','invitation_generation_batches','batches'} <= v2_present:
+                has_legacy |= bool(c.scalar(text(f"""SELECT EXISTS(SELECT 1 FROM {SCHEMA + '.' if self.postgres else ''}invitation_generation_items i
+                    JOIN {SCHEMA + '.' if self.postgres else ''}invitation_generation_batches g ON g.batch_id=i.batch_id
+                    JOIN {SCHEMA + '.' if self.postgres else ''}batches b ON b.id=g.batch_id
+                    WHERE g.status IN ('COMPLETED','COMPLETED_WITH_EXCLUSIONS') AND b.package IS NOT NULL
+                    AND (i.id IS NOT NULL OR COALESCE(g.selection_snapshot,'{{}}')!='{{}}'
+                         OR COALESCE(g.excluded_snapshot,'[]')!='[]'))""")))
+            if has_legacy and os.environ.get('OUTREACH_LEGACY_ARCHIVE_VERIFIED')!='true':
+                raise RuntimeError('Verify the external legacy archive and set OUTREACH_LEGACY_ARCHIVE_VERIFIED=true before schema cleanup')
             metadata.create_all(c)
             if self.postgres:
                 c.execute(text(f'LOCK TABLE {SCHEMA}.schema_migrations IN EXCLUSIVE MODE'))
@@ -290,6 +258,8 @@ class Database:
                 if c.execute(select(schema_migrations.c.version).where(schema_migrations.c.version == version)).first():
                     continue
                 for table_name, columns in changes.items():
+                    if table_name not in {table.name for table in metadata.tables.values()}:
+                        continue
                     existing = {column['name'] for column in inspect(c).get_columns(table_name, schema=SCHEMA if self.postgres else None)}
                     for column_name, sql_type in columns.items():
                         if column_name not in existing:
@@ -328,26 +298,6 @@ class Database:
                             c.execute(text('ALTER TABLE reports_v9_new RENAME TO reports'))
                         c.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_reports_active_job '
                                        'ON reports (job_id) WHERE is_active = 1'))
-                if version == 5:
-                    # The release migration assesses existing READY records
-                    # without changing their personalization or invitation history.
-                    from .quality import quality_reasons
-                    import json
-                    rows=c.execute(select(candidates.c.id,candidates.c.personalization,candidates.c.website)
-                        .where(candidates.c.personalization_status=='READY')).mappings().all()
-                    for row in rows:
-                        p={}
-                        try:
-                            p=json.loads(row['personalization'] or '{}') if isinstance(row['personalization'],str) else (row['personalization'] or {})
-                            from .template import validate
-                            validate(p,row['website'])
-                            failures=[]
-                        except (ValueError,TypeError):
-                            failures=quality_reasons(p)
-                            if not failures: failures=['INSUFFICIENT_EVIDENCE']
-                        c.execute(candidates.update().where(candidates.c.id==row['id']).values(
-                            personalization_quality_status='PASS' if not failures else 'FAIL',
-                            personalization_quality_errors=json.dumps(failures,separators=(',',':'))))
                 if version == 10:
                     if self.postgres:
                         constraints = inspect(c).get_unique_constraints('reports', schema=SCHEMA)
@@ -386,63 +336,10 @@ class Database:
                 if version == 16:
                     self._remove_unique_invitation_candidate(c)
                 if version == 26:
-                    # Eligibility semantics changed; rebuild the existing projection
-                    # once before serving reads under the new predicate.
                     c.execute(contact_eligibility_state.update().where(
                         contact_eligibility_state.c.id==1).values(initialized=False,updated_at=now()))
-                if version in (18, 19, 20, 21):
-                    # Preserve the versioned template history. Replace only the
-                    # exact built-in legacy default; custom/admin-edited copy is
-                    # left for an administrator to review and activate manually.
-                    from .template import (DEFAULT_INVITATION_BODY, DEFAULT_INVITATION_SUBJECT,
-                        PREVIOUS_PROFESSOR_INVITATION_BODY, LEGACY_DEFAULT_INVITATION_BODY,
-                        LEGACY_DEFAULT_INVITATION_SUBJECT)
-                    import re, uuid
-                    migration_body=(DEFAULT_INVITATION_BODY if version==21
-                        else PREVIOUS_PROFESSOR_INVITATION_BODY)
-                    active=c.execute(select(email_templates).where(
-                        email_templates.c.template_kind=='INVITATION',email_templates.c.active.is_(True))).mappings().first()
-                    normalize_copy=lambda value: re.sub(r'\s+',' ',value or '').strip()
-                    legacy_variants=(LEGACY_DEFAULT_INVITATION_BODY,
-                        LEGACY_DEFAULT_INVITATION_BODY.replace('\nBest regards\n','\nBest regards,\n'))
-                    known_legacy_copy=(active and active['subject']==LEGACY_DEFAULT_INVITATION_SUBJECT
-                        and normalize_copy(active['body']) in {normalize_copy(value) for value in legacy_variants})
-                    should_activate=(active and active['body']==LEGACY_DEFAULT_INVITATION_BODY) if version==18 else known_legacy_copy
-                    if version==20:
-                        # Promote only the exact built-in legacy text or the known
-                        # labeled professor copy. Keep historical rows and drafts.
-                        normalized_legacy_copy=(active and active['subject']==LEGACY_DEFAULT_INVITATION_SUBJECT
-                            and re.sub(r'[^a-z0-9{} ]','',normalize_copy(active['body']).casefold()) in {
-                                re.sub(r'[^a-z0-9{} ]','',normalize_copy(value).casefold())
-                                for value in legacy_variants})
-                        labeled_professor_copy=('{{label}}'+migration_body)
-                        known_labeled_professor=(active and active['subject']==DEFAULT_INVITATION_SUBJECT
-                            and active['body']==labeled_professor_copy)
-                        should_activate=bool(normalized_legacy_copy or known_labeled_professor)
-                    if version==21:
-                        # Only replace the exact prior professor-approved V20
-                        # template. Preserve customized templates, all history,
-                        # candidate personalization records, and invitations.
-                        already_current=bool(active and active['subject']==DEFAULT_INVITATION_SUBJECT
-                            and active['body']==DEFAULT_INVITATION_BODY)
-                        should_activate=bool(not already_current and active
-                            and active['subject']==DEFAULT_INVITATION_SUBJECT
-                            and active['body']==PREVIOUS_PROFESSOR_INVITATION_BODY)
-                    if should_activate:
-                        next_version=(c.scalar(select(func.max(email_templates.c.version)).where(
-                            email_templates.c.template_kind=='INVITATION')) or 0)+1
-                        ident='email-template-'+uuid.uuid4().hex
-                        c.execute(email_templates.update().where(email_templates.c.id==active['id']).values(active=False))
-                        c.execute(email_templates.insert().values(id=ident,version=next_version,
-                            subject=DEFAULT_INVITATION_SUBJECT,body=migration_body,
-                            sender=active['sender'],sender_name=active['sender_name'],active=True,
-                            created_by=f'system:migration-v{version}',created_at=now(),template_kind='INVITATION',
-                            reply_to=active['reply_to'],researcher_name=active['researcher_name'],
-                            university_affiliation=active['university_affiliation']))
-                        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,
-                            event='EMAIL_TEMPLATE_VERSION_ACTIVATED',
-                            detail='{"kind":"INVITATION","version":%d,"created_by":"system:migration-v%d"}'%(next_version,version),
-                            created_at=now()))
+                if version == 29:
+                    self._remove_obsolete_data(c)
                 c.execute(schema_migrations.insert().values(version=version, name=name, applied_at=now()))
         if self.postgres:
             self._apply_online_candidate_index_migration()
@@ -464,6 +361,43 @@ class Database:
             # state remains false and the next process safely retries.
             from .service import backfill_contact_eligibility_cache
             backfill_contact_eligibility_cache(self)
+
+    def _remove_obsolete_data(self, connection):
+        schema = f'{SCHEMA}.' if self.postgres else ''
+        inspector = inspect(connection)
+        names = set(inspector.get_table_names(schema=SCHEMA if self.postgres else None))
+        legacy_names = set(inspector.get_table_names(schema='public')) if self.postgres else set()
+        if 'events' in names and 'event' in {c['name'] for c in inspector.get_columns('events', schema=SCHEMA if self.postgres else None)}:
+            connection.execute(text(f"DELETE FROM {schema}events WHERE event='INVITATION_PACKAGE_DOWNLOADED'"))
+        if {'invitation_generation_items','invitation_generation_batches','batches'} <= names:
+            connection.execute(text(f"""DELETE FROM {schema}invitation_generation_items
+                WHERE batch_id IN (SELECT g.batch_id FROM {schema}invitation_generation_batches g
+                JOIN {schema}batches b ON b.id=g.batch_id
+                WHERE g.status IN ('COMPLETED','COMPLETED_WITH_EXCLUSIONS') AND b.package IS NOT NULL)"""))
+            connection.execute(text(f"""UPDATE {schema}invitation_generation_batches
+                SET selection_snapshot='{{}}', excluded_snapshot='{{}}'
+                WHERE status IN ('COMPLETED','COMPLETED_WITH_EXCLUSIONS') AND batch_id IN
+                (SELECT id FROM {schema}batches WHERE package IS NOT NULL)"""))
+        for name in ('personalization_attempts','personalization_versions','personalization_runs',
+                     'personalization_authorizations','personalization_campaigns','invitation_corrections'):
+            if name in names:
+                connection.execute(text(f'DROP TABLE {schema}{name}'))
+        # Child-first order; deliberately no CASCADE so any active dependency aborts startup.
+        for name in ('website_pages','responses','outreach','contacts','discovery_records',
+                     'website_snapshots','companies'):
+            if name in legacy_names:
+                prefix = 'public.' if self.postgres else ''
+                connection.execute(text(f'DROP TABLE {prefix}{name}'))
+        for table_name in ('candidates','invitations','batches'):
+            if table_name not in names: continue
+            columns={c['name'] for c in inspector.get_columns(table_name,schema=SCHEMA if self.postgres else None)}
+            obsolete={'personalization','personalization_status','personalization_quality_status',
+                'personalization_quality_errors','personalization_at','personalization_error','personalization_outcome',
+                'personalization_version','personalization_analysis_version','personalization_fingerprint',
+                'personalization_attempts','personalization_retry_after','personalization_lease_token',
+                'personalization_lease_until','download_count','first_downloaded_at','last_downloaded_at','last_downloaded_by','exported_at'}
+            for column in sorted(columns & obsolete):
+                connection.execute(text(f'ALTER TABLE {schema}{table_name} DROP COLUMN {column}'))
 
     def _remove_unique_invitation_candidate(self, connection):
         """Allow immutable draft versions while retaining candidate lookup indexes."""
@@ -517,9 +451,7 @@ class Database:
             form_url TEXT,
             template_version TEXT,
             questionnaire_id TEXT,
-            personalization TEXT,
             generated_at TEXT,
-            exported_at TEXT,
             send_status TEXT,
             consent_status TEXT,
             authority TEXT,
@@ -535,7 +467,8 @@ class Database:
             manual_send_corrected_by TEXT,
             provider_message_id TEXT
         )'''))
-        columns = [column['name'] for column in inspect(connection).get_columns('invitations')]
+        columns = [column['name'] for column in inspect(connection).get_columns('invitations')
+            if column['name'] not in {'personalization','exported_at'}]
         names = ', '.join(f'"{name}"' for name in columns)
         connection.execute(text(f'INSERT INTO invitations_v16_new ({names}) SELECT {names} FROM invitations'))
         connection.execute(text('DROP TABLE invitations'))
@@ -772,31 +705,6 @@ class Database:
                 if acquired:
                     c.execute(text('SELECT pg_advisory_unlock(824761934)'))
                     c.commit()
-    @contextmanager
-    def personalization_batch_lock(self):
-        """One PostgreSQL session owns personalization work across restarts."""
-        if not self.postgres:
-            yield True
-            return
-        with self.engine.connect() as c:
-            acquired = bool(c.scalar(text('SELECT pg_try_advisory_lock(824761934)')))
-            try:
-                yield acquired
-            finally:
-                if acquired:
-                    c.execute(text('SELECT pg_advisory_unlock(824761934)'))
-                    c.commit()
-    def personalization_batch_active(self):
-        """Check global activity without relying on this web process's memory."""
-        if not self.postgres:
-            return False
-        with self.engine.connect() as c:
-            acquired = bool(c.scalar(text('SELECT pg_try_advisory_lock(824761934)')))
-            if acquired:
-                c.execute(text('SELECT pg_advisory_unlock(824761934)'))
-                c.commit()
-                return False
-            return True
     def upsert(self, c, relation, rows, keys=('id',), update=True):
         if not rows: return
         if self.postgres:

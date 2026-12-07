@@ -17,8 +17,7 @@ from .package import build_package
 from .template import BULK_SUBJECT, render
 from outreach_agent.google_forms_integration import prefilled_form_url
 
-MAX_ITEMS = 3_055
-DEFAULT_CHUNK_SIZE = 25
+DEFAULT_CHUNK_SIZE = 250
 MAX_BATCH_ATTEMPTS = 8
 HEARTBEAT_STALE_AFTER = timedelta(minutes=2)
 WORKER_LEASE = timedelta(minutes=3)
@@ -33,24 +32,22 @@ def worker_limits():
         size=int(os.environ.get('OUTREACH_INVITATION_GENERATION_CHUNK_SIZE',str(DEFAULT_CHUNK_SIZE)))
     except (TypeError,ValueError) as exc:
         raise ValueError('Invitation generation worker limits must be integers') from exc
-    if not 1<=chunks<=4 or not 1<=size<=100:
+    if not 1<=chunks<=4 or not 1<=size<=1000:
         raise ValueError('Invitation generation worker limits exceed safe bounds')
     return chunks,size
 
 
 def _fingerprint(row):
     fields = ('id', 'kind', 'name', 'website', 'domain', 'industry', 'location', 'suppressed',
-              'website_status', 'qualification', 'fixture', 'personalization',
-              'personalization_status', 'personalization_quality_status', 'personalization_quality_errors',
-              'personalization_version', 'personalization_analysis_version', 'personalization_fingerprint')
+              'website_status', 'qualification', 'fixture')
     return sha(dump({key: row.get(key) for key in fields}))
 
 
-def enqueue(db, selection, request_key):
+def enqueue(db, selection, request_key, sender_identity=None):
     """Validate the reviewed preview and durably snapshot the eligible candidates."""
     if not isinstance(request_key, str) or not 16 <= len(request_key) <= 128:
         raise ValueError('A stable request key is required')
-    if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256'}:
+    if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256', 'recipients_per_file'}:
         raise ValueError('Invalid selection')
     if not selection.get('preview_sha256'):
         raise ValueError('Review the current recipient preview before generating a batch')
@@ -71,24 +68,40 @@ def enqueue(db, selection, request_key):
                     'idempotent_replay': True}
 
         context = {}
-        review = service._preview_in_transaction(c, selection, context=context)
+        review_selection={k:v for k,v in selection.items() if k!='recipients_per_file'}
+        review = service._preview_in_transaction(c, review_selection, context=context)
         if review['preview_sha256'] != selection['preview_sha256']:
             raise ValueError('Recipient eligibility changed after review; refresh the preview before generating')
-        if review['valid_recipient_count'] > MAX_ITEMS:
-            raise ValueError(f'One durable invitation batch is limited to {MAX_ITEMS} eligible recipients')
+        recipients_per_file=selection_core.get('recipients_per_file',250)
+        if type(recipients_per_file) is not int or not 1<=recipients_per_file<=10000:
+            raise ValueError('Recipients per Excel file must be an integer from 1 to 10000')
         eligible = context.get('eligible', [])
         if not eligible:
             raise ValueError('No eligible invitations: ' + dump(review['excluded']) + '; no invitations were created')
 
         questionnaire = context.get('questionnaire')
         template = context.get('invitation_template')
+        if template:template=dict(template)
+        else:
+            from .template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+            import os
+            template={'subject':DEFAULT_INVITATION_SUBJECT,'body':DEFAULT_INVITATION_BODY,
+                'reply_to':os.environ.get('OUTREACH_REPLY_TO',''),
+                'researcher_name':os.environ.get('OUTREACH_RESEARCHER_NAME',''),
+                'university_affiliation':os.environ.get('OUTREACH_UNIVERSITY_AFFILIATION','')}
+        import os
+        fallback_email=(sender_identity or {}).get('email') or os.environ.get('OUTREACH_INVITATION_SENDER') or os.environ.get('OUTREACH_REPLY_TO')
+        fallback_name=(sender_identity or {}).get('full_name') or os.environ.get('OUTREACH_RESEARCHER_NAME','')
+        if not template.get('sender'):template['sender']=fallback_email
+        if not template.get('sender_name'):template['sender_name']=fallback_name
         batch_id = 'batch-' + uuid.uuid4().hex
         stamp = now()
         snapshot = {
             'selection_hash': selection_hash,
             'questionnaire': dict(questionnaire) if questionnaire else None,
-            'template': dict(template) if template else None,
+            'template': template,
             'bulk_subject': BULK_SUBJECT,
+            'recipients_per_file': recipients_per_file,
             'selection': selection_core,
         }
         c.execute(batches.insert().values(id=batch_id, request_key=request_key, selection_hash=selection_hash,
@@ -100,10 +113,9 @@ def enqueue(db, selection, request_key):
         items = []
         choices = selection_core.get('recipient_choices') or {}
         for ordinal, (row, recipient) in enumerate(eligible):
-            frozen = dict(row)
             items.append({'id': f'{batch_id}-item-{ordinal:04d}', 'batch_id': batch_id, 'ordinal': ordinal,
-                'candidate_id': row['id'], 'candidate_snapshot': dump({'row': frozen,
-                    'fingerprint': _fingerprint(frozen), 'recipient_choice': choices.get(row['id'])}),
+                'candidate_id': row['id'], 'candidate_snapshot': dump({
+                    'fingerprint': _fingerprint(row), 'recipient_choice': choices.get(row['id'])}),
                 'recipient': recipient, 'status': 'PENDING', 'created_at': stamp})
             if len(items) == 100:
                 c.execute(invitation_generation_items.insert(), items)
@@ -119,14 +131,13 @@ def enqueue(db, selection, request_key):
 
 
 def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
-    p = parse(row['personalization'])
     fields = parse(questionnaire['field_map']) if questionnaire else {}
     form_url = questionnaire['form_url'] if questionnaire else None
     entry_id = fields.get('invitation_reference_entry_id') if questionnaire else None
     invitation_id = 'inv-' + uuid.uuid4().hex
     reference = 'GEO-' + secrets.token_hex(16).upper()
     url = prefilled_form_url(reference, form_url=form_url, entry_id=entry_id)
-    subject, body = render(row['name'], row['website'], p, url, reference, record=row, template_config=template)
+    subject, body = render(row['name'], url, reference, template_config=template)
     if not saved_contact or (saved_contact.get('email') or '').strip().casefold() != recipient.strip().casefold():
         raise ValueError('Selected recipient contact disappeared while preparing the draft')
     authority = {'method': 'PUBLIC_FIRST_PARTY_EVIDENCE', 'website': row['website'],
@@ -144,20 +155,20 @@ def _invitation_row(c, row, recipient, template, questionnaire, saved_contact):
     env = __import__('os').environ
     return dict(id=invitation_id, candidate_id=row['id'], batch_id=None, reference=reference,
         recipient=recipient, website=row['website'], company_name=row['name'], subject=subject, body=body,
-        form_url=url, template_version=(f"invitation-template-v{template['version']}" if template else service.VERSION),
+        form_url=url, template_version=(f"invitation-template-v{template['version']}" if template and template.get('version') else service.VERSION),
         questionnaire_id=questionnaire['id'] if questionnaire else None,
         researcher_name=(template['researcher_name'] if template else env.get('OUTREACH_RESEARCHER_NAME')),
         university_affiliation=(template['university_affiliation'] if template else env.get('OUTREACH_UNIVERSITY_AFFILIATION')),
         reply_to=(template['reply_to'] if template else env.get('OUTREACH_REPLY_TO')),
         sender_name=(template.get('sender_name') if template else (env.get('OUTREACH_INVITATION_SENDER_NAME') or env.get('OUTREACH_RESEARCHER_NAME'))),
         sender_email=(template['sender'] if template else (env.get('OUTREACH_INVITATION_SENDER') or env.get('OUTREACH_REPLY_TO'))),
-        personalization=dump(p), generated_at=now(), exported_at=None, send_status='DRAFT_GENERATED',
+        generated_at=now(), send_status='DRAFT_GENERATED',
         consent_status='NOT_RECEIVED', authority=dump(authority))
 
 
 def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
-    if type(chunk_size) is not int or not 1 <= chunk_size <= 100:
-        raise ValueError('Invitation generation chunk size must be between 1 and 100')
+    if type(chunk_size) is not int or not 1 <= chunk_size <= 1000:
+        raise ValueError('Invitation generation chunk size must be between 1 and 1000')
     token = uuid.uuid4().hex
     stamp = now()
     finalization=None
@@ -208,6 +219,7 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                     if (contact.get('email') or '').strip().casefold() == item['recipient'].strip().casefold()), None)
                 invitation = _invitation_row(c, row, item['recipient'], config, questionnaire, saved_contact)
                 invitation['batch_id'] = gen['batch_id']
+                invitation['sending_group'] = item['ordinal'] // snapshot.get('recipients_per_file',250) + 1
             except (ValueError, TypeError) as exc:
                 item_updates.append({'_item_id':item['id'],'_status':'FAILED',
                     '_invitation_id':None,'_error':str(exc)[:500]})
@@ -247,7 +259,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             return {'batch_id': gen['batch_id'], 'status': 'PROCESSING',
                     'completed_items': gen['completed_items'] + len(pending), 'total_items': gen['total_items']}
         invitations_for_package = [dict(r) for r in c.execute(select(invitations).where(
-            invitations.c.batch_id == gen['batch_id']).order_by(invitations.c.company_name)).mappings()]
+            invitations.c.batch_id == gen['batch_id']).order_by(invitations.c.sending_group,
+                invitations.c.company_name,invitations.c.id)).mappings()]
         excluded = parse(gen['excluded_snapshot'])
         for item in c.execute(select(invitation_generation_items).where(
                 invitation_generation_items.c.batch_id == gen['batch_id'],
@@ -278,7 +291,8 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
                     lease_until=(datetime.now(timezone.utc)+WORKER_LEASE).isoformat())).rowcount
             if changed!=1:raise RuntimeError('Invitation package finalization lease was lost')
 
-    package=build_package(package_rows,excluded,bulk_subject,progress_callback=package_heartbeat)
+    package=build_package(package_rows,excluded,bulk_subject,
+        recipients_per_file=snapshot.get('recipients_per_file',250),progress_callback=package_heartbeat)
     digest=hashlib.sha256(package).hexdigest()
     final_status='COMPLETED_WITH_EXCLUSIONS' if has_exclusions else 'COMPLETED'
     with db.transaction(serialized=True) as c:
@@ -295,7 +309,9 @@ def process_one(db, *, chunk_size=DEFAULT_CHUNK_SIZE, batch_id=None):
             invitation_generation_batches.c.lease_token==lease_token,
             invitation_generation_batches.c.status=='FINALIZING').values(
                 status=final_status,lease_token=None,lease_until=None,updated_at=now(),
-                last_heartbeat_at=now(),error=None))
+                last_heartbeat_at=now(),error=None,selection_snapshot='{}',excluded_snapshot='[]'))
+        c.execute(invitation_generation_items.delete().where(
+            invitation_generation_items.c.batch_id==batch_id))
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=batch_id,event='INVITATION_BATCH_GENERATED',
             detail=dump({'count':len(package_rows),'excluded':service.recipient_exclusion_count(excluded),'package_sha256':digest}),created_at=now()))
     return {'batch_id':batch_id,'status':final_status,'completed_items':total_items,
@@ -378,10 +394,11 @@ def progress(db, batch_id):
         heartbeat=gen.get('last_heartbeat_at')
         checkpoint=gen.get('updated_at')
         display_status=generation_display_status(dict(gen))
+        finalized=gen['status'] in {'COMPLETED','COMPLETED_WITH_EXCLUSIONS'} and batch.get('package') is not None
         return {'batch_id':batch_id,'status':gen['status'],'completed_items':gen['completed_items'],
-                'completed_count':sum(state_counts.get(key,0) for key in completed),
+                'completed_count':gen['completed_items'] if finalized else sum(state_counts.get(key,0) for key in completed),
                 'pending_items':state_counts.get('PENDING',0),'processing_items':state_counts.get('PROCESSING',0),
-                'generated_items':state_counts.get('GENERATED',0),'failed_items':state_counts.get('FAILED',0),
+                'generated_items':count if finalized else state_counts.get('GENERATED',0),'failed_items':state_counts.get('FAILED',0),
                 'skipped_items':state_counts.get('SKIPPED',0),
                 'total_items':gen['total_items'],'invitation_count':count,'error':gen['error'],
                 'display_status':display_status,'last_heartbeat_at':heartbeat,'last_checkpoint_at':checkpoint,

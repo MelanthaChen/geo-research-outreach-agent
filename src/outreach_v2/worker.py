@@ -183,7 +183,7 @@ def research_step(db,job,engine_factory):
             'invitation_recipient':inv['recipient'],
             'profile_type':'owner_controlled_test' if candidate['fixture'] else ('hotel_property' if candidate['kind']=='hotel' else 'business_company'),
             'identity':{'name':inv['company_name'],'website':inv['website'],'industry':candidate['industry'],'location':candidate['location']},
-            'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':'YES','research_authorization':'YES','representative_email':submission.get('representative_email'),
+            'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v3' if submission.get('interest')=='NOT_ASKED' else 'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':submission.get('interest'),'research_authorization':submission.get('authorization'),'representative_email':submission.get('representative_email'),
                 'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission else None),
                 'owner_identity_binding':binding},
             }
@@ -444,45 +444,16 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
                     transition(c,job['id'],status=status,error=error,next_attempt_at=later(min(3600,60*2**min(job['attempts'],6))))
         finally:
             with db.transaction() as c:c.execute(jobs.update().where(jobs.c.id==job['id'],jobs.c.lease_token==job['lease_token']).values(lease_until=None,lease_token=None))
-    personalization_backfill=None;personalization_error=None
-    if response_selector or job_selector:
-        personalization_backfill={'status':'DISABLED','disabled':True,'attempted':0,
-            'reason':'Exact-response/job invocations cannot claim unrelated personalization work.'}
-    else:
-      try:
-        # Existing scheduled worker doubles as a bounded, pre-consent V1
-        # personalization checkpoint. This path never contacts the GEO Engine.
-        from .personalization import backfill
-        env=__import__('os').environ
-        # Paid work is never performed by the recurring full worker. A pilot
-        # must use the dedicated personalization-only command and an exact ID
-        # allowlist; an empty allowlist always fails closed in backfill().
-        if env.get('OUTREACH_AI_PERSONALIZATION_SCHEDULED_ENABLED','false').strip().casefold() in {'1','true','yes','on'}:
-            personalization_backfill=backfill(db,
-                limit=min(5,int(env.get('OUTREACH_AI_PERSONALIZATION_MAX_CANDIDATES_PER_RUN','5'))),
-                concurrency=1,time_budget_seconds=25,
-                authorized_candidate_ids=[x.strip() for x in env.get('OUTREACH_AI_PERSONALIZATION_COHORT_CANDIDATE_IDS','').split(',') if x.strip()],
-                selected_candidate_ids=[x.strip() for x in env.get('OUTREACH_AI_PERSONALIZATION_REPROCESS_CANDIDATE_IDS','').split(',') if x.strip()])
-        else:
-            personalization_backfill={'status':'DISABLED','disabled':True,'attempted':0,
-                'reason':'Personalization is isolated from the recurring full worker.'}
-        processed+=personalization_backfill['attempted']
-      except Exception:
-        personalization_error='Bounded candidate batch failed; claimed candidates remain recoverable'
-        errors.append('Personalization backfill: '+personalization_error)
     consent_status='ATTENTION_REQUIRED' if subsystem_errors['consent'] else 'COMPLETED'
-    personalization_status=('ATTENTION_REQUIRED' if personalization_error else
-        (personalization_backfill or {}).get('status','COMPLETED'))
     result={'worker_run_id':run_id,'invocation_status':'COMPLETED' if not errors else 'ATTENTION_REQUIRED',
             'status':'COMPLETED' if not errors else 'ATTENTION_REQUIRED','processed_stages':processed,'errors':errors,
             'subsystems':{
                 'consent':{'status':consent_status,'errors':subsystem_errors['consent']},
-                'personalization':{'status':personalization_status,'batch':personalization_backfill,'error':personalization_error},
                 'research':{'status':'ATTENTION_REQUIRED' if subsystem_errors['research'] else 'COMPLETED','errors':subsystem_errors['research']},
                 'report':{'status':'ATTENTION_REQUIRED' if subsystem_errors['report'] else 'COMPLETED','errors':subsystem_errors['report']},
                 'delivery':{'status':'ATTENTION_REQUIRED' if subsystem_errors['delivery'] else 'COMPLETED','errors':subsystem_errors['delivery']},
             },
-            'personalization_backfill':personalization_backfill}
+            }
     with db.transaction() as c:c.execute(worker_runs.update().where(worker_runs.c.id==run_id).values(finished_at=now(),status=result['status'],detail=dump(result)))
     return result
 

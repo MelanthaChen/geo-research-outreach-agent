@@ -1,21 +1,26 @@
-"""One native Word email merge, identical CSV/XLSX schemas, no send claims."""
+"""One Word mail-merge template and split Excel recipient files."""
 from __future__ import annotations
-import csv,io,json,zipfile
+import io,json,zipfile
 from docx import Document
 from docx.shared import Inches,Pt
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
-from docx.enum.text import WD_BREAK
 from openpyxl import Workbook
 
 BASE=('invitation_id','company_id','company_name','recipient_email','Email Address','email_subject',
-      'bulk_subject','email_body','invitation_reference','questionnaire_url','business_description','company_strength',
+      'bulk_subject','email_body','invitation_reference','questionnaire_url',
       'sender_name','sender_email','reply_to','researcher_name','university_affiliation')
 
 def field(paragraph,name):
     element=OxmlElement('w:fldSimple');element.set(qn('w:instr'),f' MERGEFIELD {name} \\* MERGEFORMAT ')
     run=OxmlElement('w:r');text=OxmlElement('w:t');text.text='«'+name+'»';run.append(text);element.append(run);paragraph._p.append(element)
+
+def hyperlink_field(paragraph):
+    link=OxmlElement('w:fldSimple')
+    link.set(qn('w:instr'),' HYPERLINK "{ MERGEFIELD questionnaire_url }" ')
+    run=OxmlElement('w:r');label=OxmlElement('w:t');label.text='Click here';run.append(label);link.append(run)
+    paragraph._p.append(link)
 
 def append_paragraph(doc,text='',style_name=None):
     """Append in constant time while keeping Word's section properties last.
@@ -52,48 +57,75 @@ def style(doc):
     normal=doc.styles['Normal'];normal.font.name='Calibri';normal.font.size=Pt(10)
     normal.paragraph_format.space_after=Pt(7)
 
-def build_package(invitations,excluded,bulk_subject,*,progress_callback=None):
+def build_package(invitations,excluded,bulk_subject,*,recipients_per_file=None,progress_callback=None):
+    split_output=recipients_per_file is not None
     paragraphs=max(len(r['body'].split('\n\n')) for r in invitations)
-    columns=BASE+tuple(f'body_paragraph_{i:02}' for i in range(1,paragraphs+1))
+    link_indices=set()
+    for inv in invitations:
+        for index,paragraph in enumerate(inv['body'].split('\n\n'),1):
+            if 'Click here' in paragraph:
+                if paragraph.count('Click here')!=1:raise ValueError('Invitation paragraph must contain one questionnaire link label')
+                link_indices.add(index)
+    if link_indices and any(sum('Click here' in p for p in inv['body'].split('\n\n'))!=1 or
+            next((i for i,p in enumerate(inv['body'].split('\n\n'),1) if 'Click here' in p),None) not in link_indices
+            for inv in invitations):
+        raise ValueError('Invitation questionnaire link placement must be consistent across the batch')
+    columns=BASE+tuple(f'body_paragraph_{i:02}' for i in range(1,paragraphs+1))+tuple(
+        name for i in sorted(link_indices) for name in (f'body_paragraph_{i:02}_prefix',f'body_paragraph_{i:02}_suffix'))
     rows=[]
     for inv in invitations:
-        p=json.loads(inv.get('personalization') or '{}');row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
-            inv['subject'],bulk_subject,inv['body'],inv['reference'],inv['form_url'],p.get('business_description',''),p.get('company_strength',''),
+        row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
+            inv['subject'],bulk_subject,inv['body'],inv['reference'],inv['form_url'],
             inv.get('sender_name'),inv.get('sender_email'),inv.get('reply_to'),inv.get('researcher_name'),inv.get('university_affiliation')]))
-        for i,value in enumerate(inv['body'].split('\n\n'),1):row[f'body_paragraph_{i:02}']=value
+        row['_sending_group']=inv.get('sending_group')
+        for i,value in enumerate(inv['body'].split('\n\n'),1):
+            row[f'body_paragraph_{i:02}']=value
+            if i in link_indices:
+                prefix,suffix=value.split('Click here',1)
+                row[f'body_paragraph_{i:02}_prefix']=prefix
+                row[f'body_paragraph_{i:02}_suffix']=suffix
         if any(len(str(v))>32767 for v in row.values()):raise ValueError('Invitation exceeds Excel cell limit')
         rows.append(row)
-    csv_buffer=io.StringIO(newline='');writer=csv.DictWriter(csv_buffer,columns,lineterminator='\r\n');writer.writeheader()
-    book=Workbook();sheet=book.active;sheet.title='Invitations';sheet.append(columns);sheet.freeze_panes='A2'
+    books=[];sheet_by_row={}
+    if recipients_per_file is None: recipients_per_file=max(1,len(rows))
+    if split_output and rows and all(row['_sending_group'] is not None for row in rows):
+        parts=sorted({row['_sending_group'] for row in rows})
+        part_rows=[(part,[row for row in rows if row['_sending_group']==part]) for part in parts]
+    else:part_rows=[(start//recipients_per_file+1,rows[start:start+recipients_per_file]) for start in range(0,len(rows),recipients_per_file)]
+    for part,part_values in part_rows:
+        book=Workbook();sheet=book.active;sheet.title='Invitations';sheet.append(columns);sheet.freeze_panes='A2'
+        books.append((part,book,sheet))
+        for row in part_values:sheet_by_row[id(row)]=sheet
     for index,row in enumerate(rows,1):
         safe={k:("'"+str(row.get(k,'')) if str(row.get(k,'')).startswith(('=','+','-','@','\t','\r')) else row.get(k,'')) for k in columns}
-        writer.writerow(safe)
+        sheet=sheet_by_row[id(row)]
         sheet.append([safe[k] for k in columns])
         if progress_callback and index%250==0:progress_callback(index,len(rows))
-    sheet.auto_filter.ref=sheet.dimensions
-    for col in ['A','B','C','D','E']:sheet.column_dimensions[col].width=32
-    xlsx=io.BytesIO();book.save(xlsx)
+    for _,_,sheet in books:
+        sheet.auto_filter.ref=sheet.dimensions
+        for col in ['A','B','C','D','E']:sheet.column_dimensions[col].width=32
+    xlsx_files=[]
+    for part,book,_ in books:
+        xlsx=io.BytesIO();book.save(xlsx);xlsx_files.append((part,xlsx.getvalue()))
     merge=Document();style(merge)
-    for i in range(1,paragraphs+1):field(append_paragraph(merge),f'body_paragraph_{i:02}')
+    for i in range(1,paragraphs+1):
+        para=append_paragraph(merge)
+        if i in link_indices:
+            field(para,f'body_paragraph_{i:02}_prefix');hyperlink_field(para)
+            field(para,f'body_paragraph_{i:02}_suffix')
+        else:field(para,f'body_paragraph_{i:02}')
     docx=io.BytesIO();merge.save(docx)
-    preview=Document();style(preview)
-    for index,inv in enumerate(invitations):
-        if index:append_paragraph(preview).add_run().add_break(WD_BREAK.PAGE)
-        append_paragraph(preview,inv['company_name'],style_name='Title')
-        append_paragraph(preview,'To: '+inv['recipient'])
-        append_paragraph(preview,'V1 subject: '+inv['subject'])
-        append_paragraph(preview,'Bulk send subject: '+bulk_subject)
-        for paragraph in inv['body'].split('\n\n'):append_paragraph(preview,paragraph)
-        if progress_callback and (index+1)%250==0:progress_callback(index+1,len(invitations))
-    rendered=io.BytesIO();preview.save(rendered)
     manifest={'template':'manual-invitation-v1/evidence-2','bulk_subject':bulk_subject,'columns':list(columns),
               'status':'DRAFT_GENERATED','sending_status':'UNVERIFIED','count':len(rows),
               'invitations':[{k:row[k] for k in ('invitation_id','company_id','company_name','recipient_email','invitation_reference','questionnaire_url')} for row in rows],
               'excluded':excluded}
     output=io.BytesIO()
     with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:
-        z.writestr('invitation-mail-merge.docx',docx.getvalue());z.writestr('invitations.xlsx',xlsx.getvalue())
-        z.writestr('invitations.csv',csv_buffer.getvalue().encode('utf-8-sig'));z.writestr('personalized-previews.docx',rendered.getvalue())
+        if split_output:
+            z.writestr('Invitation_Template.docx',docx.getvalue())
+            for part,data in xlsx_files:z.writestr(f'Part_{part:02}.xlsx',data)
+        else:
+            z.writestr('Invitation_Template.docx',docx.getvalue());z.writestr('Part_01.xlsx',xlsx_files[0][1])
         z.writestr('manifest.json',json.dumps(manifest,indent=2,ensure_ascii=False))
-        z.writestr('READ-ME.txt','Word for Mac + Outlook Desktop\n\nOpen invitation-mail-merge.docx. On Mailings choose Start Mail Merge > E-mail Messages, then Select Recipients > Use an Existing List. Select invitations.xlsx (Invitations sheet), or invitations.csv (UTF-8). Preview every record.\n\nFinish & Merge > Merge to E-Mail. To: Email Address (or recipient_email). Subject: '+bulk_subject+'. Use HTML and all records. Confirm that the selected Outlook account is the authorized researcher mailbox; its configured mailbox profile controls the actual From display name. The sender_name column is the approved study identity for review and must match that account.\n\nExport does not prove sending or receipt. Re-download this saved batch if interrupted; do not generate a new invitation. Original V1 subjects are retained in the data and previews; the shared bulk subject was authorized for this workflow.\n')
+        z.writestr('READ-ME.txt','Word for Mac + Outlook Desktop\n\nOpen Invitation_Template.docx and select the Part_XX.xlsx recipient file for the sending group. In Word Mailings, choose Start Mail Merge > E-mail Messages, then Select Recipients > Use an Existing List. Preview every record.\n\nFinish & Merge > Merge to E-Mail. Use Email Address for the To field and the approved bulk subject. Confirm the authorized researcher mailbox before sending.\n\nExport does not prove sending or receipt. Re-download the saved batch if interrupted; do not generate a new invitation.\n')
     return output.getvalue()

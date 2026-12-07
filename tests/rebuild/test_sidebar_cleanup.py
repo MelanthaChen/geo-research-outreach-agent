@@ -10,8 +10,8 @@ def test_sidebar_contains_only_the_seven_core_pages_in_order():
     nav = re.search(r'<nav>(.*?)</nav>', html).group(1)
     labels = re.findall(r'<button[^>]*data-page="[^"]+"[^>]*>(.*?)</button>', nav)
     assert labels == [
-        'Overview', 'Companies & hotels', 'Invitations', 'Research Progress',
-        'Email Templates', 'Administration', 'Settings',
+        'Overview', 'Email Templates', 'Companies & hotels', 'Invitations', 'Research Progress',
+        'Administration', 'Settings',
     ]
     assert 'class="hidden"' in nav  # Existing role-based restrictions remain in place.
 

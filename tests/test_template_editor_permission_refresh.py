@@ -10,7 +10,8 @@ def test_admin_role_refreshes_template_editor_permission_after_session_load():
     assert "currentRole=data.role||''" in workspace
     assert 'window.refreshTemplateEditorPermission?.()' in workspace
     assert 'showWorkspace(await res.json());await loadPage(current)' in session_startup
-    assert "canEdit=currentRole==='ADMIN';editMode.disabled=!canEdit" in template
+    assert "canEdit=currentRole==='ADMIN'" in template
+    assert 'editMode.disabled=!canEdit' in template
     assert 'window.refreshTemplateEditorPermission?.();mode=next' in template
-    assert "const actual=tokenSequence(bodyText())" in template
-    assert 'Save blocked: fixed personalization fields' in template
+    assert 'save.disabled=!canEdit||!dirty' in template
+    assert 'Save blocked: fixed template fields' in template

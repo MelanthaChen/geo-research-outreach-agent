@@ -1333,6 +1333,72 @@ def test_email_template_sender_choices_include_active_admins_but_not_inactive_an
     verified=client.get('/api/admin/email-templates').json()['authorized_senders']
     assert next(item for item in verified if item['email']=='gshan@hbs.edu')['delivery_authorized'] is True
 
+def test_companies_sender_selection_is_explicit_authorized_and_flows_to_approved_export(db,monkeypatch):
+    from outreach_v2.db import admin_users
+    from outreach_v2.template import DEFAULT_INVITATION_BODY,DEFAULT_INVITATION_SUBJECT
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','sender-a@example.org')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Sender A')
+    monkeypatch.setenv('OUTREACH_REPLY_TO','sender-a@example.org')
+    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','sender-a@example.org,sender-b@example.org')
+    with db.transaction() as c:
+        c.execute(admin_users.insert().values(id='sender-admin-b',email='sender-b@example.org',
+            password_hash='unused',role='ADMIN',status='ACTIVE',created_by='test',created_at=now()))
+        c.execute(email_templates.insert().values(id='sender-template-a',version=2,
+            subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,sender='sender-a@example.org',
+            sender_name='Sender A',reply_to='sender-a@example.org',active=True,created_by='test',
+            created_at=now(),template_kind='INVITATION'))
+        c.execute(email_templates.insert().values(id='sender-template-b',version=1,
+            subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,sender='sender-b@example.org',
+            sender_name='Sender B',reply_to='sender-b@example.org',active=False,created_by='test',
+            created_at=now(),template_kind='INVITATION'))
+    candidate(db,'sender-batch-a','a@sender-test.org','https://sender-test.org/a','Sender Batch A',fixture=False)
+    candidate(db,'sender-batch-b','b@sender-test.org','https://sender-test.org/b','Sender Batch B',fixture=False)
+    client,headers=_invitation_api_client(db,monkeypatch)
+    choices=client.get('/api/invitation-senders',headers=headers)
+    assert choices.status_code==200
+    identities={item['email']:item for item in choices.json()['senders']}
+    assert set(identities)=={'sender-a@example.org','sender-b@example.org'}
+    assert (identities['sender-a@example.org']['sender_name'],identities['sender-a@example.org']['reply_to'])==('Sender A','sender-a@example.org')
+    assert (identities['sender-b@example.org']['sender_name'],identities['sender-b@example.org']['reply_to'])==('Sender B','sender-b@example.org')
+    assert client.post('/api/batches',headers={**headers,'Idempotency-Key':'missing-sender-selection-key'},
+        json={'ids':['sender-batch-a']}).status_code==422
+    assert client.post('/api/batches',headers={**headers,'Idempotency-Key':'unauthorized-sender-choice-key'},
+        json={'ids':['sender-batch-a'],'sender_email':'not-authorized@example.org'}).status_code==422
+    for suffix,identity in [('a','sender-a@example.org'),('b','sender-b@example.org')]:
+        selection={'ids':[f'sender-batch-{suffix}']}
+        preview=client.post('/api/batches/preview',headers=headers,json=selection)
+        assert preview.status_code==200 and preview.json()['valid_recipient_count']==1
+        request_key=f'explicit-sender-batch-{suffix}-request-key'
+        queued=client.post('/api/batches',headers={**headers,'Idempotency-Key':request_key},json={
+            **selection,'sender_email':identity,'preview_sha256':preview.json()['preview_sha256']})
+        assert queued.status_code==200,queued.text
+        result=process_invitation_chunk(db,chunk_size=1,batch_id=queued.json()['batch_id'])
+        assert result['status']=='COMPLETED'
+        with db.transaction() as c:
+            saved=c.execute(select(invitations).where(invitations.c.batch_id==queued.json()['batch_id'])).mappings().one()
+        expected_name=f'Sender {suffix.upper()}'
+        assert (saved['sender_email'],saved['sender_name'],saved['reply_to'])==(identity,expected_name,identity)
+        review=client.get(f"/api/batches/{queued.json()['batch_id']}/review",headers=headers).json()
+        approved=client.post(f"/api/batches/{queued.json()['batch_id']}/approve",headers=headers,json={
+            'package_sha256':review['package_sha256'],'confirm_reviewed':True})
+        assert approved.status_code==200
+        exported=client.get(f"/api/batches/{queued.json()['batch_id']}/download",headers=headers)
+        assert exported.status_code==200
+        archive=zipfile.ZipFile(io.BytesIO(exported.content))
+        from openpyxl import load_workbook
+        workbook=load_workbook(io.BytesIO(archive.read('Part_01.xlsx')),read_only=True)
+        sheet=list(workbook.active.iter_rows(values_only=True));row=dict(zip(sheet[0],sheet[1]))
+        assert (row['sender_name'],row['sender_email'],row['reply_to'])==(expected_name,identity,identity)
+
+def test_companies_sender_dropdown_has_no_implicit_default_and_carries_selection():
+    static=Path(__file__).parents[2]/'src/outreach_v2/static'
+    html=(static/'index.html').read_text();app=(static/'app.js').read_text()
+    assert 'id="senderSelect"' in html and '>Send from<' in html
+    assert "api('invitation-senders')" in app
+    assert "new Option(senderChoices.length?'Choose a sender'" in app
+    assert 'selectedSenderEmail=senderChoices.some' in app
+    assert "sender_email:state.senderEmail" in app
+
 def test_email_template_composer_uses_shared_full_width_email_and_removes_advanced_panel():
     from pathlib import Path
     root=Path(__file__).parents[2]/'src/outreach_v2/static'
@@ -1856,6 +1922,10 @@ def test_generation_timeout_after_commit_reconciles_original_request_key(db,monk
     body={**selection,'preview_sha256':preview['preview_sha256']};key='timeout-after-commit-request-01'
     monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('timeout-test-password'))
     monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','chen.yuxuan9@northeastern.edu')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Yuxuan Chen')
+    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','chen.yuxuan9@northeastern.edu')
+    body['sender_email']='chen.yuxuan9@northeastern.edu'
     client=TestClient(create_app(db));login=client.post('/api/auth/login',json={'email':'chen.yuxuan9@northeastern.edu','password':'timeout-test-password'})
     assert login.status_code==200
     headers={'X-CSRF-Token':login.json()['csrf'],'Idempotency-Key':key}

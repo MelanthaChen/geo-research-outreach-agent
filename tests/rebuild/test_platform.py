@@ -471,22 +471,21 @@ def test_two_recipient_package_and_exact_binding(db):
     workbook=load_workbook(io.BytesIO(z.read('Part_01.xlsx')),read_only=True)
     data=list(workbook.active.iter_rows(values_only=True));headers=data[0]
     rows=[dict(zip(headers,row)) for row in data[1:]]
-    assert [(r['company_name'],r['recipient_email']) for r in rows]==[('GeoAIResume','yuxuan.chen.1031@outlook.com'),('Second Company','contact@secondbusiness.org')]
-    assert len({r['invitation_reference'] for r in rows})==2
-    assert all(r['invitation_reference'] in r['questionnaire_url'] for r in rows)
-    from outreach_v2.template import DEFAULT_INVITATION_SUBJECT
+    assert [r['Email Address'] for r in rows]==['yuxuan.chen.1031@outlook.com','contact@secondbusiness.org']
+    assert len({r['questionnaire_url'] for r in rows})==2
+    assert set(headers)=={'Email Address','questionnaire_url','body_paragraph_01','body_paragraph_02','body_paragraph_03','body_paragraph_04','body_paragraph_05','body_paragraph_06'}
+    assert all('Click here' in '\n'.join(str(v) for v in row.values()) for row in rows)
+    assert all(row['questionnaire_url'].startswith('https://') for row in rows)
     for row in rows:
-        assert row['email_subject']==DEFAULT_INVITATION_SUBJECT
-        assert row['bulk_subject']==DEFAULT_INVITATION_SUBJECT
-        assert 'entry.' in row['questionnaire_url'] and row['invitation_reference'] in row['questionnaire_url']
-        assert row['email_body'].startswith('Hi there,') and 'Click here' in row['email_body']
+        assert row['Email Address'] in {'yuxuan.chen.1031@outlook.com','contact@secondbusiness.org'}
+        merged_body='\n'.join(str(value) for key,value in row.items() if key.startswith('body_paragraph_'))
+        assert 'Invitation reference:' in merged_body and 'Click here' in merged_body
+        assert row['questionnaire_url'] not in merged_body
     xml=zipfile.ZipFile(io.BytesIO(z.read('Invitation_Template.docx'))).read('word/document.xml').decode()
     import re
     assert 'HYPERLINK' in xml and 'MERGEFIELD questionnaire_url' in xml
-    for r in rows:
-        assert r['invitation_reference'] in r['email_body']
-        assert r['bulk_subject']==BULK_SUBJECT
-        assert r['Email Address']==r['recipient_email']
+    assert all(name not in headers for name in ('reply_to','sender_name','sender_email','recipient_email','email_body','email_subject','bulk_subject','company_name','invitation_id','company_id'))
+    assert 'invitation_reference' not in headers
     with db.transaction() as c:
         saved=c.execute(select(invitations).order_by(invitations.c.candidate_id)).mappings().all()
         assert [json.loads(x['authority'])['method'] for x in saved]==[
@@ -1155,7 +1154,7 @@ def test_template_preview_works_without_fixture_and_does_not_persist_or_send(db,
     assert result['persisted_invitation'] is False and result['sample'] is None
     assert result['reference']=='PREVIEW-NOT-SENDABLE'
     assert result['body'].startswith('Hi there,\n\nA local draft edit.')
-    assert 'Click here:' in result['body'] and 'entry.1505759718=PREVIEW-NOT-SENDABLE' in result['questionnaire_url']
+    assert 'Click here\nInvitation reference:' in result['body'] and 'entry.1505759718=PREVIEW-NOT-SENDABLE' in result['questionnaire_url'] and 'entry.1505759718=' not in result['body']
     with db.transaction() as c:
         after={table.name:c.scalar(select(func.count()).select_from(table)) for table in (batches,invitations,events)}
     assert after==before
@@ -1397,15 +1396,70 @@ def test_companies_sender_selection_is_explicit_authorized_and_flows_to_approved
         sheet=list(workbook.active.iter_rows(values_only=True));row=dict(zip(sheet[0],sheet[1]))
         assert (row['sender_name'],row['sender_email'],row['reply_to'])==(expected_name,identity,identity)
 
-def test_companies_sender_dropdown_has_no_implicit_default_and_carries_selection():
+def test_companies_sender_default_follows_signed_in_admin_and_preserves_session_choice(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.db import admin_users
+    password='two-admin-sender-test-password'
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash(password))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    monkeypatch.setenv('OUTREACH_ADMIN_EMAIL','chen.yuxuan9@northeastern.edu')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','chen.yuxuan9@northeastern.edu')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Yuxuan Chen')
+    monkeypatch.delenv('OUTREACH_VERIFIED_INVITATION_SENDERS',raising=False)
+    with db.transaction() as c:
+        c.execute(admin_users.insert().values(id='sender-default-shan',email='g.shan@northeastern.edu',
+            password_hash=PasswordHasher().hash(password),role='ADMIN',status='ACTIVE',created_by='test',created_at=now()))
+        c.execute(email_templates.insert().values(id='sender-default-shan-template',version=1,
+            subject=DEFAULT_INVITATION_SUBJECT,body=DEFAULT_INVITATION_BODY,sender='g.shan@northeastern.edu',
+            sender_name='Guohou Shan',reply_to='g.shan@northeastern.edu',active=False,created_by='test',
+            created_at=now(),template_kind='INVITATION'))
+    client=TestClient(create_app(db))
+    for email in ('chen.yuxuan9@northeastern.edu','g.shan@northeastern.edu'):
+        login=client.post('/api/auth/login',json={'email':email,'password':password})
+        assert login.status_code==200 and login.json()['role']=='ADMIN'
+        assert login.json()['email'].casefold()==email
+        senders=client.get('/api/invitation-senders')
+        assert senders.status_code==200
+        assert email in {item['email'].casefold() for item in senders.json()['senders']}
+    static=Path(__file__).parents[2]/'src/outreach_v2/static'
+    html=(static/'index.html').read_text();app=(static/'app.js').read_text()
+    assert 'id="senderSelect"' in html and '>Send from<' in html
+    assert "api('invitation-senders')" in app
+    assert 'function resolveInvitationSender(choices,previous,authenticatedEmail)' in app
+    assert 'selectedSenderEmail=resolveInvitationSender(senderChoices,previous,currentUserEmail)' in app
+    assert 'function renderInvitationPreview(target,content,url)' in app
+    assert 'renderInvitationPreview(body,result.body,result.questionnaire_url)' in app
+    assert 'if(currentUserEmail&&authenticatedEmail!==currentUserEmail)resetSenderSelection()' in app
+    assert "function showLogin(){csrf='';resetSenderSelection()" in app
+    assert 'Outlook mailbox permission is separate' in app
+    assert "sender_email:state.senderEmail" in app
+
+def test_companies_sender_dropdown_defaults_to_authenticated_identity_and_carries_manual_selection():
+    import subprocess
     static=Path(__file__).parents[2]/'src/outreach_v2/static'
     html=(static/'index.html').read_text();app=(static/'app.js').read_text()
     assert 'id="senderSelect"' in html and '>Send from<' in html
     assert "api('invitation-senders')" in app
     assert "new Option(senderChoices.length?'Choose a sender'" in app
     assert 'Outlook mailbox permission is separate' in app
-    assert 'selectedSenderEmail=senderChoices.some' in app
+    assert 'selectedSenderEmail=resolveInvitationSender(senderChoices,previous,currentUserEmail)' in app
+    assert 'function renderInvitationPreview(target,content,url)' in app
+    assert 'renderInvitationPreview(body,result.body,result.questionnaire_url)' in app
+    assert 'return(match(previous)||match(authenticatedEmail))?.email||\'\'' in app
+    assert "select.onchange=()=>{selectedSenderEmail=select.value;invalidateRecipientReview();updateSelection()}" in app
     assert "sender_email:state.senderEmail" in app
+    script=r'''const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const source=fs.readFileSync(process.argv[1],'utf8');
+const helper=source.match(/function resolveInvitationSender\([^\n]+/)[0];
+vm.runInThisContext(helper);
+const choices=[{email:'chen.yuxuan9@northeastern.edu'},{email:'g.shan@northeastern.edu'}];
+assert.equal(resolveInvitationSender(choices,'','chen.yuxuan9@northeastern.edu'),choices[0].email);
+assert.equal(resolveInvitationSender(choices,'','g.shan@northeastern.edu'),choices[1].email);
+assert.equal(resolveInvitationSender(choices,choices[1].email,choices[0].email),choices[1].email);
+assert.equal(resolveInvitationSender(choices,'','unavailable@example.org'),'');'''
+    subprocess.run(['node','-e',script,str(static/'app.js')],check=True,capture_output=True,text=True)
 
 def test_companies_sender_list_supports_operator_and_approver_without_granting_generation(db,monkeypatch):
     from argon2 import PasswordHasher
@@ -1550,7 +1604,7 @@ def test_invitation_template_draft_preview_uses_canonical_renderer_without_persi
     assert '{{label}}' not in preview['body'] and 'REVIEW PREVIEW' not in preview['body']
     assert preview['body'].endswith('Temporary unsaved editor change.')
     assert 'Example Business' not in preview['body'], preview['body']
-    assert 'Click here:' in preview['body']
+    assert 'Click here\nInvitation reference:' in preview['body'] and 'entry.1505759718=' not in preview['body']
     assert preview['reference']=='PREVIEW-NOT-SENDABLE'
     assert 'entry.1505759718=PREVIEW-NOT-SENDABLE' in preview['questionnaire_url']
     assert preview['sent'] is False and preview['persisted_invitation'] is False

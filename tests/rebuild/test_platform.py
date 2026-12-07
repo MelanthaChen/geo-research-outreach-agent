@@ -1399,6 +1399,33 @@ def test_companies_sender_dropdown_has_no_implicit_default_and_carries_selection
     assert 'selectedSenderEmail=senderChoices.some' in app
     assert "sender_email:state.senderEmail" in app
 
+def test_companies_sender_list_supports_operator_and_approver_without_granting_generation(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.db import admin_users
+    password='local-only-role-test-password'
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash(password))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER','sender@example.org')
+    monkeypatch.setenv('OUTREACH_INVITATION_SENDER_NAME','Authorized Sender')
+    monkeypatch.setenv('OUTREACH_VERIFIED_INVITATION_SENDERS','sender@example.org')
+    with db.transaction() as c:
+        for role in ('OPERATOR','APPROVER'):
+            c.execute(admin_users.insert().values(id=f'sender-role-{role.lower()}',
+                email=f'{role.lower()}@example.org',password_hash=PasswordHasher().hash(password),
+                role=role,status='ACTIVE',created_by='test',created_at=now()))
+    client=TestClient(create_app(db))
+    for role in ('OPERATOR','APPROVER'):
+        login=client.post('/api/auth/login',json={'email':f'{role.lower()}@example.org','password':password})
+        assert login.status_code==200 and login.json()['role']==role
+        headers={'X-CSRF-Token':login.json()['csrf']}
+        assert client.get('/api/candidates',headers=headers).status_code==200
+        senders=client.get('/api/invitation-senders',headers=headers)
+        assert senders.status_code==200 and [s['email'] for s in senders.json()['senders']]==['sender@example.org']
+        if role=='APPROVER':
+            assert client.post('/api/batches/preview',headers=headers,json={'ids':[]}).status_code==403
+
 def test_email_template_composer_uses_shared_full_width_email_and_removes_advanced_panel():
     from pathlib import Path
     root=Path(__file__).parents[2]/'src/outreach_v2/static'

@@ -248,7 +248,7 @@ def create_app(database=None):
     async def cancel_contact_discovery(ident:str,request:Request):return await contact_discovery_action(ident,request,'cancel')
     @app.get('/api/invitation-senders')
     def invitation_senders(request:Request):
-        auth.require_role(request.state.session,'ADMIN')
+        auth.require_role(request.state.session,'ADMIN','OPERATOR','APPROVER')
         with db.transaction() as c:
             choices=_invitation_sender_choices(c)
         return {'senders':[{'email':item['email'],'sender_name':item['sender_name'],

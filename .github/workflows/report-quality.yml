@@ -1,6 +1,7 @@
 name: GEO report quality
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [codex/outreach-platform-rebuild]
 jobs:

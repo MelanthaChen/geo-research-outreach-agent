@@ -1030,7 +1030,7 @@ def create_app(database=None):
         # invitation records.
         subject_template=str(body.get('subject',template['subject']) or '')
         body_template=str(body.get('body',template['body']) or '')
-        from .template import render_template
+        from .template import render_template,render_invitation_body
         sample=None
         if body.get('sample_id'):
             from .owner_test_fixtures import OWNER_TEST_FIXTURES
@@ -1087,7 +1087,8 @@ def create_app(database=None):
             'recipient':sample['recipient'],'company_name':sample['company_name'],'form_url':sample['form_url'],
             'reference':sample['reference']} if sample else None)
         return {'id':ident,'kind':template['template_kind'],'status':'REVIEW_PREVIEW_NOT_SENT',
-            'subject':render_template(subject_template,values),'body':render_template(body_template,values),
+            'subject':render_template(subject_template,values),'body':(render_invitation_body(body_template,values) if template['template_kind']=='INVITATION'
+                else render_template(body_template,values)),
             'sample':rendered_sample,
             'sender':sender if template['template_kind']=='INVITATION' else template['sender'],
             'sender_name':values.get('sender_name') if template['template_kind']=='INVITATION' else template.get('sender_name'),

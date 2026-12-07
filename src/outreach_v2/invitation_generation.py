@@ -47,7 +47,7 @@ def enqueue(db, selection, request_key, sender_identity=None):
     """Validate the reviewed preview and durably snapshot the eligible candidates."""
     if not isinstance(request_key, str) or not 16 <= len(request_key) <= 128:
         raise ValueError('A stable request key is required')
-    if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256', 'recipients_per_file'}:
+    if not isinstance(selection, dict) or set(selection) - {'ids', 'filters', 'all_matching', 'recipient_choices', 'preview_sha256', 'recipients_per_file', 'sender_email'}:
         raise ValueError('Invalid selection')
     if not selection.get('preview_sha256'):
         raise ValueError('Review the current recipient preview before generating a batch')
@@ -68,7 +68,7 @@ def enqueue(db, selection, request_key, sender_identity=None):
                     'idempotent_replay': True}
 
         context = {}
-        review_selection={k:v for k,v in selection.items() if k!='recipients_per_file'}
+        review_selection={k:v for k,v in selection.items() if k not in {'recipients_per_file','sender_email'}}
         review = service._preview_in_transaction(c, review_selection, context=context)
         if review['preview_sha256'] != selection['preview_sha256']:
             raise ValueError('Recipient eligibility changed after review; refresh the preview before generating')
@@ -94,6 +94,15 @@ def enqueue(db, selection, request_key, sender_identity=None):
         fallback_name=(sender_identity or {}).get('full_name') or os.environ.get('OUTREACH_RESEARCHER_NAME','')
         if not template.get('sender'):template['sender']=fallback_email
         if not template.get('sender_name'):template['sender_name']=fallback_name
+        if sender_identity:
+            selected_email=str(sender_identity.get('email') or '').strip()
+            selected_name=str(sender_identity.get('sender_name') or sender_identity.get('full_name') or '').strip()
+            selected_reply_to=str(sender_identity.get('reply_to') or selected_email).strip()
+            if not selected_email or not selected_name or not selected_reply_to:
+                raise ValueError('Selected sender metadata is incomplete')
+            template['sender']=selected_email
+            template['sender_name']=selected_name
+            template['reply_to']=selected_reply_to
         batch_id = 'batch-' + uuid.uuid4().hex
         stamp = now()
         snapshot = {

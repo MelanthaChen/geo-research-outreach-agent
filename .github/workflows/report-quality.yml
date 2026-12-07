@@ -48,9 +48,12 @@ jobs:
         run: |
           python -m pytest \
             tests/rebuild/test_platform.py::test_durable_invitation_generation_batches_chunk_writes_and_isolates_candidate_render_failure \
+            tests/rebuild/test_platform.py::test_current_approved_invitation_template_validates_previews_and_generates \
             tests/rebuild/test_platform.py::test_two_recipient_package_and_exact_binding \
             tests/rebuild/test_platform.py::test_sending_group_export_and_confirmation_are_scoped_and_idempotent \
             tests/rebuild/test_platform.py::test_split_workbook_groups_allow_partial_confirmation_and_keep_original_zip \
+            tests/rebuild/test_platform.py::test_creation_approval_and_download_never_mark_invitation_sent \
+            tests/rebuild/test_platform.py::test_discard_is_soft_audited_and_hidden_from_active_batch_list \
             tests/test_maintenance_batch_correction.py -q
 
       - name: Set up Python for report validation

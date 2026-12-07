@@ -10,6 +10,7 @@ EMAIL = re.compile(r'^[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9
 _TEMPLATE_VARIABLE = re.compile(r'\{\{([a-z][a-z0-9_]*)\}\}')
 INVITATION_TEMPLATE_FIELDS = frozenset({'company_name','form_url','reference','researcher_name',
     'university_affiliation','reply_to','sender_name'})
+CURRENT_INVITATION_BODY_FIELDS = INVITATION_TEMPLATE_FIELDS
 REPORT_TEMPLATE_FIELDS = frozenset({'company_name','recipient','report_name','researcher_name','university_affiliation','reply_to','sender_name'})
 DEFAULT_INVITATION_BODY=(
     'Hi there,\n\n'
@@ -19,6 +20,13 @@ DEFAULT_INVITATION_BODY=(
     'Click here: {{form_url}}\nInvitation reference: {{reference}}\n\n'
     'Best regards,\n{{researcher_name}}\n{{university_affiliation}}')
 
+def _uses_current_invitation_contract(subject, body):
+    variables=_TEMPLATE_VARIABLE.findall(body or '')
+    return (set(variables).issubset(CURRENT_INVITATION_BODY_FIELDS)
+        and variables.count('company_name')<=1
+        and variables.count('form_url')==1
+        and variables.count('reference')==1)
+
 def validate_invitation_template(subject, body, *, sender, sender_name, reply_to, researcher_name, university_affiliation):
     for label,value,limit in (('subject',subject,200),('body',body,20000)):
         if not isinstance(value,str) or not value.strip() or len(value)>limit:
@@ -27,8 +35,14 @@ def validate_invitation_template(subject, body, *, sender, sender_name, reply_to
         if '{{' in residue or '}}' in residue:raise ValueError('Invitation template contains malformed variables')
         if set(_TEMPLATE_VARIABLE.findall(value))-INVITATION_TEMPLATE_FIELDS:
             raise ValueError('Invitation template contains unsupported variables')
-    if body.count('Click here') != 1 or 'form_url' not in _TEMPLATE_VARIABLE.findall(body) or 'reference' not in _TEMPLATE_VARIABLE.findall(body):
-        raise ValueError('Invitation body must contain one Click here link, questionnaire URL, and reference')
+    subject_variables=_TEMPLATE_VARIABLE.findall(subject)
+    if 'company_name' not in subject_variables and subject.strip()!=DEFAULT_INVITATION_SUBJECT:
+        raise ValueError('Invitation subject must include the company name variable or match the professor-approved subject')
+    variables=_TEMPLATE_VARIABLE.findall(body)
+    link_label_ok=body.count('Click here')==1 or body.count('Participation form:')==1
+    if (not _uses_current_invitation_contract(subject,body) or not link_label_ok
+            or variables.count('form_url')!=1 or variables.count('reference')!=1):
+        raise ValueError('Invitation must use the current questionnaire/reference template contract')
     if not EMAIL.fullmatch(str(sender or '').strip()) or not EMAIL.fullmatch(str(reply_to or '').strip()):
         raise ValueError('A valid invitation sender and reply-to address are required')
     if len(str(sender_name or '').strip())>120:raise ValueError('Sender display name must not exceed 120 characters')

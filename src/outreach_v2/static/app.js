@@ -142,7 +142,7 @@ async function loadInvitationsPage(other){other.append(el('p','Drafts stay unsen
 }
 async function loadEmailTemplates(other){
  if(!['ADMIN','OPERATOR','APPROVER'].includes(currentRole)){other.append(el('p','Email Templates requires an authorized role.'));return}
- const data=await(await api('admin/email-templates')).json(),canEdit=currentRole==='ADMIN';
+ const data=await(await api('admin/email-templates')).json();let canEdit=currentRole==='ADMIN';
  let kind='INVITATION',fields=null,active=null,base=null,choices=[],selectedSender='',dirty=false,mode='view',returnMode='view',samples=[],lastValidBody='',expectedTokens=[],previewRequest=0,previewResult=null;
  const labels={recipient_name:'Recipient name',company_name:'Company name',form_url:'Participation form link',reference:'Invitation reference',recipient:'Recipient email',report_name:'Report name',researcher_name:'Researcher name',university_affiliation:'University affiliation',reply_to:'Reply-to address',sender_name:'Sender name'};
  const descriptions={recipient_name:'Automatically filled from the invitation recipient',company_name:'Automatically filled from the selected company',form_url:'Automatically filled with the prefilled Google Form URL',reference:'Automatically filled with the invitation’s unique reference',recipient:'Automatically filled from the delivery record',report_name:'Automatically filled from the report'};

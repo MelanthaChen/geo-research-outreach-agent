@@ -58,5 +58,9 @@ def test_split_word_template_uses_recipient_specific_clickable_questionnaire_url
         assert row['questionnaire_url']==invitation['form_url']
         with zipfile.ZipFile(io.BytesIO(template)) as docx:
             xml=docx.read('word/document.xml').decode()
-        assert 'HYPERLINK &quot;{ MERGEFIELD questionnaire_url }&quot;' in xml or 'HYPERLINK "{ MERGEFIELD questionnaire_url }"' in xml
+        assert 'Set Send As to HTML' in archive.read('READ-ME.txt').decode()
+        assert ' HYPERLINK "' in xml
+        assert ' MERGEFIELD questionnaire_url \\* MERGEFORMAT ' in xml
+        assert 'w:fldCharType="begin"' in xml and 'w:fldCharType="separate"' in xml and 'w:fldCharType="end"' in xml
+        assert 'https://example.invalid/questionnaire' in xml
         assert 'body_paragraph_02_prefix' in xml and 'body_paragraph_02_suffix' in xml

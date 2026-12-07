@@ -37,6 +37,10 @@ def _invitation_sender_choices(connection):
     admins=connection.execute(select(admin_users.c.email).where(
         admin_users.c.role=='ADMIN',admin_users.c.status=='ACTIVE').order_by(admin_users.c.email)).scalars().all()
     choices=[];seen=set();verified=_verified_invitation_senders()
+    saved_identities=connection.execute(select(email_templates.c.sender,email_templates.c.sender_name,
+        email_templates.c.reply_to,email_templates.c.version,email_templates.c.active).where(
+            email_templates.c.template_kind=='INVITATION').order_by(email_templates.c.active.desc(),
+                email_templates.c.version.desc())).mappings().all()
     identities=[(configured,'CONFIGURED_INVITATION_SENDER'),*((email,'ACTIVE_ADMIN') for email in admins)]
     fallback_admin=os.environ.get('OUTREACH_ADMIN_EMAIL','chen.yuxuan9@northeastern.edu').strip()
     if fallback_admin and fallback_admin.casefold() not in {str(email).casefold() for email in admins}:
@@ -48,8 +52,11 @@ def _invitation_sender_choices(connection):
         if delivery_authorized:status='Verified mailbox configured for invitation delivery'
         elif source=='CONFIGURED_INVITATION_SENDER':status='Configured Outlook identity; mailbox sending permission is not verified'
         else:status='ADMIN identity only; not configured for actual delivery'
-        choices.append({'kind':'INVITATION','email':address,
-            'display_name':configured_name if key==configured.casefold() else '',
+        saved=next((row for row in saved_identities if str(row['sender'] or '').strip().casefold()==key),None)
+        sender_name=(configured_name if key==configured.casefold() else '') or (str(saved['sender_name'] or '').strip() if saved else '')
+        reply_to=(str(saved['reply_to'] or '').strip() if saved else '') or (os.environ.get('OUTREACH_REPLY_TO','').strip() if key==configured.casefold() else '') or address
+        choices.append({'kind':'INVITATION','email':address,'sender_name':sender_name,'reply_to':reply_to,
+            'display_name':sender_name if sender_name else (configured_name if key==configured.casefold() else ''),
             'identity_source':source,'selectable':True,'delivery_authorized':delivery_authorized,
             'delivery_status':status,'authorization':status})
     return choices
@@ -57,6 +64,16 @@ def _invitation_sender_choices(connection):
 def _invitation_sender_allowed(connection,sender):
     target=str(sender or '').strip().casefold()
     return any(choice['email'].casefold()==target for choice in _invitation_sender_choices(connection))
+
+def _resolve_invitation_sender(connection,sender):
+    target=str(sender or '').strip().casefold()
+    choice=next((item for item in _invitation_sender_choices(connection)
+        if item['email'].casefold()==target and item['selectable'] and item['delivery_authorized']),None)
+    if not choice:raise ValueError('Choose an active invitation sender with verified mailbox authorization')
+    if not choice['sender_name']:raise ValueError('Selected authorized sender needs a saved full name before batch generation')
+    if not EMAIL_RE.fullmatch(choice['reply_to']):raise ValueError('Selected authorized sender has invalid reply-to metadata')
+    return {'email':choice['email'],'full_name':choice['sender_name'],'sender_name':choice['sender_name'],
+        'reply_to':choice['reply_to'],'delivery_authorized':True}
 
 def create_app(database=None):
     db=database or Database()
@@ -229,6 +246,15 @@ def create_app(database=None):
     async def resume_contact_discovery(ident:str,request:Request):return await contact_discovery_action(ident,request,'resume')
     @app.post('/api/admin/contact-discovery/campaigns/{ident}/cancel')
     async def cancel_contact_discovery(ident:str,request:Request):return await contact_discovery_action(ident,request,'cancel')
+    @app.get('/api/invitation-senders')
+    def invitation_senders(request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        with db.transaction() as c:
+            choices=_invitation_sender_choices(c)
+        return {'senders':[{'email':item['email'],'sender_name':item['sender_name'],
+            'reply_to':item['reply_to'],'delivery_authorized':True}
+            for item in choices if item['selectable'] and item['delivery_authorized'] and item['sender_name']]}
+
     @app.post('/api/batches/preview')
     async def preview_invitation_batch(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
@@ -248,10 +274,10 @@ def create_app(database=None):
     async def generate(request:Request):
         auth.require_role(request.state.session,'ADMIN','OPERATOR')
         body = await request.json()
-        sender_identity={'email':request.state.session['email'],
-            'full_name':(os.environ.get('OUTREACH_INVITATION_SENDER_NAME','').strip()
-                if request.state.session['email'].casefold()==os.environ.get('OUTREACH_INVITATION_SENDER','').strip().casefold()
-                else '') or os.environ.get('OUTREACH_RESEARCHER_NAME','').strip()}
+        sender_email=str(body.get('sender_email') or '').strip()
+        if not sender_email:raise ValueError('Choose the sender in Send from before generating a batch')
+        with db.transaction() as c:
+            sender_identity=_resolve_invitation_sender(c,sender_email)
         return await run_in_threadpool(prepare_batch, body, request.headers.get('idempotency-key'),sender_identity)
 
     def prepare_batch(body, request_key, sender_identity):

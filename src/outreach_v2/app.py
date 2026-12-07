@@ -48,17 +48,18 @@ def _invitation_sender_choices(connection):
     for address,source in identities:
         address=str(address or '').strip();key=address.casefold()
         if not address or key in seen:continue
-        seen.add(key);delivery_authorized=key in verified
-        if delivery_authorized:status='Verified mailbox configured for invitation delivery'
+        seen.add(key);mailbox_delivery_authorized=key in verified
+        if mailbox_delivery_authorized:status='Mailbox delivery authorization is configured'
         elif source=='CONFIGURED_INVITATION_SENDER':status='Configured Outlook identity; mailbox sending permission is not verified'
-        else:status='ADMIN identity only; not configured for actual delivery'
+        else:status='Active project identity; mailbox delivery authorization is not configured'
         saved=next((row for row in saved_identities if str(row['sender'] or '').strip().casefold()==key),None)
         sender_name=(configured_name if key==configured.casefold() else '') or (str(saved['sender_name'] or '').strip() if saved else '')
         reply_to=(str(saved['reply_to'] or '').strip() if saved else '') or (os.environ.get('OUTREACH_REPLY_TO','').strip() if key==configured.casefold() else '') or address
         choices.append({'kind':'INVITATION','email':address,'sender_name':sender_name,'reply_to':reply_to,
             'display_name':sender_name if sender_name else (configured_name if key==configured.casefold() else ''),
-            'identity_source':source,'selectable':True,'delivery_authorized':delivery_authorized,
-            'delivery_status':status,'authorization':status})
+            'identity_source':source,'selectable':True,'project_authorized':True,
+            'mailbox_delivery_authorized':mailbox_delivery_authorized,'delivery_authorized':mailbox_delivery_authorized,
+            'mailbox_delivery_status':status,'delivery_status':status,'authorization':status})
     return choices
 
 def _invitation_sender_allowed(connection,sender):
@@ -68,12 +69,13 @@ def _invitation_sender_allowed(connection,sender):
 def _resolve_invitation_sender(connection,sender):
     target=str(sender or '').strip().casefold()
     choice=next((item for item in _invitation_sender_choices(connection)
-        if item['email'].casefold()==target and item['selectable'] and item['delivery_authorized']),None)
-    if not choice:raise ValueError('Choose an active invitation sender with verified mailbox authorization')
-    if not choice['sender_name']:raise ValueError('Selected authorized sender needs a saved full name before batch generation')
-    if not EMAIL_RE.fullmatch(choice['reply_to']):raise ValueError('Selected authorized sender has invalid reply-to metadata')
+        if item['email'].casefold()==target and item['selectable'] and item['project_authorized']),None)
+    if not choice:raise ValueError('Choose an active, project-authorized invitation identity')
+    if not choice['sender_name']:raise ValueError('Selected project identity needs a saved full name before batch generation')
+    if not EMAIL_RE.fullmatch(choice['reply_to']):raise ValueError('Selected project identity has invalid reply-to metadata')
     return {'email':choice['email'],'full_name':choice['sender_name'],'sender_name':choice['sender_name'],
-        'reply_to':choice['reply_to'],'delivery_authorized':True}
+        'reply_to':choice['reply_to'],'project_authorized':True,
+        'mailbox_delivery_authorized':choice['mailbox_delivery_authorized']}
 
 def create_app(database=None):
     db=database or Database()
@@ -252,8 +254,10 @@ def create_app(database=None):
         with db.transaction() as c:
             choices=_invitation_sender_choices(c)
         return {'senders':[{'email':item['email'],'sender_name':item['sender_name'],
-            'reply_to':item['reply_to'],'delivery_authorized':True}
-            for item in choices if item['selectable'] and item['delivery_authorized'] and item['sender_name']]}
+            'reply_to':item['reply_to'],'project_authorized':True,
+            'mailbox_delivery_authorized':item['mailbox_delivery_authorized'],
+            'mailbox_delivery_status':item['mailbox_delivery_status']}
+            for item in choices if item['selectable'] and item['project_authorized'] and item['sender_name']]}
 
     @app.post('/api/batches/preview')
     async def preview_invitation_batch(request:Request):
@@ -884,9 +888,10 @@ def create_app(database=None):
         senders.extend(invitation_choices)
         if report_sender and graph_ready:
             senders.append({'kind':'REPORT','email':report_sender,'display_name':'','authorization':'Configured Microsoft Graph report sender',
-                'identity_source':'REPORT_CONFIGURATION','selectable':True,'delivery_authorized':True,
+                'identity_source':'REPORT_CONFIGURATION','selectable':True,'mailbox_delivery_authorized':True,'delivery_authorized':True,
                 'delivery_status':'Configured Microsoft Graph report sender'})
         return {'rows':rows,'authorized_senders':senders,'sender_configuration':{'email':effective_sender,'full_name':effective_name,
+            'mailbox_delivery_authorized':effective_sender.casefold() in _verified_invitation_senders(),
             'delivery_authorized':effective_sender.casefold() in _verified_invitation_senders()},
             'defaults':{'INVITATION':{'subject':__import__('outreach_v2.template',fromlist=['DEFAULT_INVITATION_SUBJECT']).DEFAULT_INVITATION_SUBJECT,
                 'body':__import__('outreach_v2.template',fromlist=['DEFAULT_INVITATION_BODY']).DEFAULT_INVITATION_BODY,
@@ -959,6 +964,7 @@ def create_app(database=None):
                 c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='INVITATION_SENDER_CONFIGURATION_SAVED',
                     detail=json.dumps({'sender':sender,'sender_name':sender_name,'created_by':request.state.session['email']},sort_keys=True),created_at=now()))
             return {'id':ident,'kind':'INVITATION','active':True,'sender':sender,'sender_name':sender_name,
+                'mailbox_delivery_authorized':sender.casefold() in _verified_invitation_senders(),
                 'delivery_authorized':sender.casefold() in _verified_invitation_senders()}
         reply_to=str(body.get('reply_to') or '').strip()
         sender_name=str(body.get('sender_name') or '').strip()
@@ -1007,6 +1013,7 @@ def create_app(database=None):
                 detail=json.dumps({'kind':kind,'actor':request.state.session['email']},sort_keys=True),created_at=now()))
         return {'id':ident,'kind':kind,'active':True,
             'sender_configured':bool(configured_sender and sender.lower()==configured_sender.lower()),
+            'mailbox_delivery_authorized':delivery_authorized if kind=='INVITATION' else True,
             'delivery_authorized':delivery_authorized if kind=='INVITATION' else True}
 
     @app.post('/api/admin/email-templates/{ident}/preview')
@@ -1086,6 +1093,8 @@ def create_app(database=None):
             'sender_name':values.get('sender_name') if template['template_kind']=='INVITATION' else template.get('sender_name'),
             'reply_to':values.get('reply_to') if template['template_kind']=='INVITATION' else template['reply_to'],
             'questionnaire_url':values.get('form_url'),'reference':values.get('reference') if template['template_kind']=='INVITATION' else None,
+            'mailbox_delivery_authorized':next((choice['mailbox_delivery_authorized'] for choice in invitation_choices
+                if choice['email'].casefold()==str(sender if template['template_kind']=='INVITATION' else template['sender'] or '').casefold()),False) if template['template_kind']=='INVITATION' else True,
             'delivery_authorized':next((choice['delivery_authorized'] for choice in invitation_choices
                 if choice['email'].casefold()==str(sender if template['template_kind']=='INVITATION' else template['sender'] or '').casefold()),False) if template['template_kind']=='INVITATION' else True,
             'delivery_status':next((choice['delivery_status'] for choice in invitation_choices

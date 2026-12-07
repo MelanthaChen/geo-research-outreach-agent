@@ -18,10 +18,31 @@ def field(paragraph,name):
     run=OxmlElement('w:r');text=OxmlElement('w:t');text.text='«'+name+'»';run.append(text);element.append(run);paragraph._p.append(element)
 
 def hyperlink_field(paragraph):
-    link=OxmlElement('w:fldSimple')
-    link.set(qn('w:instr'),' HYPERLINK "{ MERGEFIELD questionnaire_url }" ')
-    run=OxmlElement('w:r');label=OxmlElement('w:t');label.text='Click here';run.append(label);link.append(run)
-    paragraph._p.append(link)
+    # Word does not evaluate a MERGEFIELD written as literal text inside a
+    # simple HYPERLINK field. Build a complex HYPERLINK field and a real,
+    # nested MERGEFIELD so Word resolves the recipient URL before composing
+    # the message.
+    def field_char(kind):
+        char=OxmlElement('w:fldChar');char.set(qn('w:fldCharType'),kind)
+        run=OxmlElement('w:r');run.append(char);paragraph._p.append(run)
+    def instruction(value):
+        instr=OxmlElement('w:instrText');instr.set('{http://www.w3.org/XML/1998/namespace}space','preserve');instr.text=value
+        run=OxmlElement('w:r');run.append(instr);paragraph._p.append(run)
+    def text(value):
+        node=OxmlElement('w:t');node.text=value
+        run=OxmlElement('w:r');run.append(node);paragraph._p.append(run)
+
+    field_char('begin')
+    instruction(' HYPERLINK "')
+    field_char('begin')
+    instruction(' MERGEFIELD questionnaire_url \\* MERGEFORMAT ')
+    field_char('separate')
+    text('https://example.invalid/questionnaire')
+    field_char('end')
+    instruction('" ')
+    field_char('separate')
+    text('Click here')
+    field_char('end')
 
 def append_paragraph(doc,text='',style_name=None):
     """Append in constant time while keeping Word's section properties last.
@@ -128,5 +149,5 @@ def build_package(invitations,excluded,bulk_subject,*,recipients_per_file=None,p
         else:
             z.writestr('Invitation_Template.docx',docx.getvalue());z.writestr('Part_01.xlsx',xlsx_files[0][1])
         z.writestr('manifest.json',json.dumps(manifest,indent=2,ensure_ascii=False))
-        z.writestr('READ-ME.txt','Word for Mac + Outlook Desktop\n\nOpen Invitation_Template.docx and select the Part_XX.xlsx recipient file for the sending group. In Word Mailings, choose Start Mail Merge > E-mail Messages, then Select Recipients > Use an Existing List. Preview every record.\n\nFinish & Merge > Merge to E-Mail. Use Email Address for the To field and the approved bulk subject. Confirm the authorized researcher mailbox before sending.\n\nExport does not prove sending or receipt. Re-download the saved batch if interrupted; do not generate a new invitation.\n')
+        z.writestr('READ-ME.txt','Word for Mac + Outlook Desktop\n\nOpen Invitation_Template.docx and select the Part_XX.xlsx recipient file for the sending group. In Word Mailings, choose Start Mail Merge > E-mail Messages, then Select Recipients > Use an Existing List. Preview every record.\n\nFinish & Merge > Merge to E-Mail. Use Email Address for the To field and the approved bulk subject. Set Send As to HTML so questionnaire hyperlinks remain clickable. Confirm the authorized researcher mailbox before sending.\n\nExport does not prove sending or receipt. Re-download the saved batch if interrupted; do not generate a new invitation.\n')
     return output.getvalue()

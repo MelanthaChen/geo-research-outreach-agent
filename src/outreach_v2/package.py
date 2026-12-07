@@ -116,7 +116,9 @@ def build_package(invitations,excluded,bulk_subject,*,recipients_per_file=None,p
     docx=io.BytesIO();merge.save(docx)
     manifest={'template':'manual-invitation-v1/evidence-2','bulk_subject':bulk_subject,'columns':list(columns),
               'status':'DRAFT_GENERATED','sending_status':'UNVERIFIED','count':len(rows),
-              'invitations':[{k:row[k] for k in ('invitation_id','company_id','company_name','recipient_email','invitation_reference','questionnaire_url')} for row in rows],
+              'invitations':[{'invitation_id':inv['id'],'company_id':inv['candidate_id'],'company_name':inv['company_name'],
+                'recipient_email':inv['recipient'],'invitation_reference':inv['reference'],'questionnaire_url':inv['form_url']}
+                for inv in invitations],
               'excluded':excluded}
     output=io.BytesIO()
     with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:

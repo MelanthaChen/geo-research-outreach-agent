@@ -17,7 +17,7 @@ DEFAULT_INVITATION_BODY=(
     'We are conducting a university study about how businesses are represented in AI-powered search. '
     'The study uses publicly available website information and does not change or monitor your website.\n\n'
     'Please review the research description and answer the explicit research authorization question in the questionnaire.\n\n'
-    'Click here: {{form_url}}\nInvitation reference: {{reference}}\n\n'
+    'Click here {{form_url}}\nInvitation reference: {{reference}}\n\n'
     'Best regards,\n{{researcher_name}}\n{{university_affiliation}}')
 
 def _uses_current_invitation_contract(subject, body):
@@ -55,6 +55,14 @@ def render_template(template, values):
     if missing:raise ValueError('Unresolved invitation variable: {{'+missing[0]+'}}')
     for name in variables:template=template.replace('{{'+name+'}}',str(values[name]))
     return template
+
+def render_invitation_body(template,values):
+    rendered=render_template(template,values)
+    url=str(values.get('form_url') or '')
+    if url:
+        rendered=rendered.replace(f'Click here: {url}','Click here')
+        rendered=rendered.replace(f'Click here {url}','Click here')
+    return rendered
 
 def validate_report_template(subject, body, *, sender='', reply_to='', sender_name=''):
     for label,value,limit in (('subject',subject,200),('body',body,20000)):
@@ -96,4 +104,4 @@ def render(name, form_url, reference, template_config=None):
         reply_to=reply_to,researcher_name=researcher,university_affiliation=affiliation)
     values={'company_name':str(name),'form_url':str(form_url),'reference':str(reference),
         'researcher_name':researcher,'university_affiliation':affiliation,'reply_to':reply_to,'sender_name':sender_name}
-    return render_template(subject_template,values),render_template(body_template,values)
+    return render_template(subject_template,values),render_invitation_body(body_template,values)

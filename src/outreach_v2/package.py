@@ -8,9 +8,10 @@ from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from openpyxl import Workbook
 
-BASE=('invitation_id','company_id','company_name','recipient_email','Email Address','email_subject',
-      'bulk_subject','email_body','invitation_reference','questionnaire_url',
-      'sender_name','sender_email','reply_to','researcher_name','university_affiliation')
+# Only Word Mail Merge inputs: recipient, recipient-specific questionnaire URL,
+# and the body paragraph/URL fields added below. The unique reference remains
+# in the merged message body and in the package manifest.
+BASE=('Email Address','questionnaire_url')
 
 def field(paragraph,name):
     element=OxmlElement('w:fldSimple');element.set(qn('w:instr'),f' MERGEFIELD {name} \\* MERGEFORMAT ')
@@ -74,9 +75,7 @@ def build_package(invitations,excluded,bulk_subject,*,recipients_per_file=None,p
         name for i in sorted(link_indices) for name in (f'body_paragraph_{i:02}_prefix',f'body_paragraph_{i:02}_suffix'))
     rows=[]
     for inv in invitations:
-        row=dict(zip(BASE,[inv['id'],inv['candidate_id'],inv['company_name'],inv['recipient'],inv['recipient'],
-            inv['subject'],bulk_subject,inv['body'],inv['reference'],inv['form_url'],
-            inv.get('sender_name'),inv.get('sender_email'),inv.get('reply_to'),inv.get('researcher_name'),inv.get('university_affiliation')]))
+        row={'Email Address':inv['recipient'],'questionnaire_url':inv['form_url']}
         row['_sending_group']=inv.get('sending_group')
         for i,value in enumerate(inv['body'].split('\n\n'),1):
             row[f'body_paragraph_{i:02}']=value

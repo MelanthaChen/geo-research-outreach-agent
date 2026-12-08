@@ -64,6 +64,11 @@ class VerifiedFormResponse:
     answers:dict
     identity:dict
 
+@dataclass(frozen=True)
+class UnverifiedFormResponse:
+    answers:dict
+    response_id:str
+
 class SheetRead(list):
     def __init__(self,rows,identity_status='UNAVAILABLE',identity_error=None):
         super().__init__(rows);self.identity_status=identity_status;self.identity_error=identity_error
@@ -75,7 +80,7 @@ def _answer_value(answer):
     return ''
 
 def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezone='UTC'):
-    """Convert only API-authenticated, VERIFIED Forms responses into consent rows."""
+    """Convert Forms responses to consent rows, preserving unverified submissions for review."""
     collection=(form.get('settings') or {}).get('emailCollectionType')
     from .consent import REQUIRED_HEADERS
     titles={}
@@ -90,8 +95,6 @@ def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezo
     current_contract=current_questions.issubset(title_values) and CURRENT_FORM_HEADERS.issubset(header_values)
     if not (legacy_contract or current_contract):
         raise ConfigurationBlocked('Google Form questions and response-sheet headers match neither the historical nor current authorization contract')
-    if collection!='VERIFIED':
-        raise ConfigurationBlocked('Google Forms must collect VERIFIED respondent email before authorization can be accepted')
     historical_interest_headers={canonical_header('Is your company interested in participating in this research?'),
         canonical_header('Would you like to participate in this research study?')}
     sheet_interest_by_timestamp={}
@@ -105,7 +108,6 @@ def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezo
         submitted=_utc_datetime(response.get('lastSubmittedTime') or response.get('createTime'))
         if not submitted or submitted<=HISTORICAL_RESPONSE_CUTOFF:continue
         respondent=str(response.get('respondentEmail') or '').strip().lower()
-        if not respondent:continue
         row={}
         for qid,answer in (response.get('answers') or {}).items():
             title=titles.get(qid)
@@ -123,8 +125,11 @@ def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezo
         if current_contract:
             row.setdefault(CURRENT_AUTHORIZATION_HEADER,'')
         if not row.get('Invitation Reference'):continue
-        output.append(VerifiedFormResponse(row,{'provider':'GOOGLE_FORMS_VERIFIED','email':respondent,
-            'response_id':str(response.get('responseId') or ''),'email_collection_type':'VERIFIED'}))
+        if respondent and collection=='VERIFIED':
+            output.append(VerifiedFormResponse(row,{'provider':'GOOGLE_FORMS_VERIFIED','email':respondent,
+                'response_id':str(response.get('responseId') or ''),'email_collection_type':'VERIFIED'}))
+        else:
+            output.append(UnverifiedFormResponse(row,str(response.get('responseId') or '')))
     return output
 
 class Sheets:
@@ -172,24 +177,29 @@ class Sheets:
                 page_token=payload.get('nextPageToken')
                 if not page_token:break
             form_questions={canonical_header(str(item.get('title') or '').strip()) for item in form.get('items') or []}
-            historical_verified=verified and (REQUIRED_HEADERS-{'Timestamp'}).issubset(form_questions) and REQUIRED_HEADERS.issubset(header_set)
-            current_verified=verified and (CURRENT_FORM_HEADERS-{'Timestamp'}).issubset(form_questions) and CURRENT_FORM_HEADERS.issubset(header_set)
-            if historical_verified or current_verified:
-                verified_rows=verified_form_rows(form,responses,rows[0],sheet_rows=all_sheet_rows,sheet_timezone=sheet_timezone)
+            required_questions=REQUIRED_HEADERS-{'Timestamp'}
+            current_questions=CURRENT_FORM_HEADERS-{'Timestamp'}
+            historical_contract=required_questions.issubset(form_questions) and REQUIRED_HEADERS.issubset(header_set)
+            current_contract=current_questions.issubset(form_questions) and CURRENT_FORM_HEADERS.issubset(header_set)
+            if historical_contract or current_contract:
+                form_rows=verified_form_rows(form,responses,rows[0],sheet_rows=all_sheet_rows,sheet_timezone=sheet_timezone)
                 if response_id:
-                    verified_rows=[r for r in verified_rows if r.identity.get('response_id')==response_id]
+                    form_rows=[r for r in form_rows if (isinstance(r,VerifiedFormResponse) and r.identity.get('response_id')==response_id)
+                        or (isinstance(r,UnverifiedFormResponse) and r.response_id==response_id)]
                 if response_reference:
-                    verified_rows=[r for r in verified_rows if str(r.answers.get('Invitation Reference') or '').strip()==response_reference]
-                if (response_id or response_reference) and len(verified_rows)!=1:
-                    raise ConfigurationBlocked('Exact Google Forms response selector must resolve to exactly one verified response')
-                return SheetRead(verified_rows,'VERIFIED')
+                    form_rows=[r for r in form_rows if str((r.answers if isinstance(r,(VerifiedFormResponse,UnverifiedFormResponse)) else r).get('Invitation Reference') or '').strip()==response_reference]
+                if (response_id or response_reference) and len(form_rows)!=1:
+                    raise ConfigurationBlocked('Exact Google Forms response selector must resolve to exactly one response')
+                has_unverified=any(isinstance(r,UnverifiedFormResponse) for r in form_rows)
+                reason='Respondent identity is unavailable; submission was retained for ADMIN review' if has_unverified else None
+                return SheetRead(form_rows,'UNAVAILABLE' if has_unverified else 'VERIFIED',reason)
             api_counts=Counter(key for item in responses if (key:=_response_timestamp_key(item)) and key>HISTORICAL_RESPONSE_CUTOFF)
             sheet_keys=[_sheet_timestamp_key(item.get('Timestamp'),sheet_timezone) for item in all_sheet_rows]
             sheet_counts=Counter(key for key in sheet_keys if key)
             fresh_rows=[item for item,key in zip(all_sheet_rows,sheet_keys)
                         if key and key>HISTORICAL_RESPONSE_CUTOFF and api_counts[key]==1 and sheet_counts[key]==1]
             if response_id:
-                raise ConfigurationBlocked('An exact Forms response ID cannot be selected without Google Forms verified identity')
+                raise ConfigurationBlocked('An exact Forms response ID cannot be selected from the response sheet without a matching response')
             if response_reference:
                 fresh_rows=[item for item in fresh_rows if str(item.get('Invitation Reference') or '').strip()==response_reference]
                 if len(fresh_rows)!=1:raise ConfigurationBlocked('Exact invitation reference did not resolve to exactly one response row')

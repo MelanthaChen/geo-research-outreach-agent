@@ -13,12 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select,func,exists,bindparam
 from starlette.concurrency import run_in_threadpool
 from .db import (Database,batches,invitations,jobs,reports,deliveries,worker_runs,events,now,
-    admin_users,admin_invites,email_templates,questionnaires,report_reviews,candidates as candidate_table,
+    admin_users,admin_invites,email_templates,questionnaires,report_reviews,submissions,candidates as candidate_table,
     contacts as contact_table,
     invitation_generation_batches,invitation_generation_items)
 from . import auth,service
-from .consent import record_owner_identity_binding
-from .migrate import dump
+from .consent import record_owner_identity_binding,approve_manual_identity_verification
+from .migrate import dump,parse
 from outreach_agent.google_forms_integration import FORM_VIEW_URL,INVITATION_REFERENCE_ENTRY
 
 STATIC=Path(__file__).parent/'static'
@@ -769,6 +769,41 @@ def create_app(database=None):
             raise ValueError('Only the verified respondent email may be supplied')
         status=record_owner_identity_binding(db,ident,body['verified_respondent_email'],request.state.session['email'])
         return {'status':status,'identity_source':'GOOGLE_FORMS_VERIFIED_RESPONDENT_EMAIL'}
+    @app.get('/api/admin/identity-reviews')
+    def identity_review_queue(request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        with db.transaction() as c:
+            rows=c.execute(select(submissions,invitations.c.recipient,invitations.c.website,
+                invitations.c.company_name,invitations.c.reference,candidate_table.c.name.label('candidate_name'))
+                .select_from(submissions.join(invitations,submissions.c.invitation_id==invitations.c.id)
+                    .join(candidate_table,invitations.c.candidate_id==candidate_table.c.id))
+                .where(submissions.c.status=='BLOCKED_IDENTITY')
+                .order_by(submissions.c.received_at.desc())).mappings().all()
+        output=[]
+        for row in rows:
+            raw=parse(row['raw']) or {};identity=raw.get('verified_identity') or {}
+            output.append({'submission_id':row['id'],'company':row['company_name'],'website':row['website'],
+                'candidate_name':row['candidate_name'],'invitation_reference':row['reference'],
+                'invitation_recipient':row['recipient'],'submitted_email':row['representative_email'],
+                'respondent_name':row['representative_name'],'respondent_role':row['representative_role'],
+                'research_authorization':row['authorization'],'submitted_at':row['submitted_at'],
+                'forms_response_id':identity.get('response_id') or raw.get('source_response_id'),'identity_status':'GOOGLE_IDENTITY_UNAVAILABLE',
+                'reason':row['reason']})
+        return {'rows':output}
+    @app.post('/api/admin/identity-reviews/{submission_id}/approve')
+    async def identity_review_approve(submission_id:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        body=await request.json()
+        if not isinstance(body,dict) or set(body)!={'confirm_identity','evidence'} or body.get('confirm_identity') is not True:
+            raise ValueError('ADMIN must explicitly confirm identity after reviewing the cited correspondence')
+        result=approve_manual_identity_verification(db,submission_id,request.state.session['email'],body['evidence'])
+        from .worker import tick
+        with db.worker_lock() as acquired:
+            if acquired:
+                execution=await run_in_threadpool(tick,db,max_jobs=1,job_id=result['job_id'],
+                    idempotency_key=result['idempotency_key'],stage='RESEARCH')
+            else:execution={'status':'QUEUED','reason':'Another worker currently holds the durable worker lock'}
+        return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(page:int=1):
         with db.transaction() as c:

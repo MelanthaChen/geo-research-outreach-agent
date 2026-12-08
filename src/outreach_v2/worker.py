@@ -5,11 +5,11 @@ import re,zipfile
 from io import BytesIO
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
-from sqlalchemy import select,or_,and_
+from sqlalchemy import select,or_,and_,exists
 from .db import jobs,invitations,submissions,candidates,reports,deliveries,worker_runs,events,report_reviews,admin_users,email_templates,now
 from .migrate import dump,parse,sha
 from .consent import process
-from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse
+from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
 
@@ -21,11 +21,6 @@ def transition(c,job_id,**values):
 def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,controlled=False,force_report_regeneration=False):
     research_only=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
     delivery_enabled=os.environ.get('OUTREACH_REPORT_DELIVERY_ENABLED','').strip().lower()=='true'
-    # A live single-job research switch must constrain selection itself. A
-    # downstream research_step guard is too late: claiming another queued job
-    # mutates its lease/attempt count even when that guard blocks Engine access.
-    allowed_keys={x.strip() for x in os.environ.get('GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST','').split(',') if x.strip()}
-    if (research_only or scheduled) and len(allowed_keys)!=1:return None
     if (job_id or idempotency_key) and stage not in {'RESEARCH','REPORT'}:
         raise ValueError('Exact-job worker invocation must select RESEARCH or REPORT stage')
     # A scheduled tick may ingest all fresh Forms responses, but it may only
@@ -35,7 +30,6 @@ def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,contr
     if job_id or idempotency_key:
         if controlled and stage=='RESEARCH' and not research_only:return None
         if stage=='DELIVERY' and not delivery_enabled:return None
-    elif scheduled and len(allowed_keys)!=1:return None
     if job_id and idempotency_key:
         with db.transaction() as c:
             if not c.scalar(select(jobs.c.id).where(jobs.c.id==job_id,jobs.c.idempotency_key==idempotency_key)):
@@ -45,7 +39,12 @@ def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,contr
                 or_(jobs.c.next_attempt_at.is_(None),jobs.c.next_attempt_at<=now()),
                 or_(jobs.c.lease_until.is_(None),jobs.c.lease_until<now())]
         if scheduled or research_only:
-            eligible.append(jobs.c.idempotency_key.in_(allowed_keys))
+            eligible.append(exists(select(submissions.c.id).select_from(
+                invitations.join(submissions,submissions.c.invitation_id==invitations.c.id)
+                    .join(candidates,candidates.c.id==invitations.c.candidate_id)).where(
+                    invitations.c.id==jobs.c.invitation_id,submissions.c.id==jobs.c.submission_id,
+                    invitations.c.consent_status=='AUTHORIZED',submissions.c.status=='AUTHORIZED',
+                    submissions.c.authorization=='YES',candidates.c.fixture.is_(False),candidates.c.suppressed.is_(False))))
         if scheduled and not research_only:
             eligible.append(jobs.c.stage!='RESEARCH')
         if scheduled and not delivery_enabled:
@@ -134,8 +133,22 @@ def _genuine_job_result(job, inv):
         raise ConfigurationBlocked('Research result identity or provenance is not genuine')
     return result
 
-def _verified_research_submission(inv, submission):
-    """Require the real verified Forms identity or a separately audited binding."""
+def _verified_research_submission(db,inv,submission):
+    """Require verified Forms identity or a matching, audited ADMIN email review."""
+    if submission.get('status')!='AUTHORIZED':return False
+    if submission.get('identity_provider')=='ADMIN_MANUAL_EMAIL_CORRESPONDENCE':
+        with db.transaction() as c:
+            records=c.execute(select(events.c.detail).where(events.c.entity_id==inv.get('id'),
+                events.c.event=='ADMIN_MANUAL_IDENTITY_VERIFIED').order_by(events.c.created_at.desc())).scalars().all()
+        email=str(submission.get('representative_email') or '').strip().lower()
+        return any((audit:=parse(record) or {}).get('provider')=='ADMIN_MANUAL_EMAIL_CORRESPONDENCE'
+            and audit.get('invitation_reference')==inv.get('reference')
+            and audit.get('invitation_recipient')==inv.get('recipient')
+            and audit.get('website')==inv.get('website')
+            and str(audit.get('respondent_email') or '').strip().lower()==email
+            and str(audit.get('from_email') or '').strip().lower()==email
+            and str(audit.get('message_id') or '')==str(submission.get('identity_reference') or '')
+            and bool(audit.get('operator')) and bool(audit.get('reviewed_at')) for record in records)
     if (submission.get('status') != 'AUTHORIZED'
         or submission.get('identity_provider') != 'GOOGLE_FORMS_VERIFIED'
         or not str(submission.get('identity_reference') or '').strip()
@@ -163,14 +176,11 @@ def _verified_research_submission(inv, submission):
 
 def research_step(db,job,engine_factory):
     with db.transaction() as c:inv,candidate=context(c,job)
-    allowed_job_ids={x.strip() for x in os.environ.get('GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST','').split(',') if x.strip()}
-    if len(allowed_job_ids)!=1 or job['idempotency_key'] not in allowed_job_ids:
-        raise ConfigurationBlocked('Research is restricted to the exact configured job allowlist')
     research_enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').lower()=='true'
     with db.transaction() as c:
         submission=dict(c.execute(select(submissions).where(submissions.c.id==job['submission_id'])).mappings().one())
-    if not _verified_research_submission(inv,submission):
-        raise PermissionError('Research requires independently verified Google Forms identity, authorized consent, and a matching invitation or audited identity binding')
+    if submission.get('authorization')!='YES' or not _verified_research_submission(db,inv,submission):
+        raise PermissionError('Research requires explicit YES consent and a matching verified Forms identity or audited ADMIN correspondence review')
     binding=parse(inv.get('authority')).get('owner_identity_binding') or {}
     engine=engine_factory()
     # Reconciliation is a read-only GET. Always allow it so an Engine result
@@ -184,7 +194,8 @@ def research_step(db,job,engine_factory):
             'profile_type':'owner_controlled_test' if candidate['fixture'] else ('hotel_property' if candidate['kind']=='hotel' else 'business_company'),
             'identity':{'name':inv['company_name'],'website':inv['website'],'industry':candidate['industry'],'location':candidate['location']},
             'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v3' if submission.get('interest')=='NOT_ASKED' else 'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':submission.get('interest'),'research_authorization':submission.get('authorization'),'representative_email':submission.get('representative_email'),
-                'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission else None),
+                'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='GOOGLE_FORMS_VERIFIED' else None),
+                'manual_identity_verification':({'provider':'ADMIN_MANUAL_EMAIL_CORRESPONDENCE','email':submission.get('identity_verified_email'),'correspondence_id':submission.get('identity_reference')} if submission.get('identity_provider')=='ADMIN_MANUAL_EMAIL_CORRESPONDENCE' else None),
                 'owner_identity_binding':binding},
             }
         result=engine.start(job['idempotency_key'],payload)
@@ -411,12 +422,15 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
             warning='Sheets identity verification: '+str(getattr(rows,'identity_error',None) or 'Google Forms verified respondent identity is unavailable')
             errors.append(warning);subsystem_errors['consent'].append(warning)
         for row in rows:
-            if response_reference and parse_sheet_row(row.answers if isinstance(row,VerifiedFormResponse) else row).invitation_reference!=response_reference:
+            form_answers=row.answers if isinstance(row,(VerifiedFormResponse,UnverifiedFormResponse)) else row
+            if response_reference and parse_sheet_row(form_answers).invitation_reference!=response_reference:
                 continue
-            if response_id and (not isinstance(row,VerifiedFormResponse) or row.identity.get('response_id')!=response_id):
+            if response_id and not ((isinstance(row,VerifiedFormResponse) and row.identity.get('response_id')==response_id)
+                    or (isinstance(row,UnverifiedFormResponse) and row.response_id==response_id)):
                 continue
             if isinstance(row,VerifiedFormResponse):process(db,row.answers,verified_identity=row.identity)
-            else:process(db,row)
+            elif isinstance(row,UnverifiedFormResponse):process(db,row.answers,verified_identity={},source_response_id=row.response_id)
+            else:process(db,row,verified_identity={})
     except Exception as e:
         warning='Sheets: '+safe_error(e);errors.append(warning);subsystem_errors['consent'].append(warning)
     for _ in range(max_jobs):

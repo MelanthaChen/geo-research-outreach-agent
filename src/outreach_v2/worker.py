@@ -230,8 +230,16 @@ def research_step(db,job,engine_factory):
             'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v3' if submission.get('interest')=='NOT_ASKED' else 'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':submission.get('interest'),'research_authorization':submission.get('authorization'),'representative_email':submission.get('representative_email'),
                 'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='GOOGLE_FORMS_VERIFIED' else None),
                 'manual_form_review':({'provider':'ADMIN_MANUAL_FORM_REVIEW','response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='ADMIN_MANUAL_FORM_REVIEW' else None),
-                'invitation_form_match':({'provider':'INVITATION_AND_FORM_CONSENT_MATCH','submitted_business_email':submission.get('representative_email'),
-                    'email_ownership_independently_verified':False,'google_identity_verified':False,
+                'invitation_form_match':({
+                    'provider':'INVITATION_AND_FORM_CONSENT_MATCH',
+                    'invitation_reference':inv['reference'],'invitation_recipient':inv['recipient'],
+                    'website':inv['website'],'submitted_business_email':submission.get('representative_email'),
+                    'email_match':((parse(submission.get('raw')) or {}).get('automatic_identity_consent_match') or {}).get('email_match'),
+                    'respondent_name':submission.get('representative_name'),
+                    'respondent_role':submission.get('representative_role'),
+                    'authority_basis':((parse(submission.get('raw')) or {}).get('automatic_identity_consent_match') or {}).get('authority_basis'),
+                    'research_authorization':'YES',
+                    'mailbox_ownership_verified':False,'google_identity_verified':False,
                     'source_response_id':(parse(submission.get('raw')) or {}).get('source_response_id')}
                     if submission.get('identity_provider')=='INVITATION_AND_FORM_CONSENT_MATCH' else None),
                 'owner_identity_binding':binding},

@@ -769,6 +769,20 @@ def create_app(database=None):
             raise ValueError('Only the verified respondent email may be supplied')
         status=record_owner_identity_binding(db,ident,body['verified_respondent_email'],request.state.session['email'])
         return {'status':status,'identity_source':'GOOGLE_FORMS_VERIFIED_RESPONDENT_EMAIL'}
+    @app.post('/api/admin/identity-reviews/import')
+    async def identity_review_import(request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        body=await request.json()
+        reference=str(body.get('response_reference') or '').strip() if isinstance(body,dict) and set(body)=={'response_reference'} else ''
+        if not reference or len(reference)>200:
+            raise HTTPException(status_code=400,detail='Provide one exact invitation reference to import')
+        from .worker import tick
+        with db.worker_lock() as acquired:
+            if not acquired:
+                raise HTTPException(status_code=409,detail='Another worker invocation is active; retry this exact response import')
+            result=await run_in_threadpool(tick,db,max_jobs=0,response_reference=reference)
+        return {'response_reference':reference,'ingestion':result}
+
     @app.get('/api/admin/identity-reviews')
     def identity_review_queue(request:Request):
         auth.require_role(request.state.session,'ADMIN')

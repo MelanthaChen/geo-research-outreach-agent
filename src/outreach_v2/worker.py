@@ -8,7 +8,7 @@ from pathlib import Path
 from sqlalchemy import select,or_,and_,exists
 from .db import jobs,invitations,submissions,candidates,reports,deliveries,worker_runs,events,report_reviews,admin_users,email_templates,now
 from .migrate import dump,parse,sha
-from .consent import process
+from .consent import process,_email_domain_matches_business,_declared_authority
 from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
@@ -134,8 +134,42 @@ def _genuine_job_result(job, inv):
     return result
 
 def _verified_research_submission(db,inv,submission):
-    """Require verified Forms identity or a matching, audited ADMIN email review."""
-    if submission.get('status')!='AUTHORIZED':return False
+    """Require auditable explicit consent and an exact invitation/business match."""
+    if submission.get('status')!='AUTHORIZED' or submission.get('authorization')!='YES':return False
+    if submission.get('identity_provider')=='INVITATION_AND_FORM_CONSENT_MATCH':
+        with db.transaction() as c:
+            records=c.execute(select(events.c.detail).where(events.c.entity_id==inv.get('id'),
+                events.c.event=='RESPONDENT_CONSENT_AUTO_MATCHED').order_by(events.c.created_at.desc())).scalars().all()
+            candidate=c.execute(select(candidates).where(candidates.c.id==inv.get('candidate_id'))).mappings().first()
+        raw=parse(submission.get('raw')) or {};answers=raw.get('answers') or {}
+        email=str(submission.get('representative_email') or '').strip().casefold()
+        if not candidate or not _declared_authority(answers,submission.get('representative_role')):
+            return False
+        match=_email_domain_matches_business(email,inv,candidate)
+        return any((audit:=parse(record) or {}).get('provider')=='INVITATION_AND_FORM_CONSENT_MATCH'
+            and audit.get('invitation_reference')==inv.get('reference')
+            and audit.get('invitation_recipient')==inv.get('recipient')
+            and audit.get('website')==inv.get('website')
+            and str(audit.get('business_email') or '').strip().casefold()==email
+            and audit.get('email_match')==match
+            and audit.get('respondent_name')==submission.get('representative_name')
+            and audit.get('respondent_role')==submission.get('representative_role')
+            and audit.get('research_authorization')=='YES'
+            and audit.get('mailbox_ownership_verified') is False
+            and audit.get('google_identity_verified') is False
+            and bool(audit.get('recorded_at')) for record in records)
+    if submission.get('identity_provider')=='ADMIN_MANUAL_FORM_REVIEW':
+        with db.transaction() as c:
+            records=c.execute(select(events.c.detail).where(events.c.entity_id==inv.get('id'),
+                events.c.event=='ADMIN_MANUAL_FORM_REVIEW_RESOLVED').order_by(events.c.created_at.desc())).scalars().all()
+        email=str(submission.get('representative_email') or '').strip().casefold()
+        return any((audit:=parse(record) or {}).get('provider')=='ADMIN_MANUAL_FORM_REVIEW'
+            and audit.get('invitation_reference')==inv.get('reference')
+            and audit.get('invitation_recipient')==inv.get('recipient')
+            and audit.get('website')==inv.get('website')
+            and str(audit.get('respondent_email') or '').strip().casefold()==email
+            and bool(audit.get('operator')) and bool(audit.get('review_note'))
+            and bool(audit.get('reviewed_at')) for record in records)
     if submission.get('identity_provider')=='ADMIN_MANUAL_EMAIL_CORRESPONDENCE':
         with db.transaction() as c:
             records=c.execute(select(events.c.detail).where(events.c.entity_id==inv.get('id'),
@@ -180,7 +214,7 @@ def research_step(db,job,engine_factory):
     with db.transaction() as c:
         submission=dict(c.execute(select(submissions).where(submissions.c.id==job['submission_id'])).mappings().one())
     if submission.get('authorization')!='YES' or not _verified_research_submission(db,inv,submission):
-        raise PermissionError('Research requires explicit YES consent and a matching verified Forms identity or audited ADMIN correspondence review')
+        raise PermissionError('Research requires explicit YES consent and a valid invitation/business match or audited ADMIN resolution')
     binding=parse(inv.get('authority')).get('owner_identity_binding') or {}
     engine=engine_factory()
     # Reconciliation is a read-only GET. Always allow it so an Engine result
@@ -195,7 +229,11 @@ def research_step(db,job,engine_factory):
             'identity':{'name':inv['company_name'],'website':inv['website'],'industry':candidate['industry'],'location':candidate['location']},
             'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v3' if submission.get('interest')=='NOT_ASKED' else 'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':submission.get('interest'),'research_authorization':submission.get('authorization'),'representative_email':submission.get('representative_email'),
                 'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='GOOGLE_FORMS_VERIFIED' else None),
-                'manual_identity_verification':({'provider':'ADMIN_MANUAL_EMAIL_CORRESPONDENCE','email':submission.get('identity_verified_email'),'correspondence_id':submission.get('identity_reference')} if submission.get('identity_provider')=='ADMIN_MANUAL_EMAIL_CORRESPONDENCE' else None),
+                'manual_form_review':({'provider':'ADMIN_MANUAL_FORM_REVIEW','response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='ADMIN_MANUAL_FORM_REVIEW' else None),
+                'invitation_form_match':({'provider':'INVITATION_AND_FORM_CONSENT_MATCH','submitted_business_email':submission.get('representative_email'),
+                    'email_ownership_independently_verified':False,'google_identity_verified':False,
+                    'source_response_id':(parse(submission.get('raw')) or {}).get('source_response_id')}
+                    if submission.get('identity_provider')=='INVITATION_AND_FORM_CONSENT_MATCH' else None),
                 'owner_identity_binding':binding},
             }
         result=engine.start(job['idempotency_key'],payload)
@@ -418,8 +456,8 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
             rows=(sheets or Sheets()).read()
         else:
             rows=[]
-        if getattr(rows,'identity_status','VERIFIED')!='VERIFIED':
-            warning='Sheets identity verification: '+str(getattr(rows,'identity_error',None) or 'Google Forms verified respondent identity is unavailable')
+        if getattr(rows,'identity_status','VERIFIED')=='UNAVAILABLE':
+            warning='Google Forms ingestion: '+str(getattr(rows,'identity_error',None) or 'Response data is unavailable')
             errors.append(warning);subsystem_errors['consent'].append(warning)
         for row in rows:
             form_answers=row.answers if isinstance(row,(VerifiedFormResponse,UnverifiedFormResponse)) else row

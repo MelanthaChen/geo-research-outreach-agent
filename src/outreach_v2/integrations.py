@@ -192,7 +192,7 @@ class Sheets:
                     raise ConfigurationBlocked('Exact Google Forms response selector must resolve to exactly one response')
                 has_unverified=any(isinstance(r,UnverifiedFormResponse) for r in form_rows)
                 reason='Respondent identity is unavailable; submission was retained for ADMIN review' if has_unverified else None
-                return SheetRead(form_rows,'UNAVAILABLE' if has_unverified else 'VERIFIED',reason)
+                return SheetRead(form_rows,'UNVERIFIED' if has_unverified else 'VERIFIED',reason)
             api_counts=Counter(key for item in responses if (key:=_response_timestamp_key(item)) and key>HISTORICAL_RESPONSE_CUTOFF)
             sheet_keys=[_sheet_timestamp_key(item.get('Timestamp'),sheet_timezone) for item in all_sheet_rows]
             sheet_counts=Counter(key for key in sheet_keys if key)

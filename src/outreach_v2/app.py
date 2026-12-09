@@ -17,7 +17,7 @@ from .db import (Database,batches,invitations,jobs,reports,deliveries,worker_run
     contacts as contact_table,
     invitation_generation_batches,invitation_generation_items)
 from . import auth,service
-from .consent import record_owner_identity_binding,approve_manual_identity_verification
+from .consent import record_owner_identity_binding,approve_manual_respondent_review
 from .migrate import dump,parse
 from outreach_agent.google_forms_integration import FORM_VIEW_URL,INVITATION_REFERENCE_ENTRY
 
@@ -780,37 +780,53 @@ def create_app(database=None):
         with db.worker_lock() as acquired:
             if not acquired:
                 raise HTTPException(status_code=409,detail='Another worker invocation is active; retry this exact response import')
-            result=await run_in_threadpool(tick,db,max_jobs=0,response_reference=reference)
-        return {'response_reference':reference,'ingestion':result}
+            ingestion=await run_in_threadpool(tick,db,max_jobs=0,response_reference=reference)
+            with db.transaction() as c:
+                match=c.execute(select(submissions.c.id,submissions.c.status,jobs.c.id.label('job_id'),jobs.c.idempotency_key)
+                    .select_from(submissions.join(invitations,submissions.c.invitation_id==invitations.c.id)
+                        .outerjoin(jobs,jobs.c.invitation_id==invitations.c.id))
+                    .where(invitations.c.reference==reference)
+                    .order_by(submissions.c.received_at.desc()).limit(1)).mappings().first()
+            execution=None
+            if match and match['status']=='AUTHORIZED' and match['job_id']:
+                execution=await run_in_threadpool(tick,db,max_jobs=1,job_id=match['job_id'],
+                    idempotency_key=match['idempotency_key'],stage='RESEARCH')
+        return {'response_reference':reference,'ingestion':ingestion,
+            'research_execution':execution,'submission_status':match['status'] if match else None,
+            'job_id':match['job_id'] if match else None}
 
     @app.get('/api/admin/identity-reviews')
     def identity_review_queue(request:Request):
         auth.require_role(request.state.session,'ADMIN')
         with db.transaction() as c:
-            rows=c.execute(select(submissions,invitations.c.recipient,invitations.c.website,
-                invitations.c.company_name,invitations.c.reference,candidate_table.c.name.label('candidate_name'))
-                .select_from(submissions.join(invitations,submissions.c.invitation_id==invitations.c.id)
-                    .join(candidate_table,invitations.c.candidate_id==candidate_table.c.id))
-                .where(submissions.c.status=='BLOCKED_IDENTITY')
-                .order_by(submissions.c.received_at.desc())).mappings().all()
+            rows=c.execute(select(*[col for col in submissions.c if col.name!='reference'],
+                submissions.c.reference.label('submitted_reference'),invitations.c.recipient,
+                invitations.c.website,invitations.c.company_name,
+                invitations.c.reference.label('matched_invitation_reference'),candidate_table.c.name.label('candidate_name'))
+                .select_from(submissions.outerjoin(invitations,submissions.c.invitation_id==invitations.c.id)
+                    .outerjoin(candidate_table,invitations.c.candidate_id==candidate_table.c.id))
+                .where(submissions.c.status.in_(['BLOCKED_IDENTITY','BLOCKED_REFERENCE','BLOCKED_SCOPE','BLOCKED_CONFLICT','BLOCKED_CONSENT']))
+                .order_by(submissions.c.received_at.desc()).limit(100)).mappings().all()
         output=[]
         for row in rows:
             raw=parse(row['raw']) or {};identity=raw.get('verified_identity') or {}
-            output.append({'submission_id':row['id'],'company':row['company_name'],'website':row['website'],
-                'candidate_name':row['candidate_name'],'invitation_reference':row['reference'],
+            output.append({'submission_id':row['id'],'company':row['company_name'] or row['candidate_name'] or 'Unmatched response',
+                'website':row['website'],'candidate_name':row['candidate_name'],
+                'invitation_reference':row['matched_invitation_reference'],
+                'submitted_reference':row['submitted_reference'],
                 'invitation_recipient':row['recipient'],'submitted_email':row['representative_email'],
                 'respondent_name':row['representative_name'],'respondent_role':row['representative_role'],
                 'research_authorization':row['authorization'],'submitted_at':row['submitted_at'],
-                'forms_response_id':identity.get('response_id') or raw.get('source_response_id'),'identity_status':'GOOGLE_IDENTITY_UNAVAILABLE',
-                'reason':row['reason']})
+                'forms_response_id':identity.get('response_id') or raw.get('source_response_id'),
+                'review_status':row['status'],'reason':row['reason']})
         return {'rows':output}
     @app.post('/api/admin/identity-reviews/{submission_id}/approve')
     async def identity_review_approve(submission_id:str,request:Request):
         auth.require_role(request.state.session,'ADMIN')
         body=await request.json()
-        if not isinstance(body,dict) or set(body)!={'confirm_identity','evidence'} or body.get('confirm_identity') is not True:
-            raise ValueError('ADMIN must explicitly confirm identity after reviewing the cited correspondence')
-        result=approve_manual_identity_verification(db,submission_id,request.state.session['email'],body['evidence'])
+        if not isinstance(body,dict) or set(body)!={'confirm_identity','review_note'} or body.get('confirm_identity') is not True:
+            raise ValueError('ADMIN must confirm the ambiguous form response and provide a short review note')
+        result=approve_manual_respondent_review(db,submission_id,request.state.session['email'],body['review_note'])
         from .worker import tick
         with db.worker_lock() as acquired:
             if acquired:

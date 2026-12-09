@@ -358,14 +358,16 @@ def confirmed_sent_recipients():
             confirmed_send_evidence(sent_invitation,sent_batch))
 
 def verified_accepted_consent(invitation=invitations):
-    """Consent accepted by verified historical YES+YES or current authorization YES."""
+    """Explicit YES consent with verified legacy or audited form/invitation matching."""
+    google_verified=and_(submissions.c.identity_provider=='GOOGLE_FORMS_VERIFIED',
+        func.length(func.trim(func.coalesce(submissions.c.identity_verified_email,'')))>0,
+        func.length(func.trim(func.coalesce(submissions.c.identity_reference,'')))>0)
+    audited_form=and_(submissions.c.identity_provider.in_(['INVITATION_AND_FORM_CONSENT_MATCH','ADMIN_MANUAL_FORM_REVIEW']),
+        func.length(func.trim(func.coalesce(submissions.c.identity_reference,'')))>0)
     return exists(select(submissions.c.id).where(
         submissions.c.invitation_id==invitation.c.id,
-        submissions.c.status=='AUTHORIZED',
-        submissions.c.interest.in_(['YES','NOT_ASKED']),submissions.c.authorization=='YES',
-        submissions.c.identity_provider=='GOOGLE_FORMS_VERIFIED',
-        func.length(func.trim(func.coalesce(submissions.c.identity_verified_email,'')))>0,
-        func.length(func.trim(func.coalesce(submissions.c.identity_reference,'')))>0,
+        submissions.c.status=='AUTHORIZED',submissions.c.interest.in_(['YES','NOT_ASKED']),
+        submissions.c.authorization=='YES',or_(google_verified,audited_form),
         invitation.c.consent_status=='AUTHORIZED'))
 
 def explicit_declined_consent(invitation=invitations):

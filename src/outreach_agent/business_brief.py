@@ -486,61 +486,74 @@ def _copy_brief_card(doc, edit, decision, pages):
         _run(p, reason or "Confirm this claim or policy before using the wording.", size=9, color=INK)
 
 
-def _same_response_peer_rows(candidates, pages, observations, queries, site):
-    """Rank cells must share the exact observed result, query and source."""
-    result = {}
-    for peer in candidates:
-        peer_rank = peer.get("position")
-        peer_name = text(peer.get("name"))
-        query = queries.get(peer.get("query_id"))
-        if not query or not peer_name or type(peer_rank) is not int or peer_rank < 1:
+def _comparison_snapshot(candidates, observations, queries, site):
+    """Use every recorded peer position in usable answers, not a curated shortlist.
+
+    Observations must already have passed the business evidence validators.
+    Web-result peer names still require the original same-result URL/position join.
+    Neither ranking method asserts facts about peer websites.
+    """
+    by_query = {}
+    for obs in observations:
+        qid, platform = obs.get("query_id"), obs.get("platform_id")
+        if qid not in queries or platform not in (GROUNDED_PLATFORM, SEARCH_PLATFORM):
             continue
-        for observed in observations:
-            if not (platform := observed_competitor(peer, [observed], site)):
-                continue
-            target_rank = observed.get("target_position")
-            if observed.get("target_appeared") is True and type(target_rank) is int and target_rank >= 1:
-                target = f"#{target_rank}"
-            elif observed.get("target_appeared") is False:
-                target = "Not listed"
-            else:
-                continue
-            source = next((page for page in pages
-                           if _competitor_page_matches(page, [peer], [observed], site)), None)
-            ident = (platform, observed["query_id"], normalized(peer_name))
-            result[ident] = {"name": peer_name, "question": query, "target_rank": target,
-                             "peer_rank": f"#{peer_rank}", "platform": platform, "website_evidence": source}
-            break
-    ranked = sorted(result.values(), key=lambda row: (
-        row["website_evidence"] is None, row["target_rank"] == row["peer_rank"],
-        row["platform"] != SEARCH_PLATFORM, row["question"]["id"], row["name"],
-    ))
-    displayed, chosen = [], set()
-    # Favor distinct customer needs; fill remaining slots with alternate surfaces.
-    for prefer_new in (True, False):
-        for row in ranked:
-            qid = row["question"]["id"]
-            if row in displayed or (prefer_new and qid in chosen):
-                continue
-            displayed.append(row)
-            chosen.add(qid)
-            if len(displayed) == 3:
-                return displayed
-    return displayed
+        if obs.get("target_appeared") is True:
+            rank = obs.get("target_position")
+            own = f"#{rank}" if type(rank) is int and rank > 0 else "Seen, rank unclear"
+        elif obs.get("target_appeared") is False:
+            own = "Not listed"
+        else:
+            own = "Identity unclear"
+        peers = set()
+        if platform == GROUNDED_PLATFORM:
+            annotations = {item["id"]: public_url(item.get("url"))
+                           for item in rows(obs.get("citation_evidence")) if text(item.get("id"))}
+            for entry in rows(obs.get("recommendation_entries")):
+                rank, name, owned = entry.get("position"), text(entry.get("name")), entry.get("is_target")
+                linked = refs(entry)
+                if (owned is False and type(rank) is int and rank > 0 and name
+                        and linked <= annotations.keys()
+                        and {public_url(url) for url in entry.get("citation_urls") or []}
+                            == {annotations[key] for key in linked}
+                        and all(annotations[key] for key in linked)):
+                    peers.add((rank,name if linked else name+" (not cited)"))
+        else:
+            for peer in candidates:
+                rank, name = peer.get("position"), text(peer.get("name"))
+                if (type(rank) is int and rank > 0 and name
+                        and observed_competitor(peer,[obs],site) == SEARCH_PLATFORM):
+                    peers.add((rank,name))
+        by_query.setdefault(qid,{}).setdefault(platform,[]).append((own,sorted(peers)))
+    return by_query
 
 
-def _peer_opportunity(page, evidence):
-    """Use a directly linked finding, never a causal explanation for rank."""
+def _comparison_cell(paragraph, entries, missing):
+    paragraph.paragraph_format.space_before=Pt(2)
+    paragraph.paragraph_format.space_after=Pt(2)
+    for index,(own,peers) in enumerate(entries or []):
+        if index:
+            _run(paragraph,"\n",size=8.7)
+        _run(paragraph,"You "+own,size=8.7,bold=True,color=NAVY)
+        _run(paragraph,(" · "+"; ".join(f"#{rank} {name}" for rank,name in peers))
+             if peers else " · No verified peer position",size=8.7,color=INK)
+    if not entries:
+        _run(paragraph,missing,size=8.7,color=GREY)
+
+
+def _peer_site_example(doc, pages, candidates, observations, site):
+    page=next((page for page in pages if _competitor_page_matches(page,candidates,observations,site)),None)
     if not page:
-        return ""
-    for finding in rows(evidence.get("findings")):
-        if (page.get("id") not in (finding.get("competitor_evidence_ids") or [])
-                or page.get("query_id") not in (finding.get("related_query_ids") or [])):
-            continue
-        note = _first_sentence(_plain(finding.get("observation")), limit=165)
-        if note:
-            return note
-    return ""
+        return
+    p=doc.add_paragraph()
+    _run(p,"Website evidence, separately checked   ",bold=True,color=NAVY)
+    _link(p,text(page.get("competitor_name")),page["url"])
+    excerpt=_plain(page.get("excerpt"))
+    if excerpt:
+        # The captured page may contain navigation or titles before the body.
+        chunks=[line.strip() for line in str(page.get("excerpt","")).splitlines()]
+        start=next((line for line in chunks if len(line)>55),excerpt)
+        _run(p,": “"+_first_sentence(start,limit=145)+"”",size=9.1,color=INK)
 
 
 def generate_business_brief(result: dict, output: Path) -> Path:
@@ -588,6 +601,25 @@ def generate_business_brief(result: dict, output: Path) -> Path:
     snapshot=_snapshot_dates([*observations,*expanded,*followup])
     coverage=lambda records: f"{sum(r.get('target_appeared') is True for r in records)}/{len(records)}" if records else "Not measured"
 
+    combined_exa=[*original_exa,*expanded]
+    combined_api=[*original_api,*followup]
+    recognized_recs=[row for row in combined_api if type(row.get("target_recommended")) is bool]
+    recs=sum(row.get("target_recommended") is True for row in recognized_recs)
+    evidence_clauses=[]
+    if combined_exa:
+        count=sum(row.get("target_appeared") is True for row in combined_exa)
+        plural="lists" if len(combined_exa)!=1 else "list"
+        evidence_clauses.append(f"the official site appeared in {count} of {len(combined_exa)} Exa search {plural}")
+    if recognized_recs:
+        answers="answers" if len(recognized_recs)!=1 else "answer"
+        qualifier=" with a verified recommendation outcome" if len(recognized_recs)!=len(combined_api) else ""
+        ranked=[row["target_position"] for row in recognized_recs
+                if type(row.get("target_position")) is int and row["target_position"]>0]
+        leading=(f" (first in {ranked.count(1)} of {len(ranked)} with a listed position)" if ranked else "")
+        evidence_clauses.append(f"the business was recommended in {recs} of {len(recognized_recs)} usable OpenAI {answers}{qualifier}{leading}")
+    visibility_assessment=("In the saved snapshot, "+" and ".join(evidence_clauses)+"."
+                           if evidence_clauses else "There is no usable saved visibility measurement for this assessment.")
+
     doc=_document(name)
     _page(doc,1,name+" | Website improvement plan",(
         f"{location}  •  What to change first, what to leave alone, and how to check the result."
@@ -599,22 +631,25 @@ def generate_business_brief(result: dict, output: Path) -> Path:
                and not pending_confirmation(edit.get("owner_confirmation"))),None)
     if lead:
         proof=tests.get(lead["id"])
-        a=(_dict(_dict(_dict(proof).get("arms")).get("original")).get("required_fact_coverage") or {}).get("mean")
-        b=(_dict(_dict(_dict(proof).get("arms")).get("treatment")).get("required_fact_coverage") or {}).get("mean")
-        finding=(f"In the controlled test, the revised wording let the model recover "
-                 f"{_percent(b)} of the checked details, compared with {_percent(a)} from the original."
+        arms=_dict(_dict(proof).get("arms"))
+        a=_dict(_dict(arms.get("original")).get("required_fact_coverage")).get("mean")
+        b=_dict(_dict(arms.get("treatment")).get("required_fact_coverage")).get("mean")
+        finding=(f"the model recovered {_percent(b)} of the checked facts with the revised copy, "
+                 f"versus {_percent(a)} with the original"
                  if type(a) in (int,float) and type(b) in (int,float) and b>a else
-                 "In the controlled comparison, both answers using the revised copy included more of the checked details.")
-        question=text(_dict(proof).get("query_text"))
-        purpose=_first_sentence(_plain(lead.get("problem")),limit=220)
-        if not purpose and question:
-            purpose=f"It helps visitors answer “{question}” on the relevant page, before they decide whether to take the next step."
-        _reading_note(doc,"OUR RECOMMENDATION","Start with the "+_owner_page(lead)+" page",
-                      " ".join(v for v in [purpose,finding,"This supports reviewing the wording, not a claim of better live rankings."] if v))
+                 "both comparisons recovered more of the checked facts with the revised copy")
+        query=_dict(by_id.get(_dict(proof).get("query_id")))
+        intent=_plain(query.get("intent"))
+        purpose=(f"Make details about {intent} easier to find" if intent and len(intent.split())<=6
+                 else "Make the details customers need easier to find")
+        scope="one page" if _dict(proof).get("environment")=="controlled_single_first_party_context" else "fixed page content"
+        _reading_note(doc,"EXECUTIVE ASSESSMENT","Start with the "+_owner_page(lead)+" page",
+                      f"{visibility_assessment} {purpose}: {finding}. "
+                      f"Two matched comparisons used {scope}, so this supports clearer wording, not a claim of better live rankings.")
     else:
-        _reading_note(doc,"OUR RECOMMENDATION","Verify the proposed wording before you change the site",
-                      "There is no repeatable test result that supports putting one change first. "
-                      "Use the evidence and the owner checklist to choose the smallest useful edit.")
+        _reading_note(doc,"EXECUTIVE ASSESSMENT","Verify the proposed wording before you change the site",
+                      f"{visibility_assessment} There is no repeatable test result that supports putting one edit first. "
+                      "Use the checklists and source pages to choose the smallest useful edit.")
     doc.add_heading("Your decisions",1)
     widths=[1.49,1.68,3.89]
     table=_table(doc,widths)
@@ -640,10 +675,7 @@ def generate_business_brief(result: dict, output: Path) -> Path:
         doc.add_paragraph(f"The companion evidence report includes {count} more "
                           f"{'proposal' if count==1 else 'proposals'}.")
     doc.add_heading("What we found in a small snapshot",1)
-    combined_api=[*original_api,*followup]
     official_citations=sum(any(same_business_site(site,url) for url in row.get("cited_urls") or []) for row in combined_api)
-    recognized_recs=[row for row in combined_api if type(row.get("target_recommended")) is bool]
-    recs=sum(row.get("target_recommended") is True for row in recognized_recs)
     unresolved_count=len(combined_api)-len(recognized_recs)
     verified_page_count=len({public_url(row.get("url")) for row in pages.values() if fingerprint(row.get("content_sha256"))})
     completed=len({(row.get("protocol"),row.get("recommendation_id"),row.get("plan_sha256"))
@@ -723,29 +755,28 @@ def generate_business_brief(result: dict, output: Path) -> Path:
     peer_rows=[*rows(evidence.get("competitors")),*rows(extension.get("competitors")),*rows(grounded.get("competitors"))]
     peer_pages=[*rows(evidence.get("competitor_evidence")),*rows(extension.get("competitor_evidence")),
                 *rows(grounded.get("competitor_evidence")),*rows(final.get("competitive_sources"))]
-    doc.add_heading("Same-result comparison",1)
-    compared=_same_response_peer_rows(peer_rows,peer_pages,observed_all,by_id,site)
+    doc.add_heading("Who appeared for the same questions",1)
+    compared=_comparison_snapshot(peer_rows,observed_all,by_id,site)
     if compared:
-        widths=[1.77,1.16,.91,3.22]
+        widths=[1.37,3.57,2.12]
         table=_table(doc,widths)
-        _table_row(table,widths,["Customer intent","Source","Your position","Peer and position"],header=True)
-        for row in compared:
-            q=row["question"]
-            intent=text(q.get("intent")) or text(q.get("category")) or q["text"]
-            platform="Exa Search" if row["platform"]==SEARCH_PLATFORM else "OpenAI API"
-            cells=_table_row(table,widths,[intent,platform,row["target_rank"],row["peer_rank"]+"  "])
-            p=cells.cells[-1].paragraphs[0]
-            if peer_page:=row["website_evidence"]:
-                _link(p,row["name"],peer_page["url"])
-            else:
-                _run(p,row["name"],size=9.2,color=INK)
-        opportunity=next((note for row in compared
-                          if (note:=_peer_opportunity(row["website_evidence"],evidence))),"")
-        if opportunity:
-            _labeled(doc,"Copy opportunity",opportunity)
-        doc.add_paragraph("These are positions in those responses, not market-wide ranks. No result shows that a peer’s wording caused its position.")
+        _table_row(table,widths,["Customer need","AI answer positions","Web search positions (Exa)"],header=True)
+        for query in queries:
+            qid=query["id"]
+            if not (surfaces:=compared.get(qid)):
+                continue
+            intent=text(query.get("intent")) or text(query.get("category")) or query["text"]
+            record=_table_row(table,widths,[intent,"",""])
+            ap=record.cells[1].paragraphs[0]
+            xp=record.cells[2].paragraphs[0]
+            _comparison_cell(ap,surfaces.get(GROUNDED_PLATFORM),"No usable answer")
+            _comparison_cell(xp,surfaces.get(SEARCH_PLATFORM),"No usable search result")
+        doc.add_paragraph("AI names and positions come from usable saved answers and include peers above and below you. "
+                          "Exa lists your site and comparable businesses linked to the same search. These are separate snapshots, not market-wide rankings.")
+        _peer_site_example(doc,peer_pages,peer_rows,observed_all,site)
+        doc.add_paragraph("A peer’s website wording does not explain why it appeared at a given position.")
     else:
-        doc.add_paragraph("No verified same-result positions are available to compare. Website-only evidence does not establish rank.")
+        doc.add_paragraph("No verified positions are available to compare. Website-only evidence does not establish rank.")
 
     doc.add_heading("What the wording tests found",1)
     trial=next((tests.get(edit["id"]) for edit in featured if tests.get(edit["id"],{}).get("protocol")==SOURCE_PROTOCOL),None)

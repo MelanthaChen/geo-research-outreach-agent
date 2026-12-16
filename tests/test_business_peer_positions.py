@@ -1,27 +1,44 @@
-"""Verify that owner-facing rank comparisons never join different response rows."""
+"""Use balanced same-query positions from complete saved answers, not a curated shortlist."""
+from outreach_agent.business_brief import _comparison_snapshot
+from outreach_agent.report_quality import GROUNDED_PLATFORM, SEARCH_PLATFORM
 
-from outreach_agent.business_brief import _same_response_peer_rows
-from outreach_agent.report_quality import GROUNDED_PLATFORM
+SITE = "https://own.example/"
+
+def observed(qid, own, order):
+    annotations = [{"id": f"{qid}-c{n}", "url": "https://peer.example/"+str(n)}
+                   for n,_ in order]
+    return {"query_id":qid, "platform_id":GROUNDED_PLATFORM, "target_position":own,
+            "target_appeared":own is not None, "citation_evidence":annotations,
+            "recommendation_entries":[{"position":n, "name":name, "is_target":False,
+                "evidence_ids":[f"{qid}-c{n}"], "citation_urls":[f"https://peer.example/{n}"]}
+                for n,name in order]}
 
 
-def test_rank_table_must_join_peer_and_business_inside_exact_response():
-    site = "https://own.example/"
-    q = {"id": "q1", "text": "Which studios teach on weekends?", "intent": "weekend lessons"}
-    q2 = dict(q, id="q2")
-    peer = {"name": "Peer Studio", "url": "https://peer.example/program",
-            "query_id": q["id"], "position": 1, "platform_id": GROUNDED_PLATFORM,
-            "evidence_ids": ["peer-cite"], "observed": True}
-    header = {"platform_id": GROUNDED_PLATFORM, "query_id": q["id"], "target_position": 2,
-              "target_appeared": True}
-    peer_lines = {"citation_evidence": [{"id": "peer-cite", "url": peer["url"]}],
-                  "recommendation_entries": [{"name": peer["name"], "position": 1,
-                                              "evidence_ids": ["peer-cite"], "is_target": False}]}
-    assert not _same_response_peer_rows([peer], [], [header, {**header, **peer_lines, "query_id": q2["id"]}],
-                                        {"q1": q, "q2": q2}, site)
-    assert not _same_response_peer_rows([peer], [], [{**header, **peer_lines, "target_appeared": None}],
-                                        {"q1": q}, site)
-    result = _same_response_peer_rows([peer], [], [{**header, **peer_lines}], {"q1": q}, site)
-    assert len(result) == 1 and result[0]["target_rank"] == "#2" and result[0]["peer_rank"] == "#1"
-    absent = _same_response_peer_rows([peer], [], [{**header, **peer_lines,
-                                      "target_appeared": False, "target_position": None}], {"q1": q}, site)
-    assert absent[0]["target_rank"] == "Not listed"
+def test_every_recorded_ai_position_across_queries_survives_absent_curated_peers():
+    queries={key:{"id":key,"text":key} for key in ("general","breakfast","history","pets","access")}
+    captures=[observed("general",1,[(2,"Other Inn"),(3,"Third Inn")])]
+    captures.extend(observed(key,2,[(3,"Third Inn"),(1,"Other Inn")])
+                    for key in ("breakfast","history","pets"))
+    displayed=_comparison_snapshot([],captures,queries,SITE)
+    assert set(displayed)==set(queries)-{"access"}
+    assert displayed["general"][GROUNDED_PLATFORM]==[("#1",[(2,"Other Inn"),(3,"Third Inn")])]
+    for key in ("breakfast","history","pets"):
+        assert displayed[key][GROUNDED_PLATFORM]==[("#2",[(1,"Other Inn"),(3,"Third Inn")])]
+
+
+def test_search_peer_requires_exact_query_and_source_while_ai_comes_from_answer():
+    queries={"q":{"id":"q","text":"same question"}}
+    search={"query_id":"q","platform_id":SEARCH_PLATFORM,"target_position":1,"target_appeared":True,
+            "results":[{"rank":2,"url":"https://peer.example/2","source_id":"exact","is_target":False}]}
+    ai=observed("q",2,[(1,"Other Inn")])
+    ai["recommendation_entries"].append({"position":3,"name":"Invented","is_target":False,
+                                        "citation_urls":["https://wrong.example"],"evidence_ids":["absent"]})
+    peer={"position":2,"name":"Other Inn","url":"https://peer.example/2","observed":True,
+          "evidence_ids":["exact"],"platform_id":SEARCH_PLATFORM,"query_id":"q"}
+    cross={**peer,"name":"Wrong query","query_id":"other"}
+    wrong_source={**peer,"name":"Wrong source","evidence_ids":["not this result"]}
+    ai["recommendation_entries"].append({"position":4,"name":"Uncited Inn","is_target":False,
+                                        "evidence_ids":[],"citation_urls":[]})
+    displayed=_comparison_snapshot([cross,wrong_source,peer],[ai,search],queries,SITE)
+    assert displayed["q"][GROUNDED_PLATFORM]==[("#2",[(1,"Other Inn"),(4,"Uncited Inn (not cited)")])]
+    assert displayed["q"][SEARCH_PLATFORM]==[("#1",[(2,"Other Inn")])]

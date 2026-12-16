@@ -15,9 +15,9 @@ from .db import candidates, invitations, jobs, now, report_edition_pairs, report
 from .integrations import ConfigurationBlocked
 from .migrate import dump, parse
 
-PRESENTATION_VERSION = "paired-editions-v3"
+PRESENTATION_VERSION = "paired-editions-v4"
 # These presentation generations share an unchanged technical renderer.
-TECHNICAL_COMPATIBLE_REVISIONS = ("paired-editions-v2", "paired-editions-v1")
+TECHNICAL_COMPATIBLE_REVISIONS = ("paired-editions-v3", "paired-editions-v2", "paired-editions-v1")
 BUSINESS_EDITION = "business"
 TECHNICAL_EDITION = "technical"
 

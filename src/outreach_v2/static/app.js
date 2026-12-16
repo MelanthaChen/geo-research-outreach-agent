@@ -235,14 +235,24 @@ function renderBusinessReportAction(row,target){
  const expand=row.next_business_report_version==='business-v3-experiment-v5';
  const sourceOnly=row.next_business_report_version==='business-v3-experiment-v6';
  const sourceLocked=row.next_business_report_version==='business-v3-experiment-v7';
- const button=el('button',sourceLocked?'Test source-quoted wording':sourceOnly?'Test a focused content edit':expand?'Expand research for review':finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
+ const finalStudy=row.next_business_report_version==='business-v3-experiment-v8';
+ const button=el('button',finalStudy?'Generate final research report':sourceLocked?'Test source-quoted wording':sourceOnly?'Test a focused content edit':expand?'Expand research for review':finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
  button.onclick=async()=>{
   const scope=`${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'})`;
   const action=finalize?`Complete the remaining analysis for ${scope}? This preserves the saved comparison without running its samples again.`:`Generate the controlled report for ${scope} using this existing authorized job?`;
+  let ceiling;
+  if(finalStudy){
+   const supplied=prompt(`For ${scope}: enter the authorized cumulative budget ceiling in USD (up to $5.00), or leave blank to use the existing limit. This applies to this case only. Cancel stops the run.`,'');
+   if(supplied===null)return;
+   ceiling=supplied.trim();
+   if(ceiling&&(!/^[0-5](?:\.\d{1,2})?$/.test(ceiling)||Number(ceiling)<=0||Number(ceiling)>5)){
+    message('Enter a USD amount above 0 and at most 5.00, or leave it blank.');return;
+   }
+  }
   if(!confirm(`${action} This may make paid research requests. It will not send email or edit consent.`))return;
   button.disabled=true;clearActionFailure(button);
   try{
-   const result=await(await api(`admin/research/${encodeURIComponent(row.id)}/business-report`,{method:'POST',body:JSON.stringify({confirm_research:true,report_version:row.next_business_report_version})})).json();
+   const result=await(await api(`admin/research/${encodeURIComponent(row.id)}/business-report`,{method:'POST',body:JSON.stringify({confirm_research:true,report_version:row.next_business_report_version,...(ceiling?{case_budget_ceiling_usd:ceiling}:{})})})).json();
    if(result.report_id){
     await loadPage('research');
     message(result.quality_status==='INCOMPLETE_DRAFT'?'A new internal draft was saved. Review the evidence limitations before release.':'The new report is ready for administrator review. Delivery is not scheduled.');

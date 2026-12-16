@@ -12,7 +12,7 @@ from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 from .report_quality import (
-    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, depth_discovery, depth_evaluation, SOURCE_PROTOCOL, SOURCE_METRICS, normalized, observed_competitor, page_copy,
+    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, depth_discovery, depth_evaluation, final_competitive_evidence, final_grounded_evidence, same_business_site, SOURCE_PROTOCOL, SOURCE_METRICS, normalized, observed_competitor, page_copy,
     page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text, website_narrative,
 )
 from .reporting import _add_table, _clear_document
@@ -138,6 +138,45 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     depth = evidence.get("deep_study") if isinstance(evidence.get("deep_study"), dict) else {}
     expanded = depth.get("expanded_discovery") if isinstance(depth.get("expanded_discovery"), dict) else {}
     depth_questions, depth_observations = depth_discovery(evidence,site)
+    final = evidence.get("final_study") if isinstance(evidence.get("final_study"),dict) else {}
+    expanded_answers = final.get("expanded_grounded") if isinstance(final.get("expanded_grounded"),dict) else {}
+    _, followup_answers = final_grounded_evidence(evidence,site)
+    competitive = final_competitive_evidence(evidence,site)
+    competitive_scope = final.get("competitive_evaluation") if isinstance(final.get("competitive_evaluation"),dict) else {}
+    followup_outcomes = {row.get("query_id"):row for row in rows(expanded_answers.get("observations"))}
+    original_search = [row for row in observations if row["platform_id"]==SEARCH_PLATFORM]
+    original_ai = [row for row in observations if row["platform_id"]==GROUNDED_PLATFORM]
+
+    def exa_count(records):
+        return f"{sum(row.get('target_appeared') is True for row in records)}/{len(records)}" if records else "not measured"
+
+    def cohort_outcome(row):
+        if row.get("target_position"):
+            return f"Appeared at #{row['target_position']}"
+        if row.get("target_appeared") is True:
+            return "Appeared without rank"
+        if row.get("target_appeared") is False:
+            return "Not present in the recorded results"
+        return "Identity unresolved"
+
+    def official_site_cited(row):
+        return any(same_business_site(site,url) for url in row.get("cited_urls",[]))
+
+    def answer_summary(records):
+        if not records:
+            return "No validated answer captured."
+        resolved = [row for row in records if type(row.get("target_appeared")) is bool]
+        ranked = [row for row in records if type(row.get("target_recommended")) is bool]
+        citations = sum(official_site_cited(row) for row in records)
+        appearances = (f"{sum(row['target_appeared'] for row in resolved)}/{len(resolved)}"
+                       if resolved else "not estimable")
+        recommendations = (f"{sum(row['target_recommended'] for row in ranked)}/{len(ranked)}"
+                           if ranked else "not estimable")
+        pending=len(records)-len(resolved)
+        return (f"{len(records)} captured. Verified appearances: {appearances}; ranked recommendations: {recommendations}. "
+                f"{citations}/{len(records)} answers cited the official website. "
+                + (f"{pending} unresolved; none treated as absent." if pending else "No unresolved business identities."))
+
     evaluation_rows = rows(depth.get("evaluations"))
     evaluations = {r["recommendation_id"]:r for row in evaluation_rows if (r:=depth_evaluation(row,evidence,site))}
     outcomes = {text(row.get("recommendation_id")):row for row in evaluation_rows}
@@ -287,7 +326,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     doc.add_paragraph(f"Evidence in this version: {len({public_url(page['url']) for page in pages.values()})} website pages, "
                       f"{len(queries)} discovery queries, {original_search_count} original Exa result lists"
                       f"{expanded_note}, and "
-                      f"{sum(item['platform_id']==GROUNDED_PLATFORM for item in observations)} captured web-enabled API answers.")
+                      f"{len(original_ai)} original web-enabled API answers"
+                      + (f", plus {len(followup_answers)} follow-up answers." if final else "."))
     if neutral:
         _detail(doc, "Controlled test", f"Keep the current wording on {certificate['target_url']} for now. "
                 "In two matched comparisons the proposed edit did not change target citations or citation visibility. "
@@ -376,25 +416,27 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
              _shown(platform.get("reason"), "See the recorded observations for scope.")]
             for platform in platforms
         ])
-    search = [item for item in observations if item["platform_id"]==SEARCH_PLATFORM]
-    grounded = [item for item in observations if item["platform_id"]==GROUNDED_PLATFORM]
-    if search:
-        appeared = sum(obs["target_appeared"] for obs in search)
-        doc.add_paragraph(f"The target's website appeared in {appeared} of {len(search)} recorded Exa search responses. "
-                          "This describes search result placement, not AI answer visibility.")
-    if grounded:
-        resolved = [item for item in grounded if type(item.get("target_appeared")) is bool]
-        ranked = [item for item in grounded if type(item.get("target_recommended")) is bool]
-        appeared = sum(item["target_appeared"] for item in resolved)
-        recommended = sum(item["target_recommended"] for item in ranked)
-        if resolved and ranked:
-            count=f"Target appeared in {appeared} of {len(resolved)} identity-resolved answers; " \
-                f"ranked target recommendation in {recommended} of {len(ranked)} resolvable answers."
-        else:
-            count="Target appearance or rank cannot be estimated: no answer resolved the required identity or ranking evidence."
-        doc.add_paragraph(f"OpenAI Responses API with web search: {len(grounded)} captured answers. {count} "
-                          f"{len(grounded)-len(resolved)} unresolved answers are not negatives. "
-                          "This is a provider API sample, not ChatGPT consumer UI, Gemini or Google.")
+    search=original_search
+    grounded=original_ai
+    if final:
+        _add_table(doc,["Exa web-search cohort","Official website appeared"],
+                   [["Original frozen intents",exa_count(original_search)],
+                    ["Expanded intents",exa_count(depth_observations)],
+                    ["Combined across both distinct cohorts",exa_count([*original_search,*depth_observations])]])
+        doc.add_paragraph("These ratios describe whether the official website appeared in the captured Exa lists. "
+                          "They are not AI recommendation rates.")
+        _detail(doc,"OpenAI API · original frozen intents",answer_summary(original_ai))
+        _detail(doc,"OpenAI API · follow-up on originally excluded intents",answer_summary(followup_answers))
+        doc.add_paragraph("The follow-up measured questions left out of the original OpenAI sample. "
+                          "These are separate groups of questions, not a before/after change and not consumer ChatGPT rankings.")
+    else:
+        if search:
+            appeared = sum(obs["target_appeared"] for obs in search)
+            doc.add_paragraph(f"The target's website appeared in {appeared} of {len(search)} recorded Exa search responses. "
+                              "This describes search result placement, not AI answer visibility.")
+        if grounded:
+            _detail(doc,"OpenAI Responses API with web search",answer_summary(grounded))
+            doc.add_paragraph("This is a provider API sample, not ChatGPT consumer UI, Gemini or Google.")
     if not observations:
         doc.add_paragraph("No verified search observations or API answers are available for this version. "
                           "Absence of measurement is not zero visibility.")
@@ -404,29 +446,65 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             failed=sum(row.get("target_resolution")=="FAILED" for row in evaluated)
             unsampled=sum(row.get("target_resolution")=="UNSAMPLED" for row in evaluated)
             if failed or unsampled:
-                _detail(doc,label+" measurement coverage",f"{failed} failed; {unsampled} outside the frozen budget sample. Neither counts as absence.")
+                _detail(doc,label+" · original measurement coverage" if final else label+" measurement coverage",
+                        f"{failed} failed; {unsampled} outside the original frozen budget sample. Neither counts as absence.")
     doc.add_paragraph("Exa retrieved pages are not answer citations. Do not combine these web-result positions "
                       "with ranked business recommendations or answer citations from the separate OpenAI API sample.")
 
-    if queries:
-        _add_table(doc, ["Discovery question", "OpenAI web-enabled API", "Exa web search"], [
-            [query["text"], *[
-                next((f"Appeared at #{row['target_position']}" if row.get("target_position") else
-                      "Appeared without rank" if row.get("target_appeared") is True else
-                      "Not present in this response" if row.get("target_appeared") is False else "Identity unresolved"
-                      for row in [*observations,*depth_observations] if row["query_id"]==query["id"] and row["platform_id"]==platform),
-                     next(("Request failed" if row.get("target_resolution")=="FAILED" else "Not sampled"
-                           for row in rows(visibility.get("observations")) if row.get("query_id")==query["id"]
-                           and row.get("platform_id")==platform and row.get("status")=="UNAVAILABLE"), "Not measured"))
-                for platform in (GROUNDED_PLATFORM,SEARCH_PLATFORM)]]
-            for query in queries if text(query.get("id")) and text(query.get("text"))
-        ])
-    for obs in grounded:
+    if final:
+        early={(row["platform_id"],row["query_id"]):row for row in observations}
+        extended_exa={row["query_id"]:row for row in depth_observations}
+        extended_ai={row["query_id"]:row for row in followup_answers}
+        intended={row["id"] for row in depth_questions}
+        def observed_answer(row):
+            return cohort_outcome(row)+"; "+("official-site citation" if official_site_cited(row) else "no official-site citation")
+        def row_for(question):
+            ident=question["id"]
+            original=early.get((GROUNDED_PLATFORM,ident))
+            exa_row=early.get((SEARCH_PLATFORM,ident)) or extended_exa.get(ident)
+            followup=extended_ai.get(ident)
+            state=followup_outcomes.get(ident,{})
+            if followup:
+                later_label=observed_answer(followup)
+            elif ident not in intended:
+                later_label="Not in follow-up cohort"
+            elif state.get("status")=="MEASURED":
+                later_label="Captured but not validated"
+            elif state:
+                later_label="No usable answer"
+            else:
+                later_label="Not measured in follow-up"
+            original_status=next((row for row in rows(visibility.get("observations"))
+                if row.get("query_id")==ident and row.get("platform_id")==GROUNDED_PLATFORM),{})
+            early_label=observed_answer(original) if original else (
+                "Excluded from original sample" if original_status.get("target_resolution")=="UNSAMPLED"
+                else "No usable original answer")
+            return [question["text"],cohort_outcome(exa_row) if exa_row else "Not measured",early_label,later_label]
+        if queries:
+            _add_table(doc,["Discovery question","Exa web search","OpenAI original","OpenAI follow-up"],
+                       [row_for(q) for q in queries if text(q.get("id")) and text(q.get("text"))])
+        if reason:=_complete_sentences(text(expanded_answers.get("reason"))):
+            _detail(doc,"Follow-up limitation",reason)
+    else:
+        if queries:
+            _add_table(doc, ["Discovery question", "OpenAI web-enabled API", "Exa web search"], [
+                [query["text"], *[
+                    next((f"Appeared at #{row['target_position']}" if row.get("target_position") else
+                          "Appeared without rank" if row.get("target_appeared") is True else
+                          "Not present in this response" if row.get("target_appeared") is False else "Identity unresolved"
+                          for row in [*observations,*depth_observations] if row["query_id"]==query["id"] and row["platform_id"]==platform),
+                         next(("Request failed" if row.get("target_resolution")=="FAILED" else "Not sampled"
+                               for row in rows(visibility.get("observations")) if row.get("query_id")==query["id"]
+                               and row.get("platform_id")==platform and row.get("status")=="UNAVAILABLE"), "Not measured"))
+                    for platform in (GROUNDED_PLATFORM,SEARCH_PLATFORM)]]
+                for query in queries if text(query.get("id")) and text(query.get("text"))
+            ])
+    for obs in [*grounded,*followup_answers]:
         for proof in rows(obs.get("identity_evidence")):
             if url := public_url(proof.get("url")):
                 _link_detail(doc, "Independent business identity evidence", [
                     (_shown(proof.get("observed_name")) + " · " + _shown(proof.get("observed_address")), url)])
-    if depth_questions:
+    if depth_questions and not final:
         doc.add_paragraph("The expanded search recorded Exa results for: " + "; ".join(row["text"] for row in depth_questions)
                           + " These additional rows have no corresponding AI recommendation measurement.")
     if reason:=text(expanded.get("reason")):
@@ -529,6 +607,28 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         if not evaluation_rows:
             doc.add_paragraph("No new edit produced an eligible matched comparison. Existing results are preserved.")
         doc.add_paragraph("A promising controlled result supports a decision to review wording; it does not promise a public ranking gain.")
+
+    if final:
+        doc.add_heading("Separate competitive comparison",1)
+        if competitive:
+            _detail(doc,"Question",competitive["query_text"])
+            _detail(doc,"Edited page",competitive["target_url"])
+            doc.add_paragraph("The exact same page edit was tested again with independently captured comparable pages. "
+                              "Each matched pair used the same fixed context in both versions. These results do not replace "
+                              "the separate single-page fact check or measure live rankings.")
+            _add_table(doc,["Measure","Original wording","Proposed wording"],
+                       [[label,*[show_metric(competitive["arms"][arm][key],percent) for arm in ("original","treatment")]]
+                        for label,key,percent in evaluation_labels(competitive)])
+            for pair in competitive["paired_deltas"]:
+                fact=pair.get("required_fact_coverage")
+                rank=pair.get("target_position")
+                _detail(doc,f"Pair {pair['pair_index']}",
+                        (f"change in preselected facts recovered: {fact:+.0%}" if fact is not None else "fact coverage not scored")
+                        + (f"; shortlist position changed by {rank:+g}" if rank is not None else "; shortlist position not comparable"))
+            doc.add_paragraph("There were two matched pairs. Differences are descriptive and do not establish a public effect.")
+        else:
+            reason = text(competitive_scope.get("reason"))
+            _detail(doc,"Outcome","No validated competitive comparison is available. "+(_complete_sentences(reason) or "The earlier experiments remain separate."))
 
     doc.add_heading("Implementation checklist", 1)
     doc.add_paragraph("Before edits: confirm page ownership, save current wording and resolve any owner questions.")
@@ -689,6 +789,29 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             for limit in row.get("limitations") or []:
                 if text(limit):
                     doc.add_paragraph(limit,style="List Bullet")
+
+    if final:
+        doc.add_heading("Follow-up OpenAI answers for the originally excluded questions",2)
+        for row in followup_answers:
+            _detail(doc,"Question",query_by_id[row["query_id"]]["text"])
+            _detail(doc,"Model / capture / result",row["model"]+" · "+row["measured_at"]+" · "+cohort_outcome(row))
+            _detail(doc,"Evidence / response record",row["source_id"]+" · "+row["provider_response_id"])
+            for entry in rows(row.get("recommendation_entries")):
+                _detail(doc,f"Answer position {entry['position']}",entry["name"]+" · "+_joined(entry.get("citation_urls")))
+            if row.get("cited_urls"):
+                _detail(doc,"Answer citations",_joined(row["cited_urls"]))
+        if competitive:
+            doc.add_heading("Separate competitive matched-test provenance",2)
+            _detail(doc,"Plan / evaluation",competitive["plan_sha256"]+" · "+competitive["evaluation_record_id"])
+            for row in competitive["references"]:
+                _detail(doc,"Verified comparison source",row["url"]+" · "+row["captured_at"]+" · "+row["content_sha256"])
+                _detail(doc,"Verified intent passage",row["verified_intent_passage"])
+                _detail(doc,"Linked provider evidence",_joined(row["provider_evidence_ids"]))
+            for row in competitive["samples"]:
+                _detail(doc,f"Pair {row['pair_index']} · {row['condition']}",row["provider_response_id"]+" · "+row["captured_at"])
+            for note in competitive.get("limitations") or []:
+                if text(note):
+                    doc.add_paragraph(note,style="List Bullet")
 
     doc.add_heading("Same-query competitors and website sources",2)
     if not groups:

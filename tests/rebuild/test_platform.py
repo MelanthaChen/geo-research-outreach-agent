@@ -1818,7 +1818,8 @@ def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_e
     assert worker.next_controlled_report_version(V4, 'COMPLETED')==V5
     assert worker.next_controlled_report_version(V4, 'DRAFT_INCOMPLETE') is None
     from outreach_agent.report_quality import EXPERIMENT_SOURCE_VERSION as V6
-    assert worker.next_controlled_report_version(V5, 'COMPLETED') == V6
+    from outreach_agent.report_quality import EXPERIMENT_FINAL_VERSION as V8
+    assert worker.next_controlled_report_version(V5, 'COMPLETED') == V8
     with db.transaction() as c:
         saved_v4=dict(c.execute(select(reports).where(reports.c.id==latest['report_id'])).mappings().one())
         c.execute(report_reviews.insert().values(id='v4-old-approval',report_id=saved_v4['id'],document_sha256=saved_v4['sha256'],
@@ -2020,7 +2021,7 @@ def test_experiment_locked_layout_preview_is_admin_read_only_and_not_a_review_co
 def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candidate():
     from copy import deepcopy
     from outreach_v2.worker import source_only_parent_eligible,source_locked_parent_eligible,next_controlled_report_version
-    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION
+    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION
     result,_=_depth_case({'invitation_id':'inv-test','submission_id':'submission-test'})
     evidence=result['report_evidence']
     old=next(row for row in evidence['visibility']['observations'] if row['platform_id']=='exa')
@@ -2033,16 +2034,108 @@ def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candid
     assert not source_only_parent_eligible(result)
     depth.update(new_candidate_ids=[],evaluations=[])
     assert source_only_parent_eligible(result)
-    assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'COMPLETED')==EXPERIMENT_SOURCE_VERSION
+    assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'COMPLETED')==EXPERIMENT_FINAL_VERSION
     assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'DRAFT_INCOMPLETE') is None
     assert not source_locked_parent_eligible(result)
     depth.update(status="PARTIAL",editorial={"diagnostics":[{"code":"NUMBERS_OR_POLICIES_REQUIRE_VERBATIM_SOURCE"}]})
     assert source_locked_parent_eligible(result)
-    assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'COMPLETED')==EXPERIMENT_LOCKED_VERSION
+    assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'COMPLETED')==EXPERIMENT_FINAL_VERSION
     assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'DRAFT_INCOMPLETE') is None
-    assert next_controlled_report_version(EXPERIMENT_LOCKED_VERSION,'COMPLETED') is None
+    assert next_controlled_report_version(EXPERIMENT_LOCKED_VERSION,'COMPLETED')==EXPERIMENT_FINAL_VERSION
+    assert next_controlled_report_version(EXPERIMENT_FINAL_VERSION,'COMPLETED') is None
     new['measured_at']=None
     assert not source_only_parent_eligible(result)
+
+
+def test_experiment_final_separates_exa_and_openai_intent_cohorts(tmp_path):
+    from copy import deepcopy
+    from docx import Document
+    from outreach_agent.business_reporting import generate_business_report
+    from outreach_agent.report_quality import EXPERIMENT_FINAL_VERSION,GROUNDED_PLATFORM,assess_report
+    result=_experiment_envelope({'invitation_id':'inv-test','submission_id':'submission-test'},version=EXPERIMENT_FINAL_VERSION)
+    evidence=result["report_evidence"]
+    original=evidence["visibility"]["observations"]
+    site=evidence["identity"]["website"]
+    def add_target(row):
+        row["results"].append({"rank":2,"title":"Official site","url":site,
+                               "source_id":row["source_id"]+":site","is_target":True})
+        row.update(target_appeared=True,target_position=2)
+    for row in original:
+        if row["platform_id"]=="exa":
+            add_target(row)
+    exa=next(row for row in original if row["platform_id"]=="exa")
+    ai=next(row for row in original if row["platform_id"]==GROUNDED_PLATFORM and row["query_id"]=="q2")
+    extra_queries,exa_rows,ai_rows=[],[],[]
+    for index in (4,5):
+        qid=f"q{index}"
+        q={"id":qid,"text":f"Which studios offer an evening workshop option {index}?",
+           "category":"workshop","intent":f"follow-up {index}","evidence_ids":["home"]}
+        evidence["queries"].append(q)
+        extra_queries.append(q)
+        new_exa=deepcopy(exa)
+        new_exa.update(query_id=qid,source_id=f"exa-extra:{qid}",results=[],target_appeared=False,target_position=None)
+        if index==4:
+            add_target(new_exa)
+        exa_rows.append(new_exa)
+        original.append({"platform_id":GROUNDED_PLATFORM,"query_id":qid,"status":"UNAVAILABLE","target_resolution":"UNSAMPLED"})
+        new_ai=deepcopy(ai)
+        new_ai.update(query_id=qid,source_id=f"ai-extra:{qid}",provider_response_id=f"id-for-{qid}")
+        ai_rows.append(new_ai)
+    evidence["deep_study"]={"new_candidate_ids":[],"evaluations":[],"expanded_discovery":{
+        "status":"COMPLETE","protocol":"bounded-geo-depth/v1","platform_id":"exa","queries":extra_queries,"observations":exa_rows}}
+    evidence["final_study"]={"expanded_grounded":{"status":"COMPLETE","platform_id":GROUNDED_PLATFORM,
+        "queries":extra_queries,"observations":ai_rows},
+        "competitive_evaluation":{"status":"NOT_RUN","reason":"No separately validated competing page was used."}}
+    assert not assess_report(result),assess_report(result)
+    file=tmp_path/'final.docx'
+    generate_business_report(result,file,Path('templates/company_geo_analysis_report_template.docx'))
+    doc=Document(file)
+    table_rows=[[cell.text for cell in row.cells] for table in doc.tables for row in table.rows]
+    assert ["Original frozen intents","3/3"] in table_rows
+    assert ["Expanded intents","1/2"] in table_rows
+    assert ["Combined across both distinct cohorts","4/5"] in table_rows
+    assert sum("Excluded from original sample" in row for row in table_rows)==2
+    body="\n".join(p.text for p in doc.paragraphs)
+    assert "ADMINISTRATOR LAYOUT PREVIEW" not in body
+    assert "OpenAI API · follow-up on originally excluded intents: 2 captured." in body
+    assert "No validated competitive comparison is available" in body
+    ai_rows[0]["provider_response_id"]=ai["provider_response_id"]
+    assert any("expanded answer cohort" in item for item in assess_report(result))
+
+
+def test_experiment_final_cap_is_only_passed_on_initial_exact_case_start(monkeypatch):
+    from outreach_v2 import worker
+    from outreach_v2.migrate import dump
+    from outreach_agent.report_quality import EXPERIMENT_FINAL_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_VERSION,EXPERIMENT_DEPTH_VERSION
+    assert worker.validated_case_ceiling(EXPERIMENT_FINAL_VERSION,'3')=='3.00'
+    assert worker.validated_case_ceiling(EXPERIMENT_FINAL_VERSION,None) is None
+    for bad in ('-1','5.01','NaN','1e0','0',3):
+        with pytest.raises(ValueError):
+            worker.validated_case_ceiling(EXPERIMENT_FINAL_VERSION,bad)
+    with pytest.raises(ValueError):
+        worker.validated_case_ceiling(EXPERIMENT_LOCKED_VERSION,'3.00')
+    assert worker.next_controlled_report_version(EXPERIMENT_VERSION,'COMPLETED')==EXPERIMENT_DEPTH_VERSION
+    monkeypatch.setattr(worker,'_require_research_binding',lambda *_: None)
+    receipt=[]
+    class Engine:
+        state=None
+        def reconcile(self,key):
+            return self.state
+        def start_versioned(self,key,payload):
+            receipt.append((key,payload))
+            self.state={'job_id':key,'status':'COMPLETED'}
+            return self.state
+    engine=Engine()
+    worker._exact_versioned_execution(None,{},{"id":"invite-test","candidate_id":"profile","website":"https://example.org"},
+        {"result":dump({"report_version":EXPERIMENT_LOCKED_VERSION}),"submission_id":"response"},engine,EXPERIMENT_FINAL_VERSION,
+        case_budget_ceiling_usd='3.00')
+    assert receipt==[("outreach-v2:invite-test:"+EXPERIMENT_FINAL_VERSION,
+        {"invitation_id":"invite-test","profile_id":"profile","website":"https://example.org","submission_id":"response",
+         "report_version":EXPERIMENT_FINAL_VERSION,"source_report_version":EXPERIMENT_LOCKED_VERSION,"case_budget_ceiling_usd":"3.00"})]
+    worker._exact_versioned_execution(None,{},{"id":"invite-test","candidate_id":"profile","website":"https://example.org"},
+        {"result":dump({"report_version":EXPERIMENT_LOCKED_VERSION}),"submission_id":"response"},engine,EXPERIMENT_FINAL_VERSION,
+        case_budget_ceiling_usd='3.00')
+    assert len(receipt)==1
 
 
 def test_experiment_v3_neutral_docx_and_exact_quote_requirement(tmp_path):

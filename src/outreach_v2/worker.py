@@ -15,7 +15,7 @@ from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,Outcom
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
 from outreach_agent.report_quality import (
-    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
+    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
     RENDERER as BUSINESS_RENDERER, assess_report, controlled_evidence, report_evidence, same_business_site,
 )
 
@@ -26,7 +26,8 @@ EXPERIMENT_FOLLOWUP_PARENTS = {EXPERIMENT_V2:EXPERIMENT_V1,EXPERIMENT_VERSION:EX
                                EXPERIMENT_REFINEMENT_VERSION:EXPERIMENT_VERSION,
                                EXPERIMENT_DEPTH_VERSION:EXPERIMENT_REFINEMENT_VERSION,
                                EXPERIMENT_SOURCE_VERSION:EXPERIMENT_DEPTH_VERSION,
-                               EXPERIMENT_LOCKED_VERSION:EXPERIMENT_SOURCE_VERSION}
+                               EXPERIMENT_LOCKED_VERSION:EXPERIMENT_SOURCE_VERSION,
+                               EXPERIMENT_FINAL_VERSION:EXPERIMENT_LOCKED_VERSION}
 BUSINESS_RESEARCH_VERSIONS = {BUSINESS_RESEARCH_STAGE:'business-v3',
     BUSINESS_EXPERIMENT_RESEARCH_STAGE:EXPERIMENT_V1,BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE:EXPERIMENT_V2,
     BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE:BUSINESS_REPORT_VERSION}
@@ -550,12 +551,22 @@ def _exact_engine_state(state,key):
         raise ConfigurationBlocked('Engine returned an unknown versioned job state')
 
 
+FINAL_STUDY_PARENTS=(EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION)
+
+
 def next_controlled_report_version(prior_version, prior_status):
-    if prior_version==EXPERIMENT_LOCKED_VERSION:
+    if prior_version==EXPERIMENT_FINAL_VERSION:
         return None
+    if prior_status=='COMPLETED':
+        if prior_version in FINAL_STUDY_PARENTS:
+            return EXPERIMENT_FINAL_VERSION
+        if prior_version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION):
+            return EXPERIMENT_DEPTH_VERSION
     for followup,parent in EXPERIMENT_FOLLOWUP_PARENTS.items():
         if prior_version==parent:
-            return followup if prior_status==('COMPLETED' if followup in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION) else 'DRAFT_INCOMPLETE') else None
+            if followup in (EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION):
+                return None
+            return followup if prior_status=='DRAFT_INCOMPLETE' else None
     return EXPERIMENT_V1 if prior_version=='business-v3' else 'business-v3'
 
 
@@ -582,11 +593,39 @@ def source_locked_parent_eligible(result):
         for item in rows((study.get("editorial") or {}).get("diagnostics")))
 
 
+def final_parent_eligible(result):
+    from outreach_agent.report_quality import depth_discovery
+    evidence=report_evidence(result) or {}
+    site=(evidence.get("identity") or {}).get("website")
+    queries,observations=depth_discovery(evidence,site)
+    return (bool(queries) and len(queries)==len(observations)
+            and (evidence.get("deep_study") or {}).get("expanded_discovery",{}).get("status")=="COMPLETE"
+            and not (evidence.get("provider_budget") or {}).get("unresolved_provider_usage"))
+
+
+def validated_case_ceiling(version, offered):
+    """A ceiling is an explicit string on the single final version, never a site or account setting."""
+    if offered is None:
+        return None
+    from decimal import Decimal
+    import re
+    if (version!=EXPERIMENT_FINAL_VERSION or not isinstance(offered,str)
+            or not re.fullmatch(r'[0-5](?:\.\d{1,2})?',offered)
+            or not Decimal('0') < Decimal(offered) <= Decimal('5')):
+        raise ValueError('Enter an explicit case budget in USD, up to 5.00, for the final research version only')
+    return f"{Decimal(offered):.2f}"
+
+
 def _require_experiment_followup_parent(c, report, previous, inv, job, version):
     # Version 5 expands an intact, ready but not approved v4 review copy.
     # Earlier recovery versions are still limited to incomplete drafts.
-    _business_result_binding(previous,inv,job,expected_version=EXPERIMENT_FOLLOWUP_PARENTS[version])
-    ready_parent=version in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION)
+    prior_version=previous.get("report_version")
+    expected_parent=EXPERIMENT_FOLLOWUP_PARENTS[version]
+    if ((version==EXPERIMENT_DEPTH_VERSION and prior_version==EXPERIMENT_VERSION)
+            or (version==EXPERIMENT_FINAL_VERSION and prior_version in FINAL_STUDY_PARENTS)):
+        expected_parent=prior_version
+    _business_result_binding(previous,inv,job,expected_version=expected_parent)
+    ready_parent=version in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION)
     expected_status='COMPLETED' if ready_parent else 'DRAFT_INCOMPLETE'
     parent_issues=assess_report(previous,expected_website=inv['website'],expected_business=inv['company_name'],
                                 require_grounded=True)
@@ -597,13 +636,15 @@ def _require_experiment_followup_parent(c, report, previous, inv, job, version):
             or bool(parent_issues)==ready_parent):
         raise ConfigurationBlocked('The follow-up requires the intact exact preceding '
                                    + ('ready-for-review report' if ready_parent else 'incomplete draft'))
-    if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION,EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION) and controlled_evidence(
+    if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION,EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION) and controlled_evidence(
             report_evidence(previous),inv['website']) is None:
         raise ConfigurationBlocked('The research follow-up requires a valid saved paired intervention')
     if version==EXPERIMENT_SOURCE_VERSION and not source_only_parent_eligible(previous):
         raise ConfigurationBlocked('Source-only follow-up requires completed expanded search and no new eligible or tested edit')
     if version==EXPERIMENT_LOCKED_VERSION and not source_locked_parent_eligible(previous):
         raise ConfigurationBlocked('Source-locked follow-up requires the exact untested policy-copy rejection')
+    if version==EXPERIMENT_FINAL_VERSION and not final_parent_eligible(previous):
+        raise ConfigurationBlocked('The final study requires the saved complete expanded search')
     approval=c.scalar(select(report_reviews.c.id).where(report_reviews.c.report_id==report['id'],
                       report_reviews.c.decision=='APPROVED').limit(1))
     delivery=c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==report['id']).limit(1))
@@ -611,7 +652,9 @@ def _require_experiment_followup_parent(c, report, previous, inv, job, version):
         raise ConfigurationBlocked('A previously approved or sent report cannot start the experiment follow-up')
 
 
-def _exact_versioned_execution(db, job, inv, current, engine, version):
+def _exact_versioned_execution(db, job, inv, current, engine, version, *, case_budget_ceiling_usd=None):
+    source=parse(current["result"]).get("report_version")
+    identify_source=version==EXPERIMENT_FINAL_VERSION or (version==EXPERIMENT_DEPTH_VERSION and source==EXPERIMENT_VERSION)
     key = 'outreach-v2:' + inv['id'] + ':' + version
     state = engine.reconcile(key)
     existing_checkpoint = state is not None
@@ -619,7 +662,9 @@ def _exact_versioned_execution(db, job, inv, current, engine, version):
         _require_research_binding(db,job)
         state = engine.start_versioned(key, {
             'report_version':version,'invitation_id':inv['id'],
-            'submission_id':current['submission_id'],'profile_id':inv['candidate_id'],'website':inv['website']})
+            'submission_id':current['submission_id'],'profile_id':inv['candidate_id'],'website':inv['website'],
+            **({'source_report_version':source} if identify_source else {}),
+            **({'case_budget_ceiling_usd':case_budget_ceiling_usd} if case_budget_ceiling_usd is not None else {})})
     _exact_engine_state(state,key)
     # An explicit administrator action may resume a previously blocked v3
     # checkpoint after its configuration is repaired. Engine's persisted
@@ -634,7 +679,7 @@ def _exact_versioned_execution(db, job, inv, current, engine, version):
     return state
 
 
-def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=None):
+def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=None, case_budget_ceiling_usd=None):
     """Run at most one advance of one already-authorized job for admin review only."""
     with db.transaction() as c:
         saved=c.execute(select(jobs.c.idempotency_key,jobs.c.result,jobs.c.status).where(jobs.c.id==job_id)).first()
@@ -647,22 +692,27 @@ def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=None
         if expected in EXPERIMENT_FOLLOWUP_PARENTS:
             raise ConfigurationBlocked('Explicitly confirm the exact experiment follow-up version')
         version=expected or prior_version
+    historical_explicit=(saved.status=='COMPLETED'
+        and (version,prior_version) in ((EXPERIMENT_SOURCE_VERSION,EXPERIMENT_DEPTH_VERSION),
+                                       (EXPERIMENT_LOCKED_VERSION,EXPERIMENT_SOURCE_VERSION)))
     if (version not in CONTROLLED_REPORT_VERSIONS
-            or (version!=prior_version and version!=expected)):
+            or (version!=prior_version and version!=expected and not historical_explicit)):
         raise ConfigurationBlocked('This action is not bound to the saved eligible checkpoint version')
+    case_budget_ceiling_usd=validated_case_ceiling(version,case_budget_ceiling_usd)
     job=claim(db,job_id=job_id,idempotency_key=key,stage='REPORT',
               force_report_regeneration=True,business_review_only=True)
     if not job:
         raise ConfigurationBlocked('This job is not eligible for review-only versioned research or is already being processed')
     try:
-        return business_report_step(db,job,engine_factory,review_only=True,version=version)
+        return business_report_step(db,job,engine_factory,review_only=True,version=version,
+                                    case_budget_ceiling_usd=case_budget_ceiling_usd)
     finally:
         with db.transaction() as c:
             c.execute(jobs.update().where(jobs.c.id==job_id,jobs.c.lease_token==job['lease_token']).values(
                 lease_until=None,lease_token=None))
 
 
-def business_report_step(db, job, engine_factory, *, review_only=False, version=BUSINESS_REPORT_VERSION, automatic=False):
+def business_report_step(db, job, engine_factory, *, review_only=False, version=BUSINESS_REPORT_VERSION, automatic=False, case_budget_ceiling_usd=None):
     """Read-adopt an existing result, or explicitly start/advance its exact review-only version."""
     inv, candidate, current = _require_research_binding(db, job)
     if version not in BUSINESS_REPORT_VERSIONS:
@@ -693,7 +743,8 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
                 _prior_report_replaceable(c,active,review_only=True,preserve_approved=True)
                 if version in EXPERIMENT_FOLLOWUP_PARENTS:
                     _require_experiment_followup_parent(c,active,existing_result,inv,current,version)
-            completed = _exact_versioned_execution(db,job,inv,current,engine_factory(),version)
+            completed = _exact_versioned_execution(db,job,inv,current,engine_factory(),version,
+                                                   case_budget_ceiling_usd=case_budget_ceiling_usd)
             if completed['status'] != 'COMPLETED':
                 return {'execution_status':completed['status'],'report_id':None,'review_only':True}
         else:
@@ -704,11 +755,15 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
         if not isinstance(result, dict):
             raise ConfigurationBlocked('The Engine did not return the completed business evidence')
         _business_result_binding(result, inv, current, expected_version=version)
-        if version in (EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION):
+        if version in (EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION):
             before,after=report_evidence(existing_result),report_evidence(result)
             if any(dump(before.get(field))!=dump(after.get(field)) for field in ("queries","visibility")):
                 raise ConfigurationBlocked('The deeper research must preserve the captured baseline separately')
-            if version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION):
+            if version==EXPERIMENT_FINAL_VERSION:
+                if any(dump(before.get(field))!=dump(after.get(field))
+                       for field in ("deep_study","recommendations","findings")):
+                    raise ConfigurationBlocked('The final study must preserve all preceding tested and untested work')
+            if version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION):
                 prior_depth=before.get("deep_study") or {}
                 depth=after.get("deep_study") or {}
                 if (dump(prior_depth.get("expanded_discovery"))!=dump(depth.get("expanded_discovery"))
@@ -716,7 +771,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
                                for row in prior_depth.get("evaluations") or [])):
                     raise ConfigurationBlocked('The source-only follow-up must preserve the captured follow-up search and tests')
 
-        if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION,EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION):
+        if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION,EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION):
             saved_control=controlled_evidence(report_evidence(existing_result),inv['website'])
             returned_control=controlled_evidence(report_evidence(result),inv['website'])
             if not saved_control or not returned_control or dump(saved_control)!=dump(returned_control):

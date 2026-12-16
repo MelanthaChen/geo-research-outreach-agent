@@ -840,8 +840,8 @@ def create_app(database=None):
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
         from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
-                             EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,next_controlled_report_version,
-                             report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible)
+                             EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,next_controlled_report_version,
+                             report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible,final_parent_eligible)
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -865,9 +865,10 @@ def create_app(database=None):
                 prior_version=next((version for version in CONTROLLED_REPORT_VERSIONS
                                     if (row['result_id'] or '').endswith(':'+version)),None)
                 next_version=next_controlled_report_version(prior_version,row['status'])
-                if next_version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION) and request.state.session.get('role')=='ADMIN':
+                if next_version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION) and request.state.session.get('role')=='ADMIN':
                     saved=c.scalar(select(jobs.c.result).where(jobs.c.id==row['id']))
-                    check=source_locked_parent_eligible if next_version==EXPERIMENT_LOCKED_VERSION else source_only_parent_eligible
+                    check={EXPERIMENT_SOURCE_VERSION:source_only_parent_eligible,
+                           EXPERIMENT_LOCKED_VERSION:source_locked_parent_eligible,EXPERIMENT_FINAL_VERSION:final_parent_eligible}[next_version]
                     if not check(parse(saved)):
                         next_version=None
 
@@ -914,11 +915,14 @@ def create_app(database=None):
     async def run_business_report(job_id:str,request:Request):
         auth.require_role(request.state.session,'ADMIN')
         body=await request.json()
-        from .worker import CONTROLLED_REPORT_VERSIONS
-        if (not isinstance(body,dict) or set(body)-{'confirm_research','report_version'}
+        from .worker import CONTROLLED_REPORT_VERSIONS,validated_case_ceiling
+        if (not isinstance(body,dict) or set(body)-{'confirm_research','report_version','case_budget_ceiling_usd'}
                 or body.get('confirm_research') is not True
                 or ('report_version' in body and body['report_version'] not in CONTROLLED_REPORT_VERSIONS)):
             raise ValueError('Explicit confirmation is required to run one versioned research report')
+        if 'case_budget_ceiling_usd' in body and body['case_budget_ceiling_usd'] is None:
+            raise ValueError('Omit the case budget when not explicitly granting a ceiling')
+        ceiling=validated_case_ceiling(body.get('report_version'),body.get('case_budget_ceiling_usd'))
         if not db.postgres:
             return JSONResponse({'error':'This action requires PostgreSQL durable worker locking'},503)
         from .worker import run_exact_business_report
@@ -927,7 +931,8 @@ def create_app(database=None):
             if not acquired:
                 return JSONResponse({'error':'Another worker is active. Check the same job before retrying.'},409)
             try:
-                result=await run_in_threadpool(run_exact_business_report,db,job_id,version=body.get('report_version'))
+                result=await run_in_threadpool(run_exact_business_report,db,job_id,version=body.get('report_version'),
+                                               case_budget_ceiling_usd=ceiling)
             except (ConfigurationBlocked,OutcomeUncertain) as exc:
                 return JSONResponse({'error':str(exc)},409)
         return result

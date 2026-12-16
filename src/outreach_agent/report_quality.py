@@ -22,8 +22,9 @@ EXPERIMENT_REFINEMENT_VERSION = "business-v3-experiment-v4"
 EXPERIMENT_DEPTH_VERSION = "business-v3-experiment-v5"
 EXPERIMENT_SOURCE_VERSION = "business-v3-experiment-v6"
 EXPERIMENT_LOCKED_VERSION = "business-v3-experiment-v7"
+EXPERIMENT_FINAL_VERSION = "business-v3-experiment-v8"
 EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION,
-                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION)
+                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -639,6 +640,68 @@ def depth_evaluation(evaluation, evidence, site):
     return evaluation
 
 
+def final_grounded_evidence(evidence, site):
+    """Admit only new responses for the exact previously excluded expanded intents."""
+    final=evidence.get("final_study")
+    grounded=final.get("expanded_grounded") if isinstance(final,dict) else None
+    if not isinstance(grounded,dict) or grounded.get("platform_id")!=GROUNDED_PLATFORM:
+        return (), ()
+    eligible,expanded_exa=depth_discovery(evidence,site)
+    by_id={row["id"]:row for row in eligible}
+    requested={}
+    for row in rows(grounded.get("queries")):
+        key=row.get("id")
+        match=by_id.get(key)
+        if match and all(row.get(field)==match.get(field) for field in ("text","intent")):
+            requested[key]=match
+    visibility=evidence.get("visibility") or {}
+    old=rows(visibility.get("observations"))
+    old_grounded=[row for row in old if row.get("platform_id")==GROUNDED_PLATFORM]
+    if any(row.get("status")=="MEASURED" and row.get("query_id") in requested for row in old_grounded):
+        return (), ()
+    known_responses={text(row.get("provider_response_id")) for row in old_grounded}
+    known_sources={text(row.get("source_id")) for row in old}
+    fresh=[]
+    for row in rows(grounded.get("observations")):
+        ident=text(row.get("source_id"))
+        response=text(row.get("provider_response_id"))
+        if (row.get("platform_id")!=GROUNDED_PLATFORM or row.get("query_id") not in requested
+                or not response or response in known_responses or not ident or ident in known_sources):
+            continue
+        fresh.append(row)
+        known_responses.add(response)
+        known_sources.add(ident)
+    combined={**visibility, "observations":[*expanded_exa,*fresh],
+              "platforms":[{"id":SEARCH_PLATFORM,"measurement_type":"search_result_placement","status":"MEASURED"},
+                           {"id":GROUNDED_PLATFORM,"measurement_type":"web_grounded_recommendation","status":"MEASURED"}]}
+    validated=supported_observations({**evidence,"visibility":combined},site,requested,experimental=True)
+    return list(requested.values()),[row for row in validated if row["platform_id"]==GROUNDED_PLATFORM]
+
+
+def final_competitive_evidence(evidence,site):
+    final=evidence.get("final_study")
+    cert=final.get("competitive_evaluation") if isinstance(final,dict) else None
+    if not isinstance(cert,dict) or cert.get("protocol")!=DEPTH_PROTOCOL or cert.get("mode")!="competitive_multidocument":
+        return None
+    prior=next((row for row in rows((evidence.get("deep_study") or {}).get("evaluations"))
+                if row.get("protocol")==SOURCE_PROTOCOL and row.get("recommendation_id")==cert.get("recommendation_id")
+                and row.get("plan_sha256")==cert.get("prior_plan_sha256")
+                and row.get("experiment_id")==cert.get("prior_experiment_id")),None)
+    if not prior or not depth_evaluation(prior,evidence,site) or not depth_evaluation(cert,evidence,site):
+        return None
+    if (any(cert.get(k)!=prior.get(k) for k in ("query_id","query_text","target_url","proposed_copy_sha256",
+                                               "original_sha256","treatment_sha256"))
+            or any(same_business_site(site,row.get("url")) for row in rows(cert.get("references")))):
+        return None
+    if cert.get("target_source")!=prior.get("target_source") or any(
+            not text(row.get("verified_intent_passage")) or not isinstance(row.get("provider_evidence_ids"),list)
+            or not row["provider_evidence_ids"] or not all(text(ref) for ref in row["provider_evidence_ids"])
+            for row in cert["references"]):
+        return None
+    history={row["provider_response_id"] for row in prior["samples"]}
+    return None if any(row["provider_response_id"] in history for row in cert["samples"]) else cert
+
+
 def _semantically_validated(value):
     return isinstance(value,dict) and value.get("method")=="evidence_bound_llm" and value.get("status")=="VALIDATED"
 
@@ -664,7 +727,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION)
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -765,7 +828,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
     eligible_edit_ids=set()
-    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION) else ()
+    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION) else ()
     observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in [*observations,*additional]}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
@@ -774,7 +837,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION):
+        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):
@@ -804,7 +867,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         certificate=controlled_evidence(evidence,site)
         if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
             issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
-    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION):
+    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION):
         depth=evidence.get("deep_study")
         if not isinstance(depth,dict):
             issues.append("Document the additional research and disclose which proposed edits were not tested.")
@@ -815,6 +878,23 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
             if any(row.get("status")=="COMPLETE" and depth_evaluation(row,evidence,site) is None
                    for row in rows(depth.get("evaluations"))):
                 issues.append("An additional claimed test lacks valid responses or a verified exact-edit binding.")
+    if result.get("report_version")==EXPERIMENT_FINAL_VERSION:
+        final=evidence.get("final_study")
+        if not isinstance(final,dict):
+            issues.append("The final study must document expanded answer coverage and any competitive comparison separately.")
+        else:
+            grounded=final.get("expanded_grounded")
+            if not isinstance(grounded,dict):
+                issues.append("The final study must record attempted or excluded expanded answer coverage.")
+            elif grounded.get("status")=="COMPLETE":
+                requested,verified=final_grounded_evidence(evidence,site)
+                if not requested or len(verified)!=len(requested):
+                    issues.append("A complete expanded answer cohort must contain the exact verified provider responses.")
+            cert=final.get("competitive_evaluation")
+            if not isinstance(cert,dict):
+                issues.append("The final study must record whether the separate competitive comparison ran.")
+            elif cert.get("status")=="COMPLETE" and final_competitive_evidence(evidence,site) is None:
+                issues.append("A claimed completed competitive comparison lacks the matched source, samples or approved edit binding.")
     limitations = evidence.get("limitations")
     if not isinstance(limitations, list) or not any(text(item) for item in limitations):
         issues.append("Document the measurement limits, evidence gaps and interpretation cautions.")

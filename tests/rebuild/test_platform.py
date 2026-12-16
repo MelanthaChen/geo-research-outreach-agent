@@ -912,7 +912,8 @@ def test_worker_consent_intake_automatically_creates_job_without_research_execut
         sub=c.execute(select(submissions).where(submissions.c.reference==invitation['reference'])).mappings().one()
         job=c.execute(select(jobs).where(jobs.c.invitation_id==invitation['id'])).mappings().one()
         assert sub['status']=='AUTHORIZED'
-        assert job['stage']=='RESEARCH' and job['status']=='QUEUED'
+        from outreach_v2.consent import BUSINESS_EXPERIMENT_RESEARCH_STAGE
+        assert job['stage']==BUSINESS_EXPERIMENT_RESEARCH_STAGE and job['status']=='QUEUED'
         assert job['attempts']==0 and job['lease_token'] is None
         run=c.execute(select(worker_runs).where(worker_runs.c.id==result['worker_run_id'])).mappings().one()
         assert run['finished_at'] is not None
@@ -972,6 +973,10 @@ def _authorized_leased_job(db):
     assert process(db,row,verified_identity={'provider':'GOOGLE_FORMS_VERIFIED',
         'email':row['Business Email Address of the Authorized Company Representative'],
         'response_id':'forms-authorized-test','email_collection_type':'VERIFIED'})=='AUTHORIZED'
+    # This helper models a historical legacy job. New Forms intake is
+    # tested separately through the default experiment queue.
+    with db.transaction() as c:
+        c.execute(jobs.update().values(stage='RESEARCH'))
     return claim(db)
 
 def _completed_engine_result(job):
@@ -1431,11 +1436,75 @@ def _v3_envelope(job):
     return result
 
 
+def _experiment_envelope(job):
+    from hashlib import sha256
+    from outreach_agent.report_quality import EXPERIMENT_VERSION,GROUNDED_PLATFORM
+    result=_v3_envelope(job)
+    result.update(report_version=EXPERIMENT_VERSION,source_profile_version=job['invitation_id']+':'+EXPERIMENT_VERSION,
+                  record_id='research-result:a:'+job['invitation_id']+':'+EXPERIMENT_VERSION)
+    evidence=result['report_evidence']
+    answers=[item for item in evidence['visibility']['observations'] if item['platform_id']==GROUNDED_PLATFORM]
+    for row in answers:
+        row['target_resolution']='VERIFIED_PRESENT'
+    # One provider-ranked target cites a tourism directory rather than the
+    # business website; the archived page independently verifies its identity.
+    row=answers[0]
+    citation_url='https://directory.example/geoairesume'
+    row['citation_evidence'][0]['url']=citation_url
+    row['cited_urls']=[citation_url]
+    row['recommendation_entries'][0].update(citation_urls=[citation_url],identity_resolution={
+        'basis':'CORROBORATED_THIRD_PARTY_ENTITY','evidence_ids':['public-directory-identity']})
+    row['source_observation_id']=row['source_id']
+    row['web_tool_calls']=2
+    row['identity_evidence']=[{'id':'public-directory-identity','url':citation_url,'observed_name':'GeoAIResume',
+        'official_website':evidence['identity']['website'],'observed_address':'18 Cambridge Avenue',
+        'observed_locality':'Cambridge','citation_id':row['citation_evidence'][0]['id'],
+        'verification':'INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK','name_evidence':'GeoAIResume',
+        'captured_at':'2026-12-16T13:00:00+00:00','content_sha256':'e'*64,
+        'source_observation_id':row['source_observation_id']}]
+    edit=evidence['recommendations'][0]
+    evidence['controlled_intervention']={
+        'status':'COMPLETE','protocol':'outreach-controlled-intervention/v1','environment':'controlled_fixed_document_context',
+        'recommendation_id':edit['id'],'proposed_copy_sha256':sha256(edit['proposed_copy'].encode()).hexdigest(),
+        'query_id':'q1','query_text':evidence['queries'][0]['text'],'experiment_id':42,
+        'plan_sha256':'f'*64,'model':'gpt-6-luna','settings':{'temperature':'provider default','web_search':False},
+        'target_url':edit['page_url'],'original_sha256':'a'*64,'treatment_sha256':'1'*64,
+        'references':[{'evidence_id':'competitor-page','url':'https://career.example/workshops',
+                       'content_sha256':'a'*64,'captured_at':'2026-12-16T11:00:00+00:00'}],
+        'samples':[{'condition':condition,'pair_index':pair,'provider_response_id':f'exp-{condition}-{pair}',
+                    'answer':'Synthetic fixture answer [1].' if condition=='treatment' else 'Synthetic fixture answer.',
+                    'captured_at':'2026-12-16T14:00:00+00:00',
+                    'citation_count':1 if condition=='treatment' else 0,
+                    'pawc':0.6 if condition=='treatment' else 0.1,'visibility_score':0.6 if condition=='treatment' else 0.1}
+                   for pair in (1,2) for condition in ('original','treatment')],
+        'paired_deltas':[{'pair_index':pair,'citation_count':1,'pawc':0.5,'visibility_score':0.5} for pair in (1,2)],
+        'limitations':['Controlled environment only.'],
+    }
+    return result
+
+
+def test_experiment_gate_rejects_replayed_pair_and_uncorroborated_same_name():
+    from outreach_agent.report_quality import GROUNDED_PLATFORM,assess_report,controlled_evidence,supported_observations
+    result=_experiment_envelope({'invitation_id':'inv-test','submission_id':'submission-test'})
+    assert not assess_report(result)
+    evidence=result['report_evidence']
+    assert controlled_evidence(evidence,evidence['identity']['website']) is not None
+    experiment=evidence['controlled_intervention']
+    experiment['samples'][-1]['provider_response_id']=experiment['samples'][0]['provider_response_id']
+    assert any('paired controlled experiment' in issue for issue in assess_report(result))
+    row=next(row for row in evidence['visibility']['observations'] if row['platform_id']==GROUNDED_PLATFORM)
+    row['identity_evidence'][0]['official_website']='https://unrelated.example'
+    observations=supported_observations(evidence,evidence['identity']['website'],{'q1'},experimental=True)
+    assert all(row['platform_id']!=GROUNDED_PLATFORM for row in observations)
+    assert any('resolved target identity' in issue for issue in assess_report(result))
+
+
 def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine_call(db,monkeypatch):
     from datetime import timedelta
     from docx import Document
     from outreach_v2 import worker
     from outreach_v2.integrations import SheetRead
+    from outreach_agent.report_quality import EXPERIMENT_VERSION
 
     candidate(db)
     candidate(db,'history',email='editor@historical.org',website='https://historical.org',name='Historical')
@@ -1470,14 +1539,14 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
         def reconcile(self,key):
             calls.append(('reconcile',key));return None
         def start_business(self,key,payload):
-            assert key=='outreach-v2:'+payload['invitation_id']+':business-v3'
+            assert key=='outreach-v2:'+payload['invitation_id']+':'+EXPERIMENT_VERSION
             assert payload['consent']['research_authorization']=='YES'
-            assert payload['report_version']=='business-v3' and payload['profile_id']=='a'
+            assert payload['report_version']==EXPERIMENT_VERSION and payload['profile_id']=='a'
             self.payload=payload;calls.append(('submit',key))
             return {'job_id':key,'status':'QUEUED'}
         def advance(self,key):
             calls.append(('advance',key))
-            result=_v3_envelope({'invitation_id':self.payload['invitation_id'],
+            result=_experiment_envelope({'invitation_id':self.payload['invitation_id'],
                                  'submission_id':self.payload['consent']['submission_id']})
             return {'job_id':key,'status':'COMPLETED','property_id':'property-existing',
                     'audit_id':'audit-v3','result':result}
@@ -1489,14 +1558,14 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
     assert count(db,submissions)==2 and count(db,reports)==0
     with db.transaction(serialized=True) as c:
         saved=c.execute(select(jobs).where(jobs.c.stage==worker.BUSINESS_REPORT_STAGE)).mappings().one()
-        assert saved['result_id'].endswith(':business-v3') and saved['engine_job_id']==calls[0][1]
+        assert saved['result_id'].endswith(':'+EXPERIMENT_VERSION) and saved['engine_job_id']==calls[0][1]
         untouched=c.execute(select(submissions).where(submissions.c.id==history_before['id'])).mappings().one()
         assert dict(untouched)==history_before
         c.execute(jobs.update().where(jobs.c.id==saved['id']).values(next_attempt_at=None))
     monkeypatch.delenv('OUTREACH_REPORT_TEMPLATE')
     ready=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,
         engine_factory=lambda:pytest.fail('Report retry must use saved research only'),mail_factory=no_mail)
-    assert ready['business_report']['quality_status']=='READY_FOR_ADMIN_REVIEW'
+    assert ready.get('business_report',{}).get('quality_status')=='READY_FOR_ADMIN_REVIEW',ready
     assert count(db,deliveries)==0 and count(db,reports)==1 and count(db,jobs)==2
     with db.transaction() as c:
         report=c.execute(select(reports)).mappings().one()
@@ -1505,6 +1574,31 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
         paragraphs='\n'.join(p.text for p in doc.paragraphs)
         assert 'Provider requests and estimated usage' in paragraphs and 'USD 0.0210' in paragraphs
         assert 'public website evidence' in paragraphs and 'Business facts grounded' in paragraphs
+        assert 'Controlled intervention evaluation' in paragraphs and 'no public-site improvement measured' in paragraphs
+        assert 'Untested optimization hypothesis' in paragraphs and 'independently corroborated' in paragraphs
+        report_id,digest=report['id'],report['sha256']
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    admin_email='admin@example.org'
+    password='local-test-password-strong'
+    monkeypatch.setenv('OUTREACH_ADMIN_EMAIL',admin_email)
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash(password))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    client=TestClient(create_app(db))
+    login=client.post('/api/auth/login',json={'email':admin_email,'password':password})
+    headers={'X-CSRF-Token':login.json()['csrf']}
+    resource='/api/reports/'+report_id
+    grant={'document_sha256':digest,'confirm_delivery_authorization':True}
+    assert client.post(resource+'/delivery-authorization',json=grant,headers=headers).status_code==403
+    assert client.post(resource+'/review',json={'decision':'APPROVED','document_sha256':digest},headers=headers).status_code==200
+    assert client.get('/api/research?q=geoairesume').json()['rows'][0]['delivery_status']=='AUTHORIZATION_REQUIRED'
+    assert client.post(resource+'/delivery-authorization',json={**grant,'confirm_delivery_authorization':False},headers=headers).status_code==422
+    authorized=client.post(resource+'/delivery-authorization',json=grant,headers=headers)
+    assert authorized.status_code==200 and authorized.json()['status']=='AUTHORIZED_NOT_SCHEDULED'
+    assert client.post(resource+'/delivery-authorization',json=grant,headers=headers).json()==authorized.json()
+    assert client.get('/api/research?q=geoairesume').json()['rows'][0]['delivery_status']=='AUTHORIZED_NOT_SCHEDULED'
+    assert count(db,deliveries)==0
     idle=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,engine_factory=Engine,mail_factory=no_mail)
     assert idle['processed_stages']==0 and len(calls)==3
 
@@ -1539,7 +1633,7 @@ def test_v3_controlled_run_archives_v2_admin_review_without_automatic_claim(db):
     outcome=worker.run_exact_business_report(db,original['id'],V3)
     assert [action for action,_ in calls]==['reconcile','advance']
     repeat=worker.run_exact_business_report(db,original['id'],
-        lambda:pytest.fail('An already saved report requires no Engine request'))
+        lambda:pytest.fail('An already saved report requires no Engine request'),version='business-v3')
     assert repeat==outcome
     assert outcome['report_id']!=old['id'] and outcome['quality_status']=='READY_FOR_ADMIN_REVIEW'
     with db.transaction() as c:
@@ -1547,6 +1641,47 @@ def test_v3_controlled_run_archives_v2_admin_review_without_automatic_claim(db):
         assert preserved['document']==old['document'] and preserved['sha256']==old['sha256'] and not preserved['is_active']
         assert c.scalar(select(jobs.c.stage))==worker.BUSINESS_REVIEW_STAGE
     assert count(db,deliveries)==0 and count(db,submissions)==1
+
+
+def test_experiment_upgrade_reuses_v3_checkpoint_but_protects_approved_report(db):
+    from outreach_agent.report_quality import EXPERIMENT_VERSION
+    from outreach_v2 import worker
+    original=_authorized_leased_job(db)
+    class Legacy:
+        def reconcile(self,key):return _completed_engine_result(original)
+    research_step(db,original,Legacy)
+    previous=_v3_envelope(original)
+    class Previous:
+        def reconcile(self,key):return {'job_id':key,'status':'COMPLETED','result':previous}
+    info=worker.business_report_step(db,original,Previous,review_only=True,version='business-v3')
+    old_id=info['report_id']
+    with db.transaction() as c:
+        old=dict(c.execute(select(reports).where(reports.c.id==old_id)).mappings().one())
+        c.execute(jobs.update().values(lease_token=None,lease_until=None))
+        c.execute(report_reviews.insert().values(id='prior-review',report_id=old_id,document_sha256=old['sha256'],
+            decision='APPROVED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T15:00:00+00:00'))
+    with pytest.raises(ConfigurationBlocked,match='approved report'):
+        worker.run_exact_business_report(db,original['id'],lambda:pytest.fail('No spend before supersession gate'))
+    with db.transaction() as c:
+        c.execute(report_reviews.insert().values(id='requires-changes',report_id=old_id,document_sha256=old['sha256'],
+            decision='CHANGES_REQUESTED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T16:00:00+00:00'))
+    calls=[]
+    class Experimental:
+        def reconcile(self,key):
+            assert key=='outreach-v2:'+original['invitation_id']+':'+EXPERIMENT_VERSION
+            calls.append('reconcile')
+            return {'job_id':key,'status':'BLOCKED_CONFIGURATION'}
+        def start_versioned(self,*_):pytest.fail('A known Engine checkpoint never starts a second job')
+        def advance(self,key):
+            calls.append('advance')
+            return {'job_id':key,'status':'COMPLETED','result':_experiment_envelope(original)}
+    outcome=worker.run_exact_business_report(db,original['id'],Experimental)
+    assert calls==['reconcile','advance'] and outcome['quality_status']=='READY_FOR_ADMIN_REVIEW'
+    with db.transaction() as c:
+        archived=c.execute(select(reports).where(reports.c.id==old_id)).mappings().one()
+        assert archived['document']==old['document'] and not archived['is_active']
+        assert worker.report_admission(c,original['id'],outcome['report_id'])['admission_mode']=='controlled'
+    assert count(db,report_reviews)==2 and count(db,deliveries)==0
 
 
 def test_admin_invites_are_one_time_and_role_scoped(db,monkeypatch):

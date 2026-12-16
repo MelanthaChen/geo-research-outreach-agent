@@ -839,7 +839,7 @@ def create_app(database=None):
         return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
-        from .worker import BUSINESS_REPORT_VERSION,BUSINESS_REVIEW_STAGE
+        from .worker import BUSINESS_REPORT_VERSION,BUSINESS_REVIEW_STAGE,report_admission,matching_report_delivery_authority
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -855,7 +855,7 @@ def create_app(database=None):
                 query=query.where(func.lower(invitations.c.company_name).contains(term,autoescape=True))
             rows=[dict(r) for r in c.execute(query.order_by(jobs.c.created_at.desc()).limit(50).offset((max(page,1)-1)*50)).mappings()]
             for row in rows:
-                latest=c.execute(select(report_reviews.c.decision,report_reviews.c.reviewer_email,report_reviews.c.reviewed_at)
+                latest=c.execute(select(report_reviews.c.id,report_reviews.c.decision,report_reviews.c.reviewer_email,report_reviews.c.reviewed_at)
                     .where(report_reviews.c.report_id==row['report_id'],report_reviews.c.document_sha256==row['report_sha256'])
                     .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first() if row['report_id'] else None
                 row['review_status']=latest['decision'] if latest else ('PENDING_REVIEW' if row['report_id'] else None)
@@ -865,9 +865,10 @@ def create_app(database=None):
                     and row['stage'] in {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE}
                     and row['status'] in {'COMPLETED','BLOCKED_CONFIGURATION','RETRY_PENDING','DRAFT_INCOMPLETE'}
                     and row['consent_status']=='AUTHORIZED' and not row['fixture'] and not row['suppressed']
-                    and not row['result_id'].endswith(':'+BUSINESS_REPORT_VERSION))
-                for internal_field in ('consent_status','fixture','suppressed'):
-                    row.pop(internal_field,None)
+                    and row['review_status']!='APPROVED' and not row['result_id'].endswith(':'+BUSINESS_REPORT_VERSION))
+                if row['business_report_action_allowed']:
+                    row['next_business_report_version']=(BUSINESS_REPORT_VERSION if row['result_id'].endswith(':business-v3')
+                                                         else 'business-v3')
                 if row['stage']==BUSINESS_REVIEW_STAGE:
                     row['delivery_status']='NOT_SCHEDULED'
                 if row['report_id']:
@@ -880,12 +881,25 @@ def create_app(database=None):
                     row['report_download_allowed'] = not incomplete or request.state.session.get('role')=='ADMIN'
                     if not row['report_download_allowed']:
                         row['report_sha256'] = None
+                    if (not incomplete and row['review_status']=='APPROVED' and row['stage']==BUSINESS_REVIEW_STAGE
+                            and row['consent_status']=='AUTHORIZED' and not row['suppressed']
+                            and row['result_id'].endswith(':'+BUSINESS_REPORT_VERSION)
+                            and report_admission(c,row['id'],row['report_id']).get('admission_mode')=='ordinary'):
+                        exact={'id':row['report_id'],'sha256':row['report_sha256']}
+                        authorized=matching_report_delivery_authority(c,exact,row,{'recipient':row['recipient']},dict(latest))
+                        row['delivery_status']='AUTHORIZED_NOT_SCHEDULED' if authorized else 'AUTHORIZATION_REQUIRED'
+                        row['delivery_authority_available']=not authorized and request.state.session.get('role')=='ADMIN'
+                for internal_field in ('consent_status','fixture','suppressed'):
+                    row.pop(internal_field,None)
             return {'rows':rows}
     @app.post('/api/admin/research/{job_id}/business-report')
     async def run_business_report(job_id:str,request:Request):
         auth.require_role(request.state.session,'ADMIN')
         body=await request.json()
-        if not isinstance(body,dict) or set(body)!={'confirm_research'} or body['confirm_research'] is not True:
+        from .worker import BUSINESS_REPORT_VERSION
+        if (not isinstance(body,dict) or set(body)-{'confirm_research','report_version'}
+                or body.get('confirm_research') is not True
+                or ('report_version' in body and body['report_version'] not in ('business-v3',BUSINESS_REPORT_VERSION))):
             raise ValueError('Explicit confirmation is required to run one versioned research report')
         if not db.postgres:
             return JSONResponse({'error':'This action requires PostgreSQL durable worker locking'},503)
@@ -895,7 +909,7 @@ def create_app(database=None):
             if not acquired:
                 return JSONResponse({'error':'Another worker is active. Check the same job before retrying.'},409)
             try:
-                result=await run_in_threadpool(run_exact_business_report,db,job_id)
+                result=await run_in_threadpool(run_exact_business_report,db,job_id,version=body.get('report_version'))
             except (ConfigurationBlocked,OutcomeUncertain) as exc:
                 return JSONResponse({'error':str(exc)},409)
         return result
@@ -951,6 +965,54 @@ def create_app(database=None):
             c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='REPORT_'+decision,
                 detail=json.dumps({'sha256':actual,'reviewer':request.state.session['email'],'review_id':review_id}),created_at=now()))
         return {'report_id':ident,'document_sha256':actual,'status':decision,'review_id':review_id}
+
+    @app.post('/api/reports/{ident}/delivery-authorization')
+    async def authorize_report_delivery(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        body=await request.json()
+        expected=body.get('document_sha256') if isinstance(body,dict) else None
+        if (not isinstance(body,dict) or set(body)!={'document_sha256','confirm_delivery_authorization'}
+                or body.get('confirm_delivery_authorization') is not True or not isinstance(expected,str)
+                or not re.fullmatch(r'[0-9a-f]{64}',expected)):
+            raise ValueError('Explicit separate authorization of the exact DOCX hash is required')
+        from .worker import (BUSINESS_REVIEW_STAGE,BUSINESS_REPORT_VERSION,business_approval_issues,
+            report_admission,report_delivery_authority_id,matching_report_delivery_authority,_verified_research_submission)
+        with db.transaction(serialized=True) as c:
+            row=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
+            if not row:raise LookupError('Report not found')
+            report=dict(row)
+            if not report['is_active'] or not hmac.compare_digest(expected,str(report['sha256'] or '')):
+                raise PermissionError('Only the current exact DOCX can be authorized')
+            job=dict(c.execute(select(jobs).where(jobs.c.id==report['job_id'])).mappings().one())
+            invitation=dict(c.execute(select(invitations).where(invitations.c.id==job['invitation_id'])).mappings().one())
+            admission=report_admission(c,job['id'],ident)
+            if (job['stage']!=BUSINESS_REVIEW_STAGE or admission.get('admission_mode')!='ordinary'
+                    or admission.get('report_version')!=BUSINESS_REPORT_VERSION):
+                raise PermissionError('Controlled and historical reports are not eligible for delivery authorization')
+            submission=dict(c.execute(select(submissions).where(
+                submissions.c.id==job['submission_id'])).mappings().one())
+            suppressed=c.scalar(select(candidate_table.c.suppressed).where(candidate_table.c.id==invitation['candidate_id']))
+            if (suppressed or submission['invitation_id']!=invitation['id']
+                    or not _verified_research_submission(db,invitation,submission)):
+                raise PermissionError('The business or current research authorization is not eligible')
+            if issues:=business_approval_issues(report,job,invitation):
+                raise PermissionError('Incomplete draft cannot be authorized: '+issues[0])
+            row=c.execute(select(report_reviews).where(report_reviews.c.report_id==ident,
+                report_reviews.c.document_sha256==expected).order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first()
+            if not row or row['decision']!='APPROVED':
+                raise PermissionError('First obtain a distinct approval of this exact DOCX')
+            review=dict(row)
+            event=matching_report_delivery_authority(c,report,job,invitation,review)
+            authority_id=report_delivery_authority_id(ident,review['id'])
+            if event is None:
+                detail={'report_id':ident,'document_sha256':expected,'review_id':review['id'],
+                    'submission_id':job['submission_id'],'recipient':invitation['recipient'],
+                    'authorized_by':request.state.session['email']}
+                c.execute(events.insert().values(id=authority_id,entity_id=ident,event='REPORT_DELIVERY_AUTHORIZED',
+                    detail=dump(detail),created_at=now()))
+        # Authorization is a durable record only. No dispatch or stage change.
+        return {'report_id':ident,'document_sha256':expected,'status':'AUTHORIZED_NOT_SCHEDULED',
+                'authorization_id':authority_id}
 
     @app.get('/api/admin/users')
     def admin_list(request:Request):
@@ -1318,7 +1380,8 @@ def create_app(database=None):
         if force_regeneration and (not job_selector or body.get('stage')!='REPORT' or max_jobs!=1):
             raise HTTPException(status_code=400,detail='Forced regeneration requires exact-job REPORT mode')
         report_version=body.get('report_version')
-        if 'report_version' in body and (report_version not in {'business-v2','business-v3'} or not force_regeneration):
+        from .worker import BUSINESS_REPORT_VERSIONS
+        if 'report_version' in body and (report_version not in BUSINESS_REPORT_VERSIONS or not force_regeneration):
             raise HTTPException(status_code=400,detail='Business report adoption requires the exact forced REPORT mode')
         if max_jobs not in {0,1}:
             raise HTTPException(status_code=400,detail='Only one exact response or one exact job is allowed')

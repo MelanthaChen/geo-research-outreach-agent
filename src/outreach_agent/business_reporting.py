@@ -7,7 +7,7 @@ from docx import Document
 from docx.shared import Inches, Pt
 
 from .report_quality import (
-    GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, normalized, observed_competitor, page_copy,
+    EXPERIMENT_VERSION, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, normalized, observed_competitor, page_copy,
     page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text,
 )
 from .reporting import _add_table, _clear_document
@@ -38,7 +38,9 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     pages = page_index(evidence, site)
     visibility = evidence.get("visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
-    observations = supported_observations(evidence, site, query_by_id.keys())
+    experimental=result.get("report_version")==EXPERIMENT_VERSION
+    observations = supported_observations(evidence,site,query_by_id.keys(),experimental=experimental)
+    certificate=controlled_evidence(evidence,site) if experimental else None
     recommendations = rows(evidence.get("recommendations"))
     findings = rows(evidence.get("findings"))
     review_only = result.get("report_review_only") is True
@@ -71,7 +73,9 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     if text(identity.get("address")):
         _detail(doc, "Address on record", identity["address"])
     doc.add_paragraph(f"Evidence in this version: {len({public_url(page['url']) for page in pages.values()})} website pages, "
-                      f"{len(queries)} proposed discovery queries and {len(observations)} usable search observations.")
+                      f"{len(queries)} discovery queries, "
+                      f"{sum(item['platform_id']==SEARCH_PLATFORM for item in observations)} measured web result lists and "
+                      f"{sum(item['platform_id']==GROUNDED_PLATFORM for item in observations)} captured grounded API answers.")
     if recommendations:
         first = sorted(
             recommendations,
@@ -104,14 +108,24 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         ranked = [item for item in grounded if type(item.get("target_recommended")) is bool]
         appeared = sum(item["target_appeared"] for item in resolved)
         recommended = sum(item["target_recommended"] for item in ranked)
-        doc.add_paragraph(f"OpenAI Responses API with web search: {len(grounded)} captured answers. "
-                          f"Verified target appearance: {appeared}/{len(resolved)} identifiable answers; "
-                          f"verified ranked recommendations: {recommended}/{len(ranked)} resolvable answers. "
-                          "Unresolved answers are excluded from their respective denominators. "
-                          "This is the API configuration shown, not ChatGPT consumer UI, Gemini or Google.")
+        if resolved and ranked:
+            count=f"Target appeared in {appeared} of {len(resolved)} identity-resolved answers; " \
+                f"ranked target recommendation in {recommended} of {len(ranked)} resolvable answers."
+        else:
+            count="Target appearance or rank cannot be estimated: no answer resolved the required identity or ranking evidence."
+        doc.add_paragraph(f"OpenAI Responses API with web search: {len(grounded)} captured answers. {count} "
+                          f"{len(grounded)-len(resolved)} unresolved answers are not negatives. "
+                          "This is a provider API sample, not ChatGPT consumer UI, Gemini or Google.")
     if not observations:
         doc.add_paragraph("No verified search observations or API answers are available for this version. "
                           "Absence of measurement is not zero visibility.")
+    if experimental:
+        for platform,label in ((SEARCH_PLATFORM,"Exa"),(GROUNDED_PLATFORM,"OpenAI API")):
+            evaluated=[row for row in rows(visibility.get("observations")) if row.get("platform_id")==platform]
+            failed=sum(row.get("target_resolution")=="FAILED" for row in evaluated)
+            unsampled=sum(row.get("target_resolution")=="UNSAMPLED" for row in evaluated)
+            if failed or unsampled:
+                _detail(doc,label+" measurement coverage",f"{failed} failed; {unsampled} outside the frozen budget sample. Neither counts as absence.")
     doc.add_paragraph("Exa retrieved pages are not answer citations. Do not combine these web-result positions "
                       "with ranked business recommendations or answer citations from the separate OpenAI API sample.")
 
@@ -136,6 +150,15 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 for entry in rows(obs.get("recommendation_entries")):
                     links = _joined(entry.get("citation_urls"))
                     doc.add_paragraph(f"{entry['position']}. {entry['name']}"+(f" — {links}" if links else " — no verified citation"))
+                    adjudication=entry.get("identity_resolution")
+                    if (entry.get("is_target") is True and isinstance(adjudication,dict)
+                            and adjudication.get("basis")=="CORROBORATED_THIRD_PARTY_ENTITY"):
+                        _detail(doc,"Target identity independently corroborated","Recorded citation and public entity match; "+_joined(adjudication.get("evidence_ids")))
+                for corroboration in rows(obs.get("identity_evidence")):
+                    if corroboration.get("id") and public_url(corroboration.get("url")):
+                        _detail(doc,"Identity evidence "+str(corroboration["id"]),
+                                public_url(corroboration["url"])+" · "+_shown(corroboration.get("observed_name"))+
+                                " · "+_shown(corroboration.get("observed_address")))
                 if obs["cited_urls"]:
                     _detail(doc,"Annotated answer URLs",_joined(obs["cited_urls"]))
                 continue
@@ -154,7 +177,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         for unavailable in rows(visibility.get("observations")):
             if unavailable.get("query_id")==query.get("id") and unavailable.get("status")=="UNAVAILABLE" and text(unavailable.get("reason")):
                 label = "OpenAI Responses API" if unavailable.get("platform_id")==GROUNDED_PLATFORM else "Exa"
-                _detail(doc,label+" unavailable",text(unavailable["reason"])[:350])
+                state={"FAILED":"failed","UNSAMPLED":"not sampled"}.get(unavailable.get("target_resolution"),"unavailable")
+                _detail(doc,label+" "+state,text(unavailable["reason"])[:350])
 
     doc.add_heading("4. Competitor comparison", 1)
     competitors = rows(evidence.get("competitors"))
@@ -194,6 +218,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     understanding=evidence.get("business_understanding")
     if isinstance(understanding,dict):
         doc.add_heading("Business facts grounded in the captured pages", 2)
+        if understanding.get("status")!="VALIDATED":
+            doc.add_paragraph("Individual sourced facts are shown, but business understanding and the research sample are not fully validated.")
         for fact in rows(understanding.get("facts")):
             if text(fact.get("value")):
                 _detail(doc,_shown(fact.get("kind"),"Observed fact"),
@@ -232,6 +258,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         if text(item.get("original_quote")):
             _detail(doc, "Existing wording", item["original_quote"])
         _detail(doc, "Why this may help", item.get("rationale"))
+        if experimental:
+            tested=certificate and certificate["recommendation_id"]==item.get("id")
+            _detail(doc,"Evidence state","Evaluated in a controlled fixed-context test; no public-site improvement measured"
+                    if tested else "Untested optimization hypothesis; no effect is established")
         _detail(doc, "Evidence IDs", _joined(item.get("evidence_ids")))
         if _joined(item.get("related_observation_ids")):
             _detail(doc, "Discovery observations", _joined(item["related_observation_ids"]))
@@ -255,6 +285,41 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             doc.add_paragraph(status + " · " + _shown(item.get("section")), style="Heading 3")
             for paragraph in _shown(item.get("proposed_copy"), "No publishable wording supplied.").split("\n\n"):
                 doc.add_paragraph(paragraph)
+
+    if experimental:
+        doc.add_heading("Controlled intervention evaluation", 2)
+        if certificate:
+            _detail(doc,"What was compared","Original page versus the exact proposed edit in an unchanged document context. "
+                    "The website was not changed; these are not public search or ChatGPT rankings.")
+            _detail(doc,"Query",certificate["query_text"])
+            _detail(doc,"Edited page",certificate["target_url"])
+            _detail(doc,"Model and fixed settings",str(certificate["model"])+"; "+
+                    "; ".join(f"{key}={value}" for key,value in certificate["settings"].items() if isinstance(value,(str,bool,int,float))))
+            _detail(doc,"Plan fingerprint",certificate["plan_sha256"])
+            _detail(doc,"Original / treatment fingerprints",certificate["original_sha256"]+" / "+certificate["treatment_sha256"])
+            _detail(doc,"Exact edit bound to the test",certificate["recommendation_id"])
+            _add_table(doc,["Condition / pair","Target citations","PAWC","Experimental visibility"],[[f"{row['condition']} / {row['pair_index']}",
+                str(row["citation_count"]),f"{row['pawc']:.3f}",f"{row['visibility_score']:.3f}"]
+                for row in certificate["samples"]])
+            _add_table(doc,["Pair: treatment minus original","Target citations","PAWC","Experimental visibility"],
+                [[str(row["pair_index"]),f"{row['citation_count']:+g}",f"{row['pawc']:+.3f}",f"{row['visibility_score']:+.3f}"]
+                 for row in certificate["paired_deltas"]])
+            doc.add_paragraph("PAWC and the displayed visibility score express the same bounded evaluator signal. "
+                              "Two pairs describe only this experiment and do not establish statistical significance or a causal public effect.")
+            for item in certificate["samples"]:
+                _detail(doc,f"{item['condition']} pair {item['pair_index']} record",
+                    item["provider_response_id"]+" · "+item["captured_at"])
+            for reference in certificate["references"]:
+                _detail(doc,"Fixed context source "+reference["evidence_id"],
+                        reference["url"]+" · "+reference["captured_at"]+" · "+reference["content_sha256"])
+            for limitation in certificate.get("limitations") or []:
+                if text(limitation):
+                    doc.add_paragraph(limitation,style="List Bullet")
+        else:
+            reported=evidence.get("controlled_intervention")
+            reason=reported.get("reason") if isinstance(reported,dict) else None
+            _detail(doc,"No validated treatment result",_shown(reason,"The completed paired evidence is insufficient or unavailable."))
+            doc.add_paragraph("All proposed edits remain hypotheses. No controlled effect or public-site improvement is claimed.")
 
     doc.add_heading("8. Implementation roadmap", 1)
     doc.add_paragraph("Before edits: confirm page ownership, save current wording and resolve any owner questions.")
@@ -326,7 +391,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         _detail(doc,"Configured ceiling",money(budget.get("configured_ceiling_usd")))
         surfaces=budget.get("surfaces")
         labels={"exa_search":"Exa search","openai_semantic":"OpenAI evidence analysis",
-                "openai_web_recommendations":"OpenAI web-grounded recommendations"}
+                "openai_web_recommendations":"OpenAI web-grounded recommendations",
+                "openai_controlled_experiment":"OpenAI controlled comparison"}
         if isinstance(surfaces,dict):
             for surface,label in labels.items():
                 counts=surfaces.get(surface)

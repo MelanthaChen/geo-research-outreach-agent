@@ -8,18 +8,20 @@ from pathlib import Path
 from sqlalchemy import select,or_,and_,exists
 from .db import jobs,invitations,submissions,candidates,reports,deliveries,worker_runs,events,report_reviews,admin_users,email_templates,now
 from .migrate import dump,parse,sha
-from .consent import (BUSINESS_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
+from .consent import (BUSINESS_RESEARCH_STAGE,BUSINESS_EXPERIMENT_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
     process,_email_domain_matches_business,_declared_authority)
 from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
 from outreach_agent.report_quality import (
-    LEGACY_ISSUE, RENDERER as BUSINESS_RENDERER, assess_report, report_evidence, same_business_site,
+    EXPERIMENT_VERSION, LEGACY_ISSUE, RENDERER as BUSINESS_RENDERER, assess_report, report_evidence, same_business_site,
 )
 
-BUSINESS_REPORT_VERSION = 'business-v3'
-BUSINESS_REPORT_VERSIONS = {'business-v2',BUSINESS_REPORT_VERSION}
-BUSINESS_STAGES = {BUSINESS_RESEARCH_STAGE,BUSINESS_REPORT_STAGE}
+BUSINESS_REPORT_VERSION = EXPERIMENT_VERSION
+BUSINESS_REPORT_VERSIONS = {'business-v2','business-v3',BUSINESS_REPORT_VERSION}
+BUSINESS_RESEARCH_VERSIONS = {BUSINESS_RESEARCH_STAGE:'business-v3',
+    BUSINESS_EXPERIMENT_RESEARCH_STAGE:BUSINESS_REPORT_VERSION}
+BUSINESS_STAGES = {*BUSINESS_RESEARCH_VERSIONS,BUSINESS_REPORT_STAGE}
 BUSINESS_REVIEW_STAGE = 'ADMIN_REVIEW'
 
 def later(seconds):return (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat()
@@ -76,7 +78,7 @@ def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,contr
         elif stage=='RESEARCH':
             allowed=['RESEARCH'] if research_only or not controlled else []
             if not controlled or os.getenv('OUTREACH_BUSINESS_WORKER_ENABLED','false').lower()=='true':
-                allowed.append(BUSINESS_RESEARCH_STAGE)
+                allowed.extend(BUSINESS_RESEARCH_VERSIONS)
             eligible.append(jobs.c.stage.in_(allowed))
         elif stage:eligible.append(jobs.c.stage==stage)
         order=(jobs.c.next_attempt_at.asc().nulls_first(),jobs.c.created_at) if business_queue else (jobs.c.created_at,)
@@ -455,9 +457,14 @@ def _require_research_binding(db, job, *, include_submission=False):
     return (inv,candidate,current,submission) if include_submission else (inv,candidate,current)
 
 
-def _prior_report_replaceable(c, report, *, review_only):
+def _prior_report_replaceable(c, report, *, review_only, preserve_approved=False):
     if not report:
         return
+    if preserve_approved:
+        latest=c.execute(select(report_reviews.c.decision).where(report_reviews.c.report_id==report['id'],
+            report_reviews.c.document_sha256==report['sha256']).order_by(report_reviews.c.reviewed_at.desc()).limit(1)).scalar()
+        if latest=='APPROVED':
+            raise ConfigurationBlocked('An approved report must not be superseded by this research action')
     delivery=c.execute(select(deliveries.c.status).where(deliveries.c.report_id==report['id'])).first()
     # A controlled review copy can supersede a historical, provider-accepted
     # version without altering that version's document, approval or ledger.
@@ -472,9 +479,10 @@ def _prior_report_replaceable(c, report, *, review_only):
 def business_research_step(db,job,engine_factory):
     """Checkpoint one provider-bounded Engine advance for a new eligible invitation."""
     inv,candidate,current,submission=_require_research_binding(db,job,include_submission=True)
-    if current['stage']!=BUSINESS_RESEARCH_STAGE or candidate['fixture'] or current.get('result_id'):
+    version=BUSINESS_RESEARCH_VERSIONS.get(current['stage'])
+    if not version or candidate['fixture'] or current.get('result_id'):
         raise ConfigurationBlocked('Only a new authorized business job may use normal business research')
-    key=current['idempotency_key']+':'+BUSINESS_REPORT_VERSION
+    key=current['idempotency_key']+':'+version
     if current.get('engine_job_id') not in {None,'',key}:
         raise ConfigurationBlocked('The original Engine job differs from this business job')
     engine=engine_factory()
@@ -484,7 +492,7 @@ def business_research_step(db,job,engine_factory):
             raise ConfigurationBlocked('The saved Engine job could not be found; no replacement was submitted')
         _require_research_binding(db,job)
         state=engine.start_business(key,{**_research_profile(inv,candidate,current,submission),
-                                        'report_version':BUSINESS_REPORT_VERSION})
+                                        'report_version':version})
     _exact_engine_state(state,key)
     if (state['status'] in {'QUEUED','RETRY_PENDING','BLOCKED_CONFIGURATION'}
             or (state['status']=='RUNNING' and _engine_run_stale(state))):
@@ -506,7 +514,7 @@ def business_research_step(db,job,engine_factory):
         result=state.get('result')
         if not isinstance(result,dict):
             raise ConfigurationBlocked('The completed Engine job omitted its persisted business result')
-        _business_result_binding(result,inv,current|values,expected_version=BUSINESS_REPORT_VERSION)
+        _business_result_binding(result,inv,current|values,expected_version=version)
         values.update(result=dump(result),result_id=result['record_id'],stage=BUSINESS_REPORT_STAGE,
                       completed_at=now(),next_attempt_at=now())
     with db.transaction(serialized=True) as c:
@@ -546,22 +554,29 @@ def _exact_versioned_execution(db, job, inv, current, engine, version):
     # An explicit administrator action may resume a previously blocked v3
     # checkpoint after its configuration is repaired. Engine's persisted
     # request ledger governs any recovery; this never starts a replacement.
-    recoverable_block = (existing_checkpoint and version==BUSINESS_REPORT_VERSION
+    recoverable_block = (existing_checkpoint and version in {'business-v3',BUSINESS_REPORT_VERSION}
                          and state['status']=='BLOCKED_CONFIGURATION')
     if (recoverable_block or state['status'] in {'QUEUED','RETRY_PENDING'}
-            or (version==BUSINESS_REPORT_VERSION and state['status']=='RUNNING' and _engine_run_stale(state))):
+            or (version in {'business-v3',BUSINESS_REPORT_VERSION} and state['status']=='RUNNING' and _engine_run_stale(state))):
         _require_research_binding(db,job)
         state=engine.advance(key)
         _exact_engine_state(state,key)
     return state
 
 
-def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=BUSINESS_REPORT_VERSION):
+def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=None):
     """Run at most one advance of one already-authorized job for admin review only."""
     with db.transaction() as c:
-        key=c.scalar(select(jobs.c.idempotency_key).where(jobs.c.id==job_id))
-    if not key:
+        saved=c.execute(select(jobs.c.idempotency_key,jobs.c.result).where(jobs.c.id==job_id)).first()
+    if not saved or not saved.idempotency_key:
         raise LookupError('Existing Outreach job not found')
+    key=saved.idempotency_key
+    prior_version=parse(saved.result).get('report_version')
+    if version is None:
+        version=BUSINESS_REPORT_VERSION if prior_version in {'business-v3',BUSINESS_REPORT_VERSION} else 'business-v3'
+    if (version==BUSINESS_REPORT_VERSION and prior_version not in {'business-v3',BUSINESS_REPORT_VERSION}
+            or version!=BUSINESS_REPORT_VERSION and prior_version==BUSINESS_REPORT_VERSION):
+        raise ConfigurationBlocked('This action is not bound to the saved eligible checkpoint version')
     job=claim(db,job_id=job_id,idempotency_key=key,stage='REPORT',
               force_report_regeneration=True,business_review_only=True)
     if not job:
@@ -600,7 +615,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
             # safely be superseded. Recheck in the adoption transaction too.
             with db.transaction() as c:
                 active=c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
-                _prior_report_replaceable(c,active,review_only=True)
+                _prior_report_replaceable(c,active,review_only=True,preserve_approved=True)
             completed = _exact_versioned_execution(db,job,inv,current,engine_factory(),version)
             if completed['status'] != 'COMPLETED':
                 return {'execution_status':completed['status'],'report_id':None,'review_only':True}
@@ -626,7 +641,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
         previous = c.execute(select(reports).where(reports.c.id==report_id)).mappings().first()
         active = c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
         if active and active['id']!=report_id:
-            _prior_report_replaceable(c,active,review_only=review_only)
+            _prior_report_replaceable(c,active,review_only=review_only,preserve_approved=True)
     if previous:
         if not previous['is_active'] or not _valid_report_artifact(dict(previous), result['record_id']):
             raise ConfigurationBlocked('The existing versioned artifact is not the active, intact DOCX')
@@ -653,7 +668,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
             raise ConfigurationBlocked('Research checkpoint changed while the report was rendered')
         old = c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
         if old:
-            _prior_report_replaceable(c,old,review_only=review_only)
+            _prior_report_replaceable(c,old,review_only=review_only,preserve_approved=True)
             c.execute(reports.update().where(reports.c.id==old['id']).values(
                 is_active=False,superseded_at=now(),superseded_by=report_id))
         # Preserve the original Outreach research checkpoint, as well as its
@@ -663,7 +678,8 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
                 'prior_result':None if automatic else existing_result,
                 'prior_result_id':None if automatic else current['result_id'],
                 'new_result_id':result['record_id'],'prior_report_id':old['id'] if old else None,
-                'new_report_id':report_id,'review_issues':list(issues),'review_only':review_only})))
+                'new_report_id':report_id,'review_issues':list(issues),'review_only':review_only,
+                'admission_mode':'ordinary' if automatic else 'controlled', 'report_version':version})))
         c.execute(reports.insert().values(id=report_id,job_id=job['id'],recipient=invitation['recipient'],
             result_id=result['record_id'],document=document,sha256=document_sha,is_active=True,
             renderer_version=BUSINESS_RENDERER,regenerated_from=old['id'] if old else None,created_at=now()))
@@ -673,6 +689,29 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
             error=' '.join(issues) if issues else None,next_attempt_at=None if issues or review_only else now())
     return {'report_id':report_id,'quality_status':'INCOMPLETE_DRAFT' if issues else 'READY_FOR_ADMIN_REVIEW',
             **({'execution_status':'COMPLETED','review_only':True} if review_only else {})}
+
+
+def report_admission(c,job_id,report_id):
+    records=c.execute(select(events.c.detail).where(events.c.entity_id==job_id,
+        events.c.event=='BUSINESS_REPORT_VERSION_ADOPTED')).scalars()
+    return next((record for raw in records if (record:=parse(raw)).get('new_report_id')==report_id),{})
+
+
+def report_delivery_authority_id(report_id,review_id):
+    return 'report-delivery-authority-'+sha(report_id+':'+review_id)[:24]
+
+
+def matching_report_delivery_authority(c,report,job,inv,review):
+    if not review or review.get('decision')!='APPROVED':
+        return None
+    raw=c.scalar(select(events.c.detail).where(events.c.id==report_delivery_authority_id(report['id'],review['id']),
+       events.c.event=='REPORT_DELIVERY_AUTHORIZED'))
+    event=parse(raw)
+    if (event.get('report_id')==report['id'] and event.get('document_sha256')==report['sha256']
+            and event.get('review_id')==review['id'] and event.get('submission_id')==job['submission_id']
+            and event.get('recipient')==inv['recipient']):
+        return event
+    return None
 
 
 def report_delivery_enabled():
@@ -705,6 +744,9 @@ def delivery_step(db,job,mail_factory):
         current = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
         if issues := business_approval_issues(report, current, inv):
             raise ConfigurationBlocked('Business report quality gate: ' + issues[0])
+        if (parse(current.get('result')).get('report_version')==EXPERIMENT_VERSION
+                and not matching_report_delivery_authority(c,report,current,inv,dict(review))):
+            raise ConfigurationBlocked('The exact approved report also needs separate delivery authorization')
     mail=mail_factory()  # Authorization is required before any provider action.
     if template and hasattr(mail,'configure_message'):
         from .template import render_template
@@ -819,13 +861,15 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
             stage=job['stage']
             if report_version in BUSINESS_REPORT_VERSIONS:
                 adopted_report=business_report_step(db,job,engine_factory,version=report_version)
-            elif stage==BUSINESS_RESEARCH_STAGE:
+            elif stage in BUSINESS_RESEARCH_VERSIONS:
+                version=BUSINESS_RESEARCH_VERSIONS[stage]
                 state=business_research_step(db,job,engine_factory)
                 if state=='COMPLETED':
                     stage=BUSINESS_REPORT_STAGE
-                    adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True)
+                    adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True,version=version)
             elif stage==BUSINESS_REPORT_STAGE:
-                adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True)
+                version=parse(job.get('result')).get('report_version')
+                adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True,version=version)
             elif stage=='RESEARCH':research_step(db,job,engine_factory)
             elif stage=='REPORT' or (force_report_regeneration and stage=='DELIVERY'):
                 report_step(db,job,renderer,force_regeneration=force_report_regeneration,

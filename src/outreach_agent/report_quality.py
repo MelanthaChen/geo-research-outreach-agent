@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+from hashlib import sha256
+from math import isclose, isfinite
 import re
 import unicodedata
 from urllib.parse import urlsplit
 
 SCHEMA = "geo-business-report/v2"
+EXPERIMENT_VERSION = "business-v3-experiment-v1"
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -102,9 +105,54 @@ def copy_is_evidence_bound(edit, supporting_pages):
     return set(re.findall(r"\d[\w.]*", copy)) <= set(re.findall(r"\d[\w.]*", source))
 
 
-def _grounded_answer_valid(obs, site):
+def fingerprint(value):
+    return bool(re.fullmatch(r"[a-fA-F0-9]{64}",text(value)))
+
+
+def _location_key(value):
+    aliases={"rd":"road","st":"street","ave":"avenue","ln":"lane","me":"maine"}
+    return " ".join(aliases.get(token,token) for token in normalized(value).split())
+
+
+def _citation_locator(value):
+    return public_url(value).split("?",1)[0].rstrip("/")
+
+
+def _corroborated_target(obs, entry, links, identity, site):
+    resolution=entry.get("identity_resolution")
+    if not isinstance(resolution,dict) or resolution.get("basis")!="CORROBORATED_THIRD_PARTY_ENTITY":
+        return False
+    sources=refs(resolution)
+    business=normalized(identity.get("business_name")).removeprefix("the ")
+    source_id=text(obs.get("source_observation_id")) or text(obs.get("source_id"))
+    indexed={text(item.get("id")):item for item in rows(obs.get("identity_evidence"))}
+    if (not sources or not sources <= indexed.keys() or not source_id or not business
+            or normalized(entry.get("name")).removeprefix("the ")!=business):
+        return False
+    for key in sources:
+        item=indexed[key]
+        website=item.get("official_website")
+        address=_location_key(item.get("observed_address"))
+        expected_address=_location_key(identity.get("address"))
+        if (text(item.get("source_observation_id"))==source_id
+                and any(_citation_locator(item.get("url"))==_citation_locator(url)
+                        or same_business_site(item.get("url"),url) for url in links)
+                and text(item.get("citation_id")) in refs(entry)
+                and item.get("verification")=="INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK"
+                and text(item.get("observed_locality")) and address
+                and business in normalized(item.get("name_evidence"))
+                and normalized(item.get("observed_name")).removeprefix("the ")==business
+                and fingerprint(item.get("content_sha256")) and parsed_time(item.get("captured_at"))
+                and (same_business_site(site,website) or (address and expected_address and address==expected_address))):
+            return True
+    return False
+
+
+def _grounded_answer_valid(obs, site, identity, *, experimental=False):
     if (obs.get("measurement_type") != "web_grounded_recommendation"
-            or obs.get("protocol")!="openai-grounded-discovery/v1" or obs.get("web_tool_calls")!=1
+            or obs.get("protocol")!="openai-grounded-discovery/v1"
+            or type(obs.get("web_tool_calls")) is not int
+            or obs.get("web_tool_calls") not in ({1,2} if experimental else {1})
             or not text(obs.get("provider_response_id")) or not text(obs.get("model"))):
         return False
     annotations = rows(obs.get("citation_evidence"))
@@ -121,6 +169,7 @@ def _grounded_answer_valid(obs, site):
         return False
     positions = set()
     target_positions = []
+    corroborated_target = False
     for entry in entries:
         position = entry.get("position")
         if (type(position) is not int or position < 1 or position in positions or not text(entry.get("name"))
@@ -134,8 +183,14 @@ def _grounded_answer_valid(obs, site):
         if links != {annotation_urls[key] for key in refs(entry)}:
             return False
         if entry.get("is_target") is True:
-            if not any(same_business_site(site,url) for url in links):
+            direct=any(same_business_site(site,url) for url in links)
+            corroborated=experimental and _corroborated_target(obs,entry,links,identity,site)
+            if not direct and not corroborated:
                 return False
+            if experimental and not normalized(entry["name"]).removeprefix("the ")==normalized(
+                    identity.get("business_name")).removeprefix("the "):
+                return False
+            corroborated_target |= corroborated
             target_positions.append(position)
     appeared, recommended = obs.get("target_appeared"), obs.get("target_recommended")
     mentions = obs.get("mentions")
@@ -144,8 +199,13 @@ def _grounded_answer_valid(obs, site):
     if mentions is not None and (type(mentions) is not int or mentions < 0):
         return False
     if (appeared is True or target_positions or (mentions or 0)>0) and not any(
-            same_business_site(site,url) for url in annotation_urls.values()):
+            same_business_site(site,url) for url in annotation_urls.values()) and not corroborated_target:
         return False
+    if experimental:
+        resolution=obs.get("target_resolution")
+        expected="VERIFIED_PRESENT" if appeared is True else "VERIFIED_ABSENT" if appeared is False else "UNRESOLVED"
+        if resolution!=expected or (expected=="UNRESOLVED" and recommended is not None):
+            return False
     if len(target_positions)>1:
         return appeared is None and recommended is None and obs.get("target_position") is None and mentions is None
     if target_positions and (recommended is not True or appeared is not True):
@@ -181,7 +241,7 @@ def observed_competitor(item, observations, site):
     return None
 
 
-def supported_observations(evidence, site, query_ids):
+def supported_observations(evidence, site, query_ids, *, experimental=False):
     visibility = evidence.get("visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
     platforms = {
@@ -190,6 +250,8 @@ def supported_observations(evidence, site, query_ids):
             (SEARCH_PLATFORM,"search_result_placement"),(GROUNDED_PLATFORM,"web_grounded_recommendation")}
         and item.get("status") in {"MEASURED", "PARTIAL"}
     }
+    identity=evidence.get("identity")
+    identity=identity if isinstance(identity,dict) else {}
     valid = []
     seen = set()
     for obs in rows(visibility.get("observations")):
@@ -200,7 +262,7 @@ def supported_observations(evidence, site, query_ids):
                 or not text(obs.get("source_id"))):
             continue
         if platform == GROUNDED_PLATFORM:
-            if _grounded_answer_valid(obs,site):
+            if _grounded_answer_valid(obs,site,identity,experimental=experimental):
                 seen.add(key)
                 valid.append(obs)
             continue
@@ -232,6 +294,69 @@ def supported_observations(evidence, site, query_ids):
     return valid
 
 
+def controlled_evidence(evidence, site):
+    """Accept the Engine certificate only if actual paired records and their bindings agree."""
+    experiment=evidence.get("controlled_intervention")
+    if (not isinstance(experiment,dict) or experiment.get("status")!="COMPLETE"
+            or experiment.get("protocol")!="outreach-controlled-intervention/v1"
+            or experiment.get("environment")!="controlled_fixed_document_context"
+            or not (text(experiment.get("experiment_id")) or type(experiment.get("experiment_id")) is int
+                    and experiment["experiment_id"]>0) or not text(experiment.get("model"))
+            or not isinstance(experiment.get("settings"),dict) or not experiment["settings"]
+            or not all(fingerprint(experiment.get(key)) for key in (
+                "plan_sha256","original_sha256","treatment_sha256","proposed_copy_sha256"))
+            or experiment["original_sha256"]==experiment["treatment_sha256"]
+            or not same_business_site(site,experiment.get("target_url"))):
+        return None
+    query=next((item for item in rows(evidence.get("queries"))
+                if item.get("id")==experiment.get("query_id") and text(item.get("text"))==text(experiment.get("query_text"))),None)
+    edit=next((item for item in rows(evidence.get("recommendations"))
+                if item.get("id")==experiment.get("recommendation_id") and public_url(item.get("page_url"))==public_url(
+                    experiment.get("target_url")) and isinstance(item.get("proposed_copy"),str)
+                and sha256(item["proposed_copy"].encode()).hexdigest()==experiment["proposed_copy_sha256"]),None)
+    if not query or not edit:
+        return None
+    reference_rows=rows(experiment.get("references"))
+    if (not reference_rows or len({text(row.get("evidence_id")) for row in reference_rows})!=len(reference_rows)
+            or any(not text(row.get("evidence_id")) or not public_url(row.get("url"))
+                   or not fingerprint(row.get("content_sha256")) or not parsed_time(row.get("captured_at"))
+                   for row in reference_rows)
+            or not any(public_url(page.get("url"))==public_url(experiment["target_url"])
+                       and fingerprint(page.get("content_sha256")) for page in rows(evidence.get("pages")))):
+        return None
+    samples=rows(experiment.get("samples"))
+    pairs={};response_ids=set()
+    for sample in samples:
+        condition,index=text(sample.get("condition")),sample.get("pair_index")
+        if type(index) is not int or index not in (1,2) or condition not in ("original","treatment"):
+            return None
+        key=(condition,index)
+        identifier=text(sample.get("provider_response_id"))
+        if (key in pairs or not identifier or identifier in response_ids
+                or not text(sample.get("answer")) or not parsed_time(sample.get("captured_at"))
+                or type(sample.get("citation_count")) is not int or sample["citation_count"] != sum(
+                    int(index)==1 for index in re.findall(r"\[(\d{1,2})\]",sample["answer"]))
+                or any(type(sample.get(metric)) not in (int,float) or not isfinite(sample[metric])
+                       or not 0<=sample[metric]<=1 for metric in ("pawc","visibility_score"))
+                or not isclose(sample["pawc"],sample["visibility_score"],abs_tol=1e-6)):
+            return None
+        pairs[key]=sample
+        response_ids.add(identifier)
+    if len(pairs)!=4:
+        return None
+    delta_rows=rows(experiment.get("paired_deltas"))
+    deltas={item["pair_index"]:item for item in delta_rows if type(item.get("pair_index")) is int}
+    if len(delta_rows)!=2 or set(deltas)!={1,2}:
+        return None
+    for index in (1,2):
+        for metric in ("citation_count","pawc","visibility_score"):
+            value=deltas[index].get(metric)
+            expected=pairs["treatment",index][metric]-pairs["original",index][metric]
+            if type(value) not in (int,float) or not isfinite(value) or not isclose(value,expected,abs_tol=1e-6):
+                return None
+    return experiment
+
+
 def _semantically_validated(value):
     return isinstance(value,dict) and value.get("method")=="evidence_bound_llm" and value.get("status")=="VALIDATED"
 
@@ -255,7 +380,8 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     if evidence is None:
         return (LEGACY_ISSUE,)
     issues = []
-    v3=result.get("report_version")=="business-v3"
+    experiment=result.get("report_version")==EXPERIMENT_VERSION
+    v3=experiment or result.get("report_version")=="business-v3"
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -290,7 +416,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
                    for query in queries.values()}) < 2):
         issues.append("Use at least three distinct, non-branded discovery queries across two evidence-based consumer intents.")
 
-    observations = supported_observations(evidence, site, queries.keys())
+    observations = supported_observations(evidence,site,queries.keys(),experimental=experiment)
     measured_queries = defaultdict(set)
     for obs in observations:
         if type(obs.get("target_appeared")) is bool:
@@ -354,6 +480,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     if v3 and competitor_page_ids and not uses_competitor_page:
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
+    eligible_edit_ids=set()
     observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in observations}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
@@ -376,8 +503,13 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         pages = [checked_pages[key] for key in support]
         if any(public_url(page["url"]) == page_url for page in pages) and copy_is_evidence_bound(item, pages):
             edits.add(page_url)
+            eligible_edit_ids.add(text(item.get("id")))
     if len(edits) < 2:
         issues.append("Provide copy-ready edits on at least two pages, tied to specific evidenced findings, without unconfirmed facts.")
+    if experiment:
+        certificate=controlled_evidence(evidence,site)
+        if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
+            issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
     limitations = evidence.get("limitations")
     if not isinstance(limitations, list) or not any(text(item) for item in limitations):
         issues.append("Document the measurement limits, evidence gaps and interpretation cautions.")

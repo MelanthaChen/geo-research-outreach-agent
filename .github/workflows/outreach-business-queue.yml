@@ -1,0 +1,81 @@
+name: Outreach authorized business research scheduler
+
+on:
+  schedule:
+    # Separate from the existing personalization wake.
+    - cron: '10,25,40,55 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: outreach-authorized-business-queue
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Wake Forms intake and advance at most one authorized business job
+        env:
+          WORKER_URL: ${{ secrets.OUTREACH_STAGING_URL }}
+          WORKER_TOKEN: ${{ secrets.OUTREACH_WORKER_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="${WORKER_TOKEN:-}"
+          if [[ ! "${WORKER_URL:-}" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?/?$ ]] || [[ ${#token} -lt 32 ]]; then
+            echo 'Required worker origin and token are not configured.'
+            exit 1
+          fi
+
+          response_file="$(mktemp "$RUNNER_TEMP/business-queue.XXXXXX")"
+          trap 'rm -f "$response_file"' EXIT
+          if ! status_code="$(curl --silent --show-error --proto '=https' --connect-timeout 15 --max-time 660 \
+              --output "$response_file" --write-out '%{http_code}' --request POST \
+              --header "Authorization: Bearer ${token}" \
+              --header 'Content-Type: application/json' \
+              --data '{"mode":"business_queue","max_jobs":1}' \
+              "${WORKER_URL%/}/api/internal/worker-tick")"; then
+            echo 'Worker outcome was not confirmed; no retry was sent. Check durable run status.'
+            exit 1
+          fi
+
+          case "$status_code" in
+            409)
+              echo 'Worker already holds the database lock; no duplicate invocation.'
+              exit 0
+              ;;
+            200) ;;
+            *)
+              echo "Worker returned HTTP ${status_code}; no retry was sent."
+              exit 1
+              ;;
+          esac
+
+          python3 - "$response_file" <<'PY'
+          import json
+          import re
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as response:
+                  result = json.load(response)
+              if not isinstance(result, dict):
+                  raise ValueError
+          except (OSError, UnicodeError, ValueError):
+              raise SystemExit("Worker response was not confirmed; check durable run status.")
+
+          run_id = result.get("worker_run_id")
+          if isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{32}", run_id):
+              print("worker_run_id=" + run_id)
+          if result.get("status") == "DISABLED":
+              raise SystemExit("Business worker is disabled on the configured service.")
+          subsystem = result.get("subsystems")
+          consent = subsystem.get("consent") if isinstance(subsystem, dict) else None
+          if (result.get("status") != "COMPLETED" or result.get("invocation_status") != "COMPLETED"
+                  or not isinstance(consent, dict) or consent.get("status") != "COMPLETED"
+                  or type(result.get("processed_stages")) is not int or result["processed_stages"] not in (0, 1)):
+              raise SystemExit("Worker did not confirm successful consent intake and a bounded advance; check durable run status.")
+          print("processed_stages=" + str(result["processed_stages"]))
+          PY

@@ -891,6 +891,12 @@ def create_app(database=None):
                         row['review_status'] = 'INCOMPLETE_DRAFT'
                         row['quality_note'] = LEGACY_ISSUE if row['renderer_version'] != BUSINESS_RENDERER else row['error']
                     row['report_download_allowed'] = not incomplete or request.state.session.get('role')=='ADMIN'
+                    row['layout_preview_allowed'] = (
+                        not incomplete and request.state.session.get('role')=='ADMIN'
+                        and prior_version=='business-v3-experiment-v7' and row['stage']==BUSINESS_REVIEW_STAGE
+                        and row['status']=='COMPLETED' and row['review_status']!='APPROVED'
+                        and row['consent_status']=='AUTHORIZED' and not row['fixture'] and not row['suppressed'])
+
                     if not row['report_download_allowed']:
                         row['report_sha256'] = None
                     if (not incomplete and row['review_status']=='APPROVED' and row['stage']==BUSINESS_REVIEW_STAGE
@@ -942,6 +948,42 @@ def create_app(database=None):
                 raise PermissionError('Incomplete and historical reports are available only to an administrator')
             return Response(r['document'],media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
                 headers={'Content-Disposition':f'attachment; filename="{ident}.docx"','X-Report-SHA256':r['sha256'] or ''})
+
+    @app.get('/api/reports/{ident}/layout-preview')
+    def report_layout_preview(ident:str,request:Request):
+        """Render the exact evidence in a temporary file. Never adopt, approve or deliver it."""
+        auth.require_role(request.state.session,'ADMIN')
+        from tempfile import TemporaryDirectory
+        from .worker import BUSINESS_REVIEW_STAGE, EXPERIMENT_LOCKED_VERSION, business_approval_issues
+        from outreach_agent.reporting import generate_docx_report
+        with db.transaction() as c:
+            item=c.execute(select(reports).where(reports.c.id==ident,reports.c.is_active.is_(True))).mappings().first()
+            if not item:
+                raise HTTPException(status_code=404,detail='The active report was not found')
+            job=dict(c.execute(select(jobs).where(jobs.c.id==item['job_id'])).mappings().one())
+            invitation=dict(c.execute(select(invitations).where(
+                invitations.c.id==job['invitation_id'])).mappings().one())
+            candidate=c.execute(select(candidate_table.c.fixture,candidate_table.c.suppressed).where(
+                candidate_table.c.id==invitation['candidate_id'])).one()
+            result=parse(job.get('result'))
+            already_approved=c.scalar(select(report_reviews.c.id).where(
+                report_reviews.c.report_id==ident,report_reviews.c.decision=='APPROVED').limit(1))
+            delivery=c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==ident).limit(1))
+            if (result.get('report_version')!=EXPERIMENT_LOCKED_VERSION or job['stage']!=BUSINESS_REVIEW_STAGE
+                    or job['status']!='COMPLETED' or candidate.fixture or candidate.suppressed
+                    or already_approved or delivery or business_approval_issues(dict(item), job, invitation)):
+                raise HTTPException(status_code=409,detail='Only an active, eligible and unapproved source-locked report can be previewed')
+            original_digest=item['sha256']
+        template=Path(os.environ.get('OUTREACH_REPORT_TEMPLATE','templates/company_geo_analysis_report_template.docx'))
+        if not template.is_file():
+            raise HTTPException(status_code=503,detail='Report layout is unavailable')
+        with TemporaryDirectory() as folder:
+            content=generate_docx_report({**result,'report_review_only':True,'layout_preview_only':True},
+                                         Path(folder)/'preview.docx',template).read_bytes()
+        return Response(content,media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            headers={'Content-Disposition':'attachment; filename="report-layout-preview.docx"',
+                     'Cache-Control':'private, no-store','X-Report-Preview-SHA256':hashlib.sha256(content).hexdigest(),
+                     'X-Source-Report-SHA256':original_digest})
 
     @app.get('/api/reports/{ident}/review')
     def report_review(ident:str):

@@ -1938,6 +1938,14 @@ def test_experiment_source_only_reports_facts_without_rank(tmp_path,version_numb
     for deltas in data['paired_deltas']:
         for key in set(deltas)-set(SOURCE_METRICS)-{'pair_index'}:
             del deltas[key]
+    candidate["validation"]="No verified comparison corpus: not a controlled test. Compare when the page is"
+    evidence["recommendations"][0]["validation"]="Confirm the page loads. Retest when the listing is"
+    evidence["competitor_evidence"][0]["excerpt"]="Your browser does not support the video tag. Bring a current draft to the workshop."
+    original=evidence["controlled_intervention"]
+    for sample in original["samples"]:
+        sample.update(answer="Observation for a test fixture [1]",citation_count=1,pawc=1,visibility_score=1)
+    for delta in original["paired_deltas"]:
+        delta.update(citation_count=0,pawc=0,visibility_score=0)
     assert depth_evaluation(data,evidence,evidence['identity']['website'])
     assert not assess_report(result)
     path=tmp_path/'source-only.docx'
@@ -1946,10 +1954,67 @@ def test_experiment_source_only_reports_facts_without_rank(tmp_path,version_numb
     paragraphs='\n'.join(p.text for p in doc.paragraphs)
     assert 'Shortlist placement and public ranking are not applicable' in paragraphs
     assert 'Single source snapshot' in paragraphs
+    assert 'Other edits have not been tested' not in paragraphs
+    assert 'No verified comparison corpus: not a controlled test' not in paragraphs
+    assert 'Retest when the listing is' not in paragraphs
+    assert 'Your browser does not support the video tag' not in paragraphs
+    assert 'No ranking is scored.' in paragraphs
+
     measures=[cell.text for table in doc.tables for row in table.rows for cell in row.cells]
     assert 'Preselected details reproduced' in measures and 'Mean shortlist position when listed' not in measures
     data['samples'][0]['metrics']['target_position']=1
     assert not depth_evaluation(data,evidence,evidence['identity']['website'])
+
+
+def test_experiment_locked_layout_preview_is_admin_read_only_and_not_a_review_copy(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from docx import Document
+    from fastapi.testclient import TestClient
+    from hashlib import sha256
+    from outreach_agent.report_quality import EXPERIMENT_LOCKED_VERSION as version, RENDERER
+    from outreach_v2.app import create_app
+    from outreach_v2 import worker
+    from outreach_v2.migrate import dump
+    original=_authorized_leased_job(db)
+    def completed():
+        case,_=_depth_case(original)
+        exact=_experiment_envelope(original,version=version)
+        exact["report_evidence"]["deep_study"]=case["report_evidence"]["deep_study"]
+        return exact
+    result=completed()
+    report_id=worker._business_report_id(original["id"],result)
+    document=io.BytesIO()
+    old=Document()
+    old.add_paragraph("Original administrator review copy.")
+    old.save(document)
+    blob=document.getvalue()
+    digest=sha256(blob).hexdigest()
+    with db.transaction() as c:
+        c.execute(jobs.update().where(jobs.c.id==original["id"]).values(status='COMPLETED',stage='ADMIN_REVIEW',
+            property_id=result['property_id'],result_id=result['record_id'],result=dump(result),lease_token=None,lease_until=None))
+        recipient=c.scalar(select(invitations.c.recipient).where(invitations.c.id==original['invitation_id']))
+        c.execute(reports.insert().values(id=report_id,job_id=original['id'],recipient=recipient,
+            result_id=result['record_id'],document=blob,sha256=digest,is_active=True,renderer_version=RENDERER,
+            created_at='2026-12-16T14:30:00+00:00'))
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',PasswordHasher().hash('local-only-test-password'))
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    client=TestClient(create_app(db))
+    path=f"/api/reports/{report_id}/layout-preview"
+    assert client.get(path).status_code in (401,403)
+    login=client.post('/api/auth/login',json={'email':'chen.yuxuan9@northeastern.edu','password':'local-only-test-password'})
+    assert login.status_code==200
+    preview=client.get(path)
+    assert preview.status_code==200,preview.text
+    assert preview.headers['x-source-report-sha256']==digest
+    assert preview.headers['x-report-preview-sha256']==sha256(preview.content).hexdigest()
+    assert 'no-store' in preview.headers['cache-control']
+    assert 'NOT AN APPROVAL COPY' in '\n'.join(p.text for p in Document(io.BytesIO(preview.content)).paragraphs)
+    assert client.get(f"/api/reports/{report_id}").content==blob
+    assert count(db,reports)==1 and count(db,deliveries)==0 and count(db,report_reviews)==0
+    with db.transaction() as c:
+        c.execute(report_reviews.insert().values(id='render-marked-approved',report_id=report_id,document_sha256=digest,
+            decision='APPROVED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T15:30:00+00:00'))
+    assert client.get(path).status_code==409
 
 
 def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candidate():

@@ -103,6 +103,25 @@ def _readable_finding(value):
     return value
 
 
+_SITE_SHELL = re.compile(
+    r"(?:Your browser does not support (?:the )?(?:video|audio)(?: tag)?|"
+    r"This (?:video|audio) could not be loaded|"
+    r"Please enable JavaScript (?:to continue|to (?:view|use) this (?:site|page)))\s*[.!]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _complete_sentences(value):
+    """Use complete saved sentences; never invent the end of a cut-off check."""
+    ends = [match.end() for match in re.finditer(r"[.!?](?:[”’'\"])?(?=\s|$)", value)
+            if not re.search(r"(?:\b(?:no|e\.g|i\.e|dr|mr|ms|st)|\b[A-Z])\.$", value[:match.end()], re.I)]
+    return value[:ends[-1]].strip() if ends else ""
+
+
+def _website_excerpt(value):
+    return _readable_finding(_SITE_SHELL.sub("",text(value)).strip())
+
+
 def generate_business_report(result, output: Path, template: Path) -> Path:
     evidence = report_evidence(result)
     identity = evidence.get("identity")
@@ -198,6 +217,7 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 0 if label in ("Review first for clearer answers","Promising in this small test") else 1,
                 {"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3))
     review_only = result.get("report_review_only") is True
+    layout_preview = result.get("layout_preview_only") is True
     issues = assess_report(result,require_grounded=review_only)
 
     def narrative(value):
@@ -251,6 +271,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     if issues:
         notice = doc.add_paragraph()
         notice.add_run("INCOMPLETE DRAFT · ADMINISTRATOR REVIEW ONLY · DO NOT SEND").bold = True
+    elif layout_preview:
+        doc.add_paragraph("ADMINISTRATOR LAYOUT PREVIEW · NOT AN APPROVAL COPY · DO NOT SEND")
     else:
         doc.add_paragraph("Evidence checks passed. Administrator approval of this exact document is still required.")
         if review_only:
@@ -260,14 +282,16 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     _detail(doc, "Business", name + (f" · {identity['location']}" if text(identity.get("location")) else ""))
     if text(identity.get("address")):
         _detail(doc, "Address on record", identity["address"])
+    original_search_count=sum(item['platform_id']==SEARCH_PLATFORM for item in observations)
+    expanded_note=f", plus {len(depth_observations)} additional Exa result lists" if depth_observations else ""
     doc.add_paragraph(f"Evidence in this version: {len({public_url(page['url']) for page in pages.values()})} website pages, "
-                      f"{len(queries)} discovery queries, "
-                      f"{sum(item['platform_id']==SEARCH_PLATFORM for item in observations)} measured web result lists and "
-                      f"{sum(item['platform_id']==GROUNDED_PLATFORM for item in observations)} captured grounded API answers.")
+                      f"{len(queries)} discovery queries, {original_search_count} original Exa result lists"
+                      f"{expanded_note}, and "
+                      f"{sum(item['platform_id']==GROUNDED_PLATFORM for item in observations)} captured web-enabled API answers.")
     if neutral:
         _detail(doc, "Controlled test", f"Keep the current wording on {certificate['target_url']} for now. "
                 "In two matched comparisons the proposed edit did not change target citations or citation visibility. "
-                "This small test does not rule out a benefit for readers. Other edits have not been tested.")
+                "This small test does not rule out a benefit for readers.")
     if recommendations:
         first = min(recommendations, key=review_order)
         issue=_readable_finding(narrative(first.get("problem")))
@@ -316,14 +340,21 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         sources(doc, "Source pages", item, ("evidence_ids", "competitor_evidence_ids"))
         remember("Edit: "+_shown(item.get("section")), item)
         discovery_context(doc,item,"placement","implementation","problem","rationale","validation")
-        if not hold:
-            _detail(doc, "How to check", narrative(item.get("validation")))
+        evaluation=evaluations.get(text(item.get("id"))) or {}
+        source_only=evaluation.get("protocol")==SOURCE_PROTOCOL
+        if source_only and not hold:
+            _detail(doc, "How to check", "Repeat the exact question below against the original and revised page separately, "
+                    "with the same model and settings. Record whether the page is cited with a supported quote, the share "
+                    "of returned quotes that match their source, and the share of previously specified facts recovered. "
+                    "No ranking is scored.")
+        elif not hold and (check := _complete_sentences(narrative(item.get("validation")))):
+            _detail(doc, "How to check", check)
         if pending_confirmation(item.get("owner_confirmation")):
             _detail(doc, "Confirm before implementation", _joined(item.get("owner_confirmation")) or "Requires owner confirmation")
 
         elif experimental:
             _detail(doc, "Owner check", "No unresolved factual question recorded. Verify the quoted passage and current terms before making a change.")
-        if experimental and not hold:
+        if experimental and not hold and not source_only:
             _detail(doc,"API retest","Repeat the same linked query with the same web-enabled model and settings. "
                     "Record identity-resolved recommendation rate, position when ranked, official-site citations and whether "
                     "the answer reports the edited facts accurately. Log unknown identities and failed calls separately.")
@@ -429,22 +460,27 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         if not key:
             continue
         group = groups.setdefault(key, {"name":name, "observed":set(), "sites":{}, "listings":set()})
-        group["sites"].setdefault(url, _readable_finding(text(item.get("excerpt"))))
+        group["sites"].setdefault(url, _website_excerpt(item.get("excerpt")))
         remember(name + " page", item, ("provider_evidence_ids",))
-    if groups:
+    useful=[]
+    for group in groups.values():
+        for url, excerpt in group["sites"].items():
+            if not excerpt:
+                continue
+            sentences=re.split(r"(?<=[.!?])\s+", _complete_sentences(excerpt))
+            # Scraped menus and video labels can run into a paragraph without
+            # spaces. Prefer the next intact sentence; don't splice source copy.
+            detail=next((line for line in sentences if len(line.split())>=7
+                         and not re.search(r"\b[A-Z]{3,}[a-z]|[a-z][A-Z][a-z]",line)),None)
+            if detail:
+                useful.append((group["name"],url,detail))
+                break
+    if useful:
         doc.add_heading("Useful comparison", 1)
-        visible=[group for group in groups.values() if group["sites"]][:2]
-        for group in visible:
-            _link_detail(doc,"Comparable website",[(group["name"], next(iter(group["sites"])))])
-            excerpt=next((value for value in group["sites"].values() if value), "")
-            if excerpt:
-                match=re.match(r"^(.+?[.!?])(?:\s|$)",excerpt)
-                if match:
-                    _detail(doc,"Detail shown on its site",match[1])
-        if visible:
-            doc.add_paragraph("This comparison shows how other pages present information; it does not explain their placement.")
-        else:
-            doc.add_paragraph("Comparable listings appeared, but their websites were not independently verified. See the appendix.")
+        for name, url, detail in useful[:2]:
+            _link_detail(doc,"Comparable website",[(name,url)])
+            _detail(doc,"Detail shown on its site",detail)
+        doc.add_paragraph("This comparison shows how other pages present information; it does not explain their placement.")
 
     if experimental:
         doc.add_heading("What the controlled test found", 1)
@@ -515,7 +551,7 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     if isinstance(plan, dict):
         for key, label in (("baseline", "Baseline to save"), ("followup", "Follow-up"),
                            ("metrics", "Metrics to track"), ("attribution", "Interpretation")):
-            if value := narrative(_joined(plan.get(key))):
+            if value := _complete_sentences(narrative(_joined(plan.get(key)))):
                 _detail(doc, label, value)
 
     doc.add_page_break()

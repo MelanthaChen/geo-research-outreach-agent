@@ -840,7 +840,8 @@ def create_app(database=None):
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
         from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
-                             EXPERIMENT_FOLLOWUP_PARENTS,next_controlled_report_version,report_admission,matching_report_delivery_authority)
+                             EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,next_controlled_report_version,
+                             report_admission,matching_report_delivery_authority,source_only_parent_eligible)
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -864,6 +865,11 @@ def create_app(database=None):
                 prior_version=next((version for version in CONTROLLED_REPORT_VERSIONS
                                     if (row['result_id'] or '').endswith(':'+version)),None)
                 next_version=next_controlled_report_version(prior_version,row['status'])
+                if next_version==EXPERIMENT_SOURCE_VERSION and request.state.session.get('role')=='ADMIN':
+                    saved=c.scalar(select(jobs.c.result).where(jobs.c.id==row['id']))
+                    if not source_only_parent_eligible(parse(saved)):
+                        next_version=None
+
                 row['business_report_action_allowed'] = (
                     bool(next_version) and (next_version not in EXPERIMENT_FOLLOWUP_PARENTS
                                             or (row['report_id'] and row['stage']==BUSINESS_REVIEW_STAGE)) and

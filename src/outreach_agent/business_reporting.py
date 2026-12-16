@@ -12,7 +12,7 @@ from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 from .report_quality import (
-    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, depth_discovery, depth_evaluation, normalized, observed_competitor, page_copy,
+    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, depth_discovery, depth_evaluation, SOURCE_PROTOCOL, SOURCE_METRICS, normalized, observed_competitor, page_copy,
     page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text, website_narrative,
 )
 from .reporting import _add_table, _clear_document
@@ -133,6 +133,9 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         ("Mean shortlist position when listed","target_position",False),
     ]
 
+    def evaluation_labels(row):
+        return [item for item in annotations if row.get("protocol")!=SOURCE_PROTOCOL or item[1] in SOURCE_METRICS]
+
     def signals(item):
         tested = evaluations.get(text(item.get("id")))
         if not tested:
@@ -149,7 +152,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         if consistent_details:
             return "Review first for clearer answers", "Both comparisons reproduced more of the preselected website details."
         if consistent_discovery:
-            return "Promising in this small test", "Both comparisons improved a shortlist or citation signal."
+            signal = "citation of the supplied page" if tested.get("protocol")==SOURCE_PROTOCOL else "a shortlist or citation signal"
+            return "Promising in this small test", f"Both comparisons improved {signal}."
         return "Defer on experiment evidence", "The two comparisons did not show a consistent benefit."
 
     def held(item):
@@ -237,6 +241,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     normal.font.name = "Aptos"
     normal.font.size = Pt(10)
     normal.paragraph_format.space_after = Pt(5)
+    normal.paragraph_format.keep_together = True
+    normal.paragraph_format.widow_control = True
+    for style in ("Title","Heading 1","Heading 2","Heading 3"):
+        doc.styles[style].paragraph_format.keep_with_next = True
     name = _shown(identity.get("business_name"), "Business identity not established")
     doc.add_heading(name + " | Website recommendations", 0)
     doc.add_paragraph(site or "Official site not established")
@@ -388,13 +396,12 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 _link_detail(doc, "Independent business identity evidence", [
                     (_shown(proof.get("observed_name")) + " · " + _shown(proof.get("observed_address")), url)])
     if depth_questions:
-        doc.add_paragraph("The follow-up collected Exa search results for: " + "; ".join(row["text"] for row in depth_questions)
+        doc.add_paragraph("The expanded search recorded Exa results for: " + "; ".join(row["text"] for row in depth_questions)
                           + " These additional rows have no corresponding AI recommendation measurement.")
     if reason:=text(expanded.get("reason")):
         _detail(doc,"Follow-up search limitation",reason)
     doc.add_paragraph("Appendix A records all captured rankings, citations and readouts with their original timestamps.")
 
-    doc.add_heading("What comparable businesses show", 1)
     groups = {}
     competitors = [*rows(evidence.get("competitors")), *rows(expanded.get("competitors"))]
     competitor_pages = [*rows(evidence.get("competitor_evidence")), *rows(expanded.get("competitor_evidence"))]
@@ -424,51 +431,20 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         group = groups.setdefault(key, {"name":name, "observed":set(), "sites":{}, "listings":set()})
         group["sites"].setdefault(url, _readable_finding(text(item.get("excerpt"))))
         remember(name + " page", item, ("provider_evidence_ids",))
-    if not groups:
-        doc.add_paragraph("No same-question competitor could be verified.")
-    for group in groups.values():
-        doc.add_heading(group["name"], 2)
-        if group["sites"]:
-            _link_detail(doc, "Independently captured website", [(url,url) for url in group["sites"]])
-            for excerpt in dict.fromkeys(group["sites"].values()):
-                if excerpt:
-                    _detail(doc, "What the page shows", excerpt)
-        else:
-            doc.add_paragraph("Seen in an answer or search result; the business’s own site was not independently checked.")
-        for surface, question, position in sorted(group["observed"]):
-            _detail(doc, "OpenAI API" if surface==GROUNDED_PLATFORM else "Exa search", f"#{position} for “{question}”")
-        remaining = sorted(group["listings"] - group["sites"].keys())
-        if remaining:
-            _link_detail(doc, "Listings as returned", [(f"Source {index}",url) for index,url in enumerate(remaining,1)])
     if groups:
-        doc.add_paragraph("Matching listing names are grouped for readability. Placement is not evidence that the website wording caused it.")
-
-    doc.add_heading("What the website already says", 1)
-    understanding=evidence.get("business_understanding")
-    if isinstance(understanding,dict):
-        doc.add_heading("Business facts grounded in the captured pages", 2)
-        if understanding.get("status")!="VALIDATED":
-            doc.add_paragraph("Individual sourced facts are shown, but business understanding and the research sample are not fully validated.")
-        for fact in rows(understanding.get("facts")):
-            if text(fact.get("value")):
-                _detail(doc,_shown(fact.get("kind"),"Observed fact"),text(fact["value"]))
-                remember("Website fact: "+text(fact["value"]),fact)
-        for uncertainty in understanding.get("uncertainties",[]) if isinstance(understanding.get("uncertainties"),list) else []:
-            if text(uncertainty):
-                _detail(doc,"Uncertain",uncertainty)
-    if not findings:
-        doc.add_paragraph("No evidenced findings were supplied.")
-    for finding in findings:
-        doc.add_heading(_shown(finding.get("section")), 2)
-        _detail(doc, "Page", public_url(finding.get("page_url")))
-        gap=_readable_finding(narrative(finding.get("observation")))
-        _detail(doc, "Observed gap", _shown(gap,"No independent description of the site gap remains after evidence checks."))
-        sources(doc, "Source pages", finding, ("evidence_ids","competitor_evidence_ids"))
-        remember("Finding: "+_shown(finding.get("section")), finding)
-        if experimental:
-            discovery_context(doc,finding,"observation")
-        if pending_confirmation(finding.get("owner_confirmation")):
-            _detail(doc, "Owner check", _joined(finding.get("owner_confirmation")) or "Requires confirmation")
+        doc.add_heading("Useful comparison", 1)
+        visible=[group for group in groups.values() if group["sites"]][:2]
+        for group in visible:
+            _link_detail(doc,"Comparable website",[(group["name"], next(iter(group["sites"])))])
+            excerpt=next((value for value in group["sites"].values() if value), "")
+            if excerpt:
+                match=re.match(r"^(.+?[.!?])(?:\s|$)",excerpt)
+                if match:
+                    _detail(doc,"Detail shown on its site",match[1])
+        if visible:
+            doc.add_paragraph("This comparison shows how other pages present information; it does not explain their placement.")
+        else:
+            doc.add_paragraph("Comparable listings appeared, but their websites were not independently verified. See the appendix.")
 
     if experimental:
         doc.add_heading("What the controlled test found", 1)
@@ -501,11 +477,16 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 continue
             _detail(doc,"Question",row["query_text"])
             _detail(doc,"Page",row["target_url"])
+            if row.get("protocol")==SOURCE_PROTOCOL:
+                doc.add_paragraph("Only the page being edited was supplied. No competing pages or web results were available in this test. "
+                                  "Shortlist placement and public ranking are not applicable; we checked whether the answer "
+                                  "cited the page and repeated supported details.")
+
             _add_table(doc,["Measure","Original wording","Proposed wording"],
                        [[label,*[show_metric(row["arms"][arm][key],percent) for arm in ("original","treatment")]]
-                        for label,key,percent in annotations])
+                        for label,key,percent in evaluation_labels(row)])
             for fact in rows(row.get("fact_checks")):
-                if quote:=text(fact.get("quote")):
+                if quote:=text(fact.get("criterion") or fact.get("quote")):
                     _detail(doc,"Detail checked",quote)
             doc.add_paragraph("Two matched answers per version; percentages are descriptive, not general success rates. "
                               "The quote checks do not certify every factual claim, and no live platform ranking was tested.")
@@ -539,8 +520,6 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
 
     doc.add_page_break()
     doc.add_heading("Appendix A · Technical evidence", 1)
-    if audit_entries:
-        _add_table(doc, ["Claim or edit", "Archived sources"], [[label, provenance] for label,provenance in audit_entries])
     doc.add_heading("Captured results and timestamps", 2)
     if not queries:
         doc.add_paragraph("No evidence-based queries were supplied.")
@@ -662,8 +641,11 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _detail(doc,"Model and fixed settings",row["model"]+" · "+"; ".join(f"{key}={value}" for key,value in row["settings"].items()))
             _add_table(doc,["Pair","Arm","Response record","Captured","Matched metrics"],[
                 [str(sample["pair_index"]),sample["condition"],sample["provider_response_id"],sample["captured_at"],
-                 "; ".join(f"{name}={sample['metrics'].get(key)}" for name,key,_ in annotations)]
+                 "; ".join(f"{name}={sample['metrics'].get(key)}" for name,key,_ in evaluation_labels(row))]
                 for sample in row["samples"]])
+            if row.get("protocol")==SOURCE_PROTOCOL:
+                source=row["target_source"]
+                _detail(doc,"Single source snapshot",source["url"]+" · "+source["captured_at"]+" · "+source["snapshot_sha256"])
             for reference in row["references"]:
                 _detail(doc,"Fixed comparison page",reference["url"]+" · "+reference["captured_at"]+" · "+reference["content_sha256"])
             for metric,definition in (row.get("metric_definitions") or {}).items():
@@ -672,6 +654,55 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 if text(limit):
                     doc.add_paragraph(limit,style="List Bullet")
 
+    doc.add_heading("Same-query competitors and website sources",2)
+    if not groups:
+        doc.add_paragraph("No same-question competitor could be verified.")
+    for group in groups.values():
+        doc.add_heading(group["name"], 3)
+        if group["sites"]:
+            _link_detail(doc, "Independently captured website", [(url,url) for url in group["sites"]])
+            for excerpt in dict.fromkeys(group["sites"].values()):
+                if excerpt:
+                    _detail(doc, "What the page shows", excerpt)
+        else:
+            doc.add_paragraph("Seen in an answer or search result; the business’s own site was not independently checked.")
+        for surface, question, position in sorted(group["observed"]):
+            _detail(doc, "OpenAI API" if surface==GROUNDED_PLATFORM else "Exa search", f"#{position} for “{question}”")
+        remaining = sorted(group["listings"] - group["sites"].keys())
+        if remaining:
+            _link_detail(doc, "Listings as returned", [(f"Source {index}",url) for index,url in enumerate(remaining,1)])
+    if groups:
+        doc.add_paragraph("Matching listing names are grouped for readability. Placement is not evidence that the website wording caused it.")
+
+    doc.add_heading("First-party facts and additional findings", 2)
+    understanding=evidence.get("business_understanding")
+    if isinstance(understanding,dict):
+        doc.add_heading("Business facts grounded in the captured pages", 2)
+        if understanding.get("status")!="VALIDATED":
+            doc.add_paragraph("Individual sourced facts are shown, but business understanding and the research sample are not fully validated.")
+        for fact in rows(understanding.get("facts")):
+            if text(fact.get("value")):
+                _detail(doc,_shown(fact.get("kind"),"Observed fact"),text(fact["value"]))
+                remember("Website fact: "+text(fact["value"]),fact)
+        for uncertainty in understanding.get("uncertainties",[]) if isinstance(understanding.get("uncertainties"),list) else []:
+            if text(uncertainty):
+                _detail(doc,"Uncertain",uncertainty)
+    if not findings:
+        doc.add_paragraph("No evidenced findings were supplied.")
+    for finding in findings:
+        doc.add_heading(_shown(finding.get("section")), 2)
+        _detail(doc, "Page", public_url(finding.get("page_url")))
+        gap=_readable_finding(narrative(finding.get("observation")))
+        _detail(doc, "Observed gap", _shown(gap,"No independent description of the site gap remains after evidence checks."))
+        sources(doc, "Source pages", finding, ("evidence_ids","competitor_evidence_ids"))
+        remember("Finding: "+_shown(finding.get("section")), finding)
+        if experimental:
+            discovery_context(doc,finding,"observation")
+        if pending_confirmation(finding.get("owner_confirmation")):
+            _detail(doc, "Owner check", _joined(finding.get("owner_confirmation")) or "Requires confirmation")
+
+    if audit_entries:
+        _add_table(doc, ["Claim or edit", "Archived sources"], [[label, provenance] for label,provenance in audit_entries])
     doc.add_heading("Published source snapshots", 2)
     for key, page in pages.items():
         doc.add_heading(_shown(page.get("title"), "Website source") + f" [{key}]", 2)

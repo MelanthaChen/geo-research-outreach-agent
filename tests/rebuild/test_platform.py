@@ -1817,7 +1817,8 @@ def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_e
     from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION as V5
     assert worker.next_controlled_report_version(V4, 'COMPLETED')==V5
     assert worker.next_controlled_report_version(V4, 'DRAFT_INCOMPLETE') is None
-    assert worker.next_controlled_report_version(V5, 'COMPLETED') is None
+    from outreach_agent.report_quality import EXPERIMENT_SOURCE_VERSION as V6
+    assert worker.next_controlled_report_version(V5, 'COMPLETED') == V6
     with db.transaction() as c:
         saved_v4=dict(c.execute(select(reports).where(reports.c.id==latest['report_id'])).mappings().one())
         c.execute(report_reviews.insert().values(id='v4-old-approval',report_id=saved_v4['id'],document_sha256=saved_v4['sha256'],
@@ -1848,6 +1849,9 @@ def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_e
         assert not archived['is_active'] and archived['document']==saved_v4['document']
         assert dict(c.execute(select(submissions)).mappings().one())==consent_before
         assert worker.report_admission(c,original['id'],expanded['report_id'])['admission_mode']=='controlled'
+    with pytest.raises(ConfigurationBlocked,match='completed expanded search'):
+        worker.run_exact_business_report(db,original['id'],no_engine,version=V6)
+
 
 
 def _depth_case(original):
@@ -1892,8 +1896,9 @@ def test_experiment_depth_docx_keeps_audit_separate_and_does_not_claim_fake_gain
     doc=Document(path)
     paragraphs='\n'.join(p.text for p in doc.paragraphs)
     body,appendix=paragraphs.split('Appendix A · Technical evidence')
-    assert body.count('\n'+competitor['name']+'\n')==1
-    assert 'This is a complete sentence.' in body and 'does not state wh' not in body
+    assert appendix.count('\n'+competitor['name']+'\n')==1
+    assert 'This is a complete sentence.' in appendix and 'does not state wh' not in paragraphs
+    assert 'First-party facts and additional findings' not in body
     assert 'Review first for clearer answers' in body and 'Consumer' not in body
     assert 'depth-evaluation-xyz' not in body and 'depth-evaluation-xyz' in appendix
     assert 'Plan fingerprint' not in body and 'Plan fingerprint' in appendix
@@ -1901,6 +1906,71 @@ def test_experiment_depth_docx_keeps_audit_separate_and_does_not_claim_fake_gain
     assert any('lacks valid responses' in issue for issue in assess_report(result))
     generate_business_report(result,path,Path('templates/company_geo_analysis_report_template.docx'))
     assert 'Review first for clearer answers' not in '\n'.join(p.text for p in Document(path).paragraphs)
+
+
+def test_experiment_source_only_reports_facts_without_rank(tmp_path):
+    from docx import Document
+    from outreach_agent.business_reporting import generate_business_report
+    from outreach_agent.report_quality import (
+        EXPERIMENT_SOURCE_VERSION, SOURCE_PROTOCOL, SOURCE_METRICS, assess_report, depth_evaluation
+    )
+    result,data=_depth_case({'invitation_id':'inv-test','submission_id':'submission-test'})
+    result['report_version']=EXPERIMENT_SOURCE_VERSION
+    evidence=result['report_evidence']
+    candidate=evidence['recommendations'][-1]
+    gold=candidate['original_quote']
+    page=next(row for row in evidence['pages'] if row['id']==candidate['evidence_ids'][0])
+    data.update(protocol=SOURCE_PROTOCOL,mode='source_only_fact_extraction',
+                environment='controlled_single_first_party_context',references=[],
+                fact_checks=[{'id':'gold','page_id':page['id'],'quote':gold,'criterion':'in Cambridge, Massachusetts'}],
+                target_source={'evidence_id':page['id'],'url':candidate['page_url'],
+                    'content_sha256':data['original_sha256'],'snapshot_sha256':page['content_sha256'],
+                    'captured_at':'2026-12-16T14:30:00+00:00'})
+    for sample in data['samples']:
+        outcome=sample['condition']=='treatment'
+        sample['metrics']={key:sample['metrics'][key] for key in SOURCE_METRICS}
+        sample['metrics'].update(emitted_fact_quotes=1,supported_fact_quotes=1,
+                                 required_facts_recovered=['gold'] if outcome else [])
+    for arm in data['arms'].values():
+        for key in set(arm)-set(SOURCE_METRICS)-{'valid_samples'}:
+            del arm[key]
+    for deltas in data['paired_deltas']:
+        for key in set(deltas)-set(SOURCE_METRICS)-{'pair_index'}:
+            del deltas[key]
+    assert depth_evaluation(data,evidence,evidence['identity']['website'])
+    assert not assess_report(result)
+    path=tmp_path/'source-only.docx'
+    generate_business_report(result,path,Path('templates/company_geo_analysis_report_template.docx'))
+    doc=Document(path)
+    paragraphs='\n'.join(p.text for p in doc.paragraphs)
+    assert 'Shortlist placement and public ranking are not applicable' in paragraphs
+    assert 'Single source snapshot' in paragraphs
+    measures=[cell.text for table in doc.tables for row in table.rows for cell in row.cells]
+    assert 'Preselected details reproduced' in measures and 'Mean shortlist position when listed' not in measures
+    data['samples'][0]['metrics']['target_position']=1
+    assert not depth_evaluation(data,evidence,evidence['identity']['website'])
+
+
+def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candidate():
+    from copy import deepcopy
+    from outreach_v2.worker import source_only_parent_eligible,next_controlled_report_version
+    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION
+    result,_=_depth_case({'invitation_id':'inv-test','submission_id':'submission-test'})
+    evidence=result['report_evidence']
+    old=next(row for row in evidence['visibility']['observations'] if row['platform_id']=='exa')
+    new=deepcopy(old)
+    old['status']='UNAVAILABLE'
+    query=next(row for row in evidence['queries'] if row['id']==new['query_id'])
+    depth=evidence['deep_study']
+    depth['expanded_discovery']={'status':'COMPLETE','protocol':'bounded-geo-depth/v1','platform_id':'exa',
+                                  'queries':[query],'observations':[new]}
+    assert not source_only_parent_eligible(result)
+    depth.update(new_candidate_ids=[],evaluations=[])
+    assert source_only_parent_eligible(result)
+    assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'COMPLETED')==EXPERIMENT_SOURCE_VERSION
+    assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'DRAFT_INCOMPLETE') is None
+    new['measured_at']=None
+    assert not source_only_parent_eligible(result)
 
 
 def test_experiment_v3_neutral_docx_and_exact_quote_requirement(tmp_path):

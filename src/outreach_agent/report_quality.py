@@ -20,7 +20,9 @@ EXPERIMENT_V2 = "business-v3-experiment-v2"
 EXPERIMENT_VERSION = "business-v3-experiment-v3"
 EXPERIMENT_REFINEMENT_VERSION = "business-v3-experiment-v4"
 EXPERIMENT_DEPTH_VERSION = "business-v3-experiment-v5"
-EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION)
+EXPERIMENT_SOURCE_VERSION = "business-v3-experiment-v6"
+EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION,
+                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -493,6 +495,8 @@ def controlled_evidence(evidence, site):
 
 
 DEPTH_PROTOCOL = "bounded-geo-depth/v1"
+SOURCE_PROTOCOL = "bounded-geo-source-only/v1"
+SOURCE_METRICS = ("target_source_cited","fact_quote_support","required_fact_coverage")
 DEPTH_METRICS = ("target_listed","target_position","target_reciprocal_rank","target_source_cited",
                  "fact_quote_support","required_fact_coverage")
 
@@ -520,10 +524,16 @@ def depth_discovery(evidence, site):
 
 def depth_evaluation(evaluation, evidence, site):
     """Only promote a complete evaluation that is bound to four unique matched responses."""
-    if (not isinstance(evaluation,dict) or evaluation.get("protocol")!=DEPTH_PROTOCOL
+    if not isinstance(evaluation,dict):
+        return None
+    source_only=evaluation.get("protocol")==SOURCE_PROTOCOL
+    metric_keys=SOURCE_METRICS if source_only else DEPTH_METRICS
+    if (evaluation.get("protocol") not in (DEPTH_PROTOCOL,SOURCE_PROTOCOL)
             or evaluation.get("sampling_protocol")!="outreach-controlled-intervention/v1"
             or evaluation.get("status")!="COMPLETE"
-            or evaluation.get("environment")!="controlled_fixed_document_context"
+            or evaluation.get("environment")!=("controlled_single_first_party_context" if source_only
+                                                else "controlled_fixed_document_context")
+            or (source_only and evaluation.get("mode")!="source_only_fact_extraction")
             or not text(evaluation.get("evaluation_record_id")) or not text(evaluation.get("model"))
             or not all(fingerprint(evaluation.get(key)) for key in (
                 "plan_sha256","original_sha256","treatment_sha256","proposed_copy_sha256"))
@@ -539,8 +549,29 @@ def depth_evaluation(evaluation, evidence, site):
                           for r in rows(evidence.get("queries"))):
         return None
     refs=rows(evaluation.get("references"))
-    if (not refs or any(not public_url(r.get("url")) or not fingerprint(r.get("content_sha256"))
-                       or not parsed_time(r.get("captured_at")) for r in refs)):
+    if source_only:
+        source=evaluation.get("target_source")
+        indexed=page_index(evidence,site)
+        if (evaluation.get("references")!=[] or not isinstance(source,dict)
+                or public_url(source.get("url"))!=public_url(evaluation.get("target_url"))
+                or source.get("content_sha256")!=evaluation["original_sha256"]
+                or not fingerprint(source.get("snapshot_sha256")) or not parsed_time(source.get("captured_at"))
+                or source.get("evidence_id") not in indexed
+                or public_url(indexed[source["evidence_id"]].get("url"))!=public_url(source.get("url"))):
+            return None
+        gold=rows(evaluation.get("fact_checks"))
+        if not gold or len({text(row.get("id")) for row in gold})!=len(gold):
+            return None
+        for row in gold:
+            quote=normalized(row.get("quote"))
+            criterion=normalized(row.get("criterion") or row.get("quote"))
+            if (not text(row.get("id")) or not quote or not criterion or criterion not in quote
+                    or row.get("page_id") not in (edit.get("evidence_ids") or [])
+                    or quote not in normalized(page_copy(indexed.get(row.get("page_id"),{})))
+                    or criterion not in normalized(edit["proposed_copy"])):
+                return None
+    elif not refs or any(not public_url(r.get("url")) or not fingerprint(r.get("content_sha256"))
+                         or not parsed_time(r.get("captured_at")) for r in refs):
         return None
     pairs={};used=set()
     for row in rows(evaluation.get("samples")):
@@ -552,7 +583,20 @@ def depth_evaluation(evaluation, evidence, site):
                 or not provider_id or provider_id in used or not parsed_time(row.get("captured_at"))
                 or not text(row.get("answer")) or not isinstance(metrics,dict)):
             return None
-        for name in DEPTH_METRICS:
+        if source_only:
+            if (any(name in metrics for name in DEPTH_METRICS if name not in SOURCE_METRICS)
+                    or any(name not in metrics for name in SOURCE_METRICS)):
+                return None
+            emitted,supported=metrics.get("emitted_fact_quotes"),metrics.get("supported_fact_quotes")
+            matched=metrics.get("required_facts_recovered")
+            if (type(emitted) is not int or type(supported) is not int or not 0<=supported<=emitted
+                    or not isinstance(matched,list) or any(not text(value) for value in matched)
+                    or len(set(matched))!=len(matched) or not set(matched)<={row["id"] for row in gold}
+                    or metrics["target_source_cited"]!=int(bool(supported))
+                    or metrics["fact_quote_support"]!=(supported/emitted if emitted else None)
+                    or metrics["required_fact_coverage"]!=len(matched)/len(gold)):
+                return None
+        for name in metric_keys:
             val=metrics.get(name)
             if val is None and name in ("target_position","fact_quote_support","required_fact_coverage"):
                 continue
@@ -563,7 +607,7 @@ def depth_evaluation(evaluation, evidence, site):
                     or (name!="target_position" and not 0<=val<=1)):
                 return None
         position=metrics.get("target_position")
-        if (metrics["target_listed"]!=(1 if position else 0)
+        if not source_only and (metrics["target_listed"]!=(1 if position else 0)
                 or not isclose(metrics["target_reciprocal_rank"],1/position if position else 0,abs_tol=1e-6)):
             return None
         pairs[key]=metrics
@@ -572,7 +616,7 @@ def depth_evaluation(evaluation, evidence, site):
     arms=evaluation.get("arms")
     if len(pairs)!=4 or set(deltas)!={1,2} or not isinstance(arms,dict):
         return None
-    for name in DEPTH_METRICS:
+    for name in metric_keys:
         for arm in ("original","treatment"):
             aggregate=arms.get(arm)
             block=aggregate.get(name) if isinstance(aggregate,dict) else None
@@ -619,7 +663,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION)
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -720,7 +764,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
     eligible_edit_ids=set()
-    additional=depth_discovery(evidence,site)[1] if result.get("report_version")==EXPERIMENT_DEPTH_VERSION else ()
+    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION) else ()
     observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in [*observations,*additional]}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
@@ -729,7 +773,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION):
+        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):
@@ -759,7 +803,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         certificate=controlled_evidence(evidence,site)
         if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
             issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
-    if result.get("report_version")==EXPERIMENT_DEPTH_VERSION:
+    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION):
         depth=evidence.get("deep_study")
         if not isinstance(depth,dict):
             issues.append("Document the additional research and disclose which proposed edits were not tested.")

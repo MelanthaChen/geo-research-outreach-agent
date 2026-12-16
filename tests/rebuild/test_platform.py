@@ -1241,7 +1241,8 @@ def test_incomplete_business_report_stays_admin_visible_but_cannot_be_approved_o
     resource='/api/reports/'+report['id']
     assert client.get(resource).status_code==200
     assert client.get(resource+'/review').json()['status']=='INCOMPLETE_DRAFT'
-    assert client.get('/api/research').json()['rows'][0]['report_quality']=='INCOMPLETE_DRAFT'
+    assert client.get('/api/research?q=geoairesume').json()['rows'][0]['report_quality']=='INCOMPLETE_DRAFT'
+    assert not client.get('/api/research?q=nonexistent').json()['rows']
     forbidden=client.post(resource+'/review',headers=headers,
         json={'decision':'APPROVED','document_sha256':report['sha256']})
     assert forbidden.status_code==403 and count(db,report_reviews)==0
@@ -1261,6 +1262,143 @@ def test_incomplete_business_report_stays_admin_visible_but_cannot_be_approved_o
     assert count(db,deliveries)==0
     retry=_adopt_business_report(db,leased,measured=False)
     assert retry==outcome and count(db,reports)==1
+
+
+def test_exact_business_run_starts_once_advances_once_and_holds_new_docx_for_review(db,monkeypatch):
+    from outreach_v2 import worker
+    original=_authorized_leased_job(db)
+    class OriginalEngine:
+        def reconcile(self,key):return _completed_engine_result(original)
+    research_step(db,original,OriginalEngine)
+    current=dict(original)
+    from docx import Document
+    def historical_document(_):
+        document=Document();document.add_paragraph('Historical approved findings')
+        output=io.BytesIO();document.save(output);return output.getvalue()
+    worker.report_step(db,current,renderer=historical_document)
+    with db.transaction() as c:
+        old=dict(c.execute(select(reports).where(reports.c.job_id==original['id'])).mappings().one())
+        c.execute(deliveries.insert().values(id='historical-ledger',report_id=old['id'],recipient=old['recipient'],
+            status='ACCEPTED',provider='MICROSOFT_GRAPH',provider_message_id='historic-id',idempotency_key='historic-send'))
+        c.execute(jobs.update().where(jobs.c.id==original['id']).values(
+            stage='DONE',status='COMPLETED',lease_token=None,lease_until=None,next_attempt_at=None))
+    version_key='outreach-v2:'+original['invitation_id']+':business-v2'
+    envelope=_business_envelope(original)
+    _add_grounded_fixture(envelope)
+    timeline=[]
+    class VersionedEngine:
+        def reconcile(self,key):
+            assert key==version_key
+            timeline.append('reconcile')
+            return None
+        def start_versioned(self,key,payload):
+            timeline.append('start')
+            assert key==version_key and payload=={'report_version':'business-v2',
+                'invitation_id':original['invitation_id'],'submission_id':original['submission_id'],
+                'profile_id':'a','website':envelope['site']}
+            return {'job_id':key,'status':'QUEUED'}
+        def advance(self,key):
+            assert key==version_key
+            timeline.append('advance')
+            return {'job_id':key,'status':'COMPLETED','result':envelope}
+    outcome=worker.run_exact_business_report(db,original['id'],VersionedEngine)
+    assert timeline==['reconcile','start','advance']
+    assert outcome['quality_status']=='READY_FOR_ADMIN_REVIEW' and outcome['review_only'] is True
+    again=worker.run_exact_business_report(db,original['id'],lambda:pytest.fail('Saved report needs no Engine calls'))
+    assert again==outcome
+    monkeypatch.setenv('OUTREACH_REPORT_DELIVERY_ENABLED','true')
+    assert worker.claim(db) is None
+    with db.transaction() as c:
+        archived=c.execute(select(reports).where(reports.c.id==old['id'])).mappings().one()
+        ledger=c.execute(select(deliveries)).mappings().one()
+        assert archived['document']==old['document'] and archived['is_active'] is False
+        assert ledger['report_id']==old['id'] and ledger['provider_message_id']=='historic-id'
+        assert c.scalar(select(jobs.c.stage))==worker.BUSINESS_REVIEW_STAGE
+        assert c.scalar(select(jobs.c.lease_token)) is None
+        c.execute(jobs.update().where(jobs.c.id==original['id']).values(lease_token='test-release-lease'))
+    with pytest.raises(ConfigurationBlocked,match='administrator review only'):
+        worker.delivery_step(db,{**original,'lease_token':'test-release-lease'},
+            lambda:pytest.fail('Review-only versions cannot construct the mail provider'))
+
+
+def test_review_only_reconciles_one_running_execution_and_rejects_other_job(db):
+    from outreach_v2 import worker
+    original=_authorized_leased_job(db)
+    class OriginalEngine:
+        def reconcile(self,key):return _completed_engine_result(original)
+    research_step(db,original,OriginalEngine)
+    with db.transaction() as c:
+        c.execute(jobs.update().where(jobs.c.id==original['id']).values(lease_token=None,lease_until=None))
+    with pytest.raises(LookupError):
+        worker.run_exact_business_report(db,'wrong-job',lambda:pytest.fail('Unknown job must not touch Engine'))
+    class RunningEngine:
+        def reconcile(self,key):return {'job_id':key,'status':'RUNNING'}
+        def start_versioned(self,*_):pytest.fail('Already running version must not resubmit')
+        def advance(self,*_):pytest.fail('Already running version must not be advanced concurrently')
+    result=worker.run_exact_business_report(db,original['id'],RunningEngine)
+    assert result=={'execution_status':'RUNNING','report_id':None,'review_only':True}
+    assert count(db,reports)==0 and count(db,deliveries)==0
+
+
+def test_admin_business_report_requires_confirmation_csrf_and_admin_role(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from fastapi.testclient import TestClient
+    from outreach_v2.app import create_app
+    from outreach_v2.db import admin_users
+    from outreach_v2 import worker
+
+    address='admin@example.org'
+    password='isolated-test-password-strong'
+    encoded=PasswordHasher().hash(password)
+    monkeypatch.setenv('OUTREACH_ADMIN_EMAIL',address)
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',encoded)
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    with db.transaction() as c:
+        c.execute(admin_users.insert().values(id='approver-id',email='approver@example.org',
+            password_hash=encoded,role='APPROVER',status='ACTIVE',created_at=now()))
+    monkeypatch.setattr(worker,'run_exact_business_report',lambda *_:pytest.fail('Rejected route must not run'))
+    client=TestClient(create_app(db))
+    route='/api/admin/research/job-existing/business-report'
+    assert client.post(route,json={'confirm_research':True}).status_code==401
+    admin=client.post('/api/auth/login',json={'email':address,'password':password}).json()
+    assert client.post(route,json={'confirm_research':True}).status_code==403
+    headers={'X-CSRF-Token':admin['csrf']}
+    assert client.post(route,json={'confirm_research':False},headers=headers).status_code==422
+    assert client.post(route,json={'confirm_research':True},headers=headers).status_code==503
+    approver=TestClient(create_app(db))
+    login=approver.post('/api/auth/login',json={'email':'approver@example.org','password':password}).json()
+    assert approver.post(route,json={'confirm_research':True},headers={'X-CSRF-Token':login['csrf']}).status_code==403
+
+
+def _add_grounded_fixture(result):
+    evidence=result['report_evidence'];site=evidence['identity']['website']
+    visibility=evidence['visibility']
+    visibility['platforms'].append({'id':'openai_web_recommendations','label':'OpenAI Responses API with web search',
+                                    'status':'MEASURED','measurement_type':'web_grounded_recommendation'})
+    for query in evidence['queries']:
+        visibility['observations'].append({'platform_id':'openai_web_recommendations','model':'gpt-6-luna',
+            'query_id':query['id'],'measured_at':'2026-12-16T12:00:00+00:00','status':'MEASURED',
+            'measurement_type':'web_grounded_recommendation','source_id':'answer:'+query['id'],
+            'protocol':'openai-grounded-discovery/v1','web_tool_calls':1,
+            'provider_response_id':'resp_'+query['id'],'target_appeared':True,'target_recommended':True,
+            'target_position':1,'mentions':1,'recommendations':1,'citations':1,'cited_urls':[site],
+            'citation_evidence':[{'id':'cite:'+query['id'],'url':site}],
+            'recommendation_entries':[{'position':1,'name':'GeoAIResume','is_target':True,
+                'citation_urls':[site],'evidence_ids':['cite:'+query['id']]}]})
+
+
+def test_grounded_api_recommendations_are_reported_separately_from_search():
+    from outreach_agent.report_quality import assess_report,supported_observations
+    result=_business_envelope({'invitation_id':'inv-test','submission_id':'submission-test'})
+    assert any('Exa web placement alone' in issue for issue in assess_report(result,require_grounded=True))
+    _add_grounded_fixture(result)
+    evidence=result['report_evidence'];site=evidence['identity']['website']
+    visibility=evidence['visibility']
+    queries={query['id'] for query in evidence['queries']}
+    assert len(supported_observations(evidence,site,queries))==6
+    assert not assess_report(result,require_grounded=True)
+    visibility['observations'][-1]['recommendation_entries'][0]['citation_urls']=['https://similar-name.example/']
+    assert len(supported_observations(evidence,site,queries))==5
 
 
 def test_admin_invites_are_one_time_and_role_scoped(db,monkeypatch):

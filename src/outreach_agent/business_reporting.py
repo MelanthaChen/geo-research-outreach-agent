@@ -7,8 +7,8 @@ from docx import Document
 from docx.shared import Inches, Pt
 
 from .report_quality import (
-    assess_report, normalized, page_copy, page_index, pending_confirmation, public_url,
-    report_evidence, rows, supported_observations, text,
+    GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, normalized, observed_competitor, page_copy,
+    page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text,
 )
 from .reporting import _add_table, _clear_document
 
@@ -41,7 +41,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     observations = supported_observations(evidence, site, query_by_id.keys())
     recommendations = rows(evidence.get("recommendations"))
     findings = rows(evidence.get("findings"))
-    issues = assess_report(result)
+    review_only = result.get("report_review_only") is True
+    issues = assess_report(result,require_grounded=review_only)
 
     doc = Document(str(template))
     _clear_document(doc)
@@ -62,6 +63,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         notice.add_run("INCOMPLETE DRAFT · ADMINISTRATOR REVIEW ONLY · DO NOT SEND").bold = True
     else:
         doc.add_paragraph("Evidence checks passed. Administrator approval of this exact document is still required.")
+        if review_only:
+            doc.add_paragraph("Controlled run: administrator review only. No delivery is scheduled.")
 
     doc.add_heading("1. Executive summary", 1)
     _detail(doc, "Business", name + (f" · {identity['location']}" if text(identity.get("location")) else ""))
@@ -90,14 +93,27 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
              _shown(platform.get("reason"), "See the recorded observations for scope.")]
             for platform in platforms
         ])
-    if observations:
-        appeared = sum(obs["target_appeared"] for obs in observations)
-        doc.add_paragraph(f"The target's identified website appeared in {appeared} of {len(observations)} recorded search responses. "
-                          "This sample describes search result placement, not consumer AI answer visibility.")
-    else:
-        doc.add_paragraph("No verified search observations are available for this version. Absence of measurement is not zero visibility.")
-    doc.add_paragraph("AI answer mentions, recommendation frequency, positions and answer citations were not measured in these search responses. "
-                      "A retrieved source URL is not a citation in a consumer AI answer.")
+    search = [item for item in observations if item["platform_id"]==SEARCH_PLATFORM]
+    grounded = [item for item in observations if item["platform_id"]==GROUNDED_PLATFORM]
+    if search:
+        appeared = sum(obs["target_appeared"] for obs in search)
+        doc.add_paragraph(f"The target's website appeared in {appeared} of {len(search)} recorded Exa search responses. "
+                          "This describes search result placement, not AI answer visibility.")
+    if grounded:
+        resolved = [item for item in grounded if type(item.get("target_appeared")) is bool]
+        ranked = [item for item in grounded if type(item.get("target_recommended")) is bool]
+        appeared = sum(item["target_appeared"] for item in resolved)
+        recommended = sum(item["target_recommended"] for item in ranked)
+        doc.add_paragraph(f"OpenAI Responses API with web search: {len(grounded)} captured answers. "
+                          f"Verified target appearance: {appeared}/{len(resolved)} identifiable answers; "
+                          f"verified ranked recommendations: {recommended}/{len(ranked)} resolvable answers. "
+                          "Unresolved answers are excluded from their respective denominators. "
+                          "This is the API configuration shown, not ChatGPT consumer UI, Gemini or Google.")
+    if not observations:
+        doc.add_paragraph("No verified search observations or API answers are available for this version. "
+                          "Absence of measurement is not zero visibility.")
+    doc.add_paragraph("Exa retrieved pages are not answer citations. Do not combine these web-result positions "
+                      "with ranked business recommendations or answer citations from the separate OpenAI API sample.")
 
     doc.add_heading("3. Consumer discovery queries and measured results", 1)
     if not queries:
@@ -106,6 +122,23 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         doc.add_heading(_shown(query.get("text"), "Query not recorded"), 2)
         _detail(doc, "Discovery intent", _shown(query.get("category")) + " · " + _shown(query.get("intent")))
         for obs in (item for item in observations if item["query_id"] == query.get("id")):
+            if obs["platform_id"]==GROUNDED_PLATFORM:
+                position = obs.get("target_position")
+                appeared = obs.get("target_appeared")
+                disposition = (f"Verified target recommendation at position {position}" if position is not None
+                    else "verified target appearance, no confirmed ranked position" if appeared is True
+                    else "no verified target appearance" if appeared is False else "target identity unresolved")
+                doc.add_paragraph(f"OpenAI Responses API with web search · {obs['model']} · {obs['measured_at']} · {disposition}.")
+                _detail(doc,"Answer metrics",
+                    f"{obs['recommendations']} explicitly ranked entries; {obs['citations']} distinct annotated URLs; "
+                    f"verified target mentions: {obs['mentions'] if obs.get('mentions') is not None else 'unresolved'}")
+                _detail(doc,"Observation evidence",obs.get("source_id"))
+                for entry in rows(obs.get("recommendation_entries")):
+                    links = _joined(entry.get("citation_urls"))
+                    doc.add_paragraph(f"{entry['position']}. {entry['name']}"+(f" — {links}" if links else " — no verified citation"))
+                if obs["cited_urls"]:
+                    _detail(doc,"Annotated answer URLs",_joined(obs["cited_urls"]))
+                continue
             position = obs["target_position"]
             result_label = f"Target website at result {position}" if position is not None else "Target website not identified in returned results"
             doc.add_paragraph(f"{obs['platform_id'].upper()} · {obs['measured_at']} · requested top {obs['top_k']} · {result_label}.")
@@ -118,6 +151,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 doc.add_paragraph(f"{hit['rank']}. {title} — {public_url(hit.get('url'))}")
         if not any(item["query_id"] == query.get("id") for item in observations):
             doc.add_paragraph("No usable measurement for this query.")
+        for unavailable in rows(visibility.get("observations")):
+            if unavailable.get("query_id")==query.get("id") and unavailable.get("status")=="UNAVAILABLE" and text(unavailable.get("reason")):
+                label = "OpenAI Responses API" if unavailable.get("platform_id")==GROUNDED_PLATFORM else "Exa"
+                _detail(doc,label+" unavailable",text(unavailable["reason"])[:350])
 
     doc.add_heading("4. Competitor comparison", 1)
     competitors = rows(evidence.get("competitors"))
@@ -127,16 +164,15 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         doc.add_heading(_shown(competitor.get("name")), 2)
         _detail(doc, "Candidate site", public_url(competitor.get("url")))
         query = query_by_id.get(text(competitor.get("query_id")), {})
-        match = next((hit for obs in observations if obs["query_id"] == competitor.get("query_id")
-                      for hit in rows(obs.get("results"))
-                      if not hit["is_target"] and public_url(hit.get("url")) == public_url(competitor.get("url"))
-                      and hit["rank"] == competitor.get("position")), None)
-        if match and competitor.get("observed") is True:
-            _detail(doc, "Observed search result", f"Position {match['rank']} for {_shown(query.get('text'))}")
+        comparison_source = observed_competitor(competitor,observations,site)
+        if comparison_source:
+            label = "Exa search result" if comparison_source==SEARCH_PLATFORM else "OpenAI API answer entry"
+            _detail(doc,label,f"Position {competitor['position']} for {_shown(query.get('text'))}")
         else:
-            doc.add_paragraph("This competitor was not confirmed in the measured same-query results.")
+            doc.add_paragraph("This competitor was not confirmed in the recorded same-query results.")
         if text(competitor.get("content_excerpt")):
-            _detail(doc, "Public excerpt", competitor["content_excerpt"][:650])
+            label = "Model answer excerpt, not independent site copy" if comparison_source==GROUNDED_PLATFORM else "Public excerpt"
+            _detail(doc,label,competitor["content_excerpt"][:650])
         if _joined(competitor.get("information_topics")):
             _detail(doc, "Information communicated", _joined(competitor["information_topics"]))
         if _joined(competitor.get("evidence_ids")):

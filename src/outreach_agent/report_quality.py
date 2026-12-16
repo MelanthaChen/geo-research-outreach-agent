@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 SCHEMA = "geo-business-report/v2"
 RENDERER = "geo-business-report-v2"
+GROUNDED_PLATFORM = "openai_web_recommendations"
+SEARCH_PLATFORM = "exa"
 LEGACY_ISSUE = "This document predates the business evidence checks. Generate a new report from a versioned result."
 
 
@@ -100,13 +102,92 @@ def copy_is_evidence_bound(edit, supporting_pages):
     return set(re.findall(r"\d[\w.]*", copy)) <= set(re.findall(r"\d[\w.]*", source))
 
 
+def _grounded_answer_valid(obs, site):
+    if (obs.get("measurement_type") != "web_grounded_recommendation"
+            or obs.get("protocol")!="openai-grounded-discovery/v1" or obs.get("web_tool_calls")!=1
+            or not text(obs.get("provider_response_id")) or not text(obs.get("model"))):
+        return False
+    annotations = rows(obs.get("citation_evidence"))
+    annotation_urls = {text(item.get("id")): public_url(item.get("url")) for item in annotations}
+    if (not annotation_urls or len(annotation_urls)!=len(annotations) or "" in annotation_urls
+            or "" in annotation_urls.values()):
+        return False
+    cited = obs.get("cited_urls")
+    if (not isinstance(cited,list) or {public_url(url) for url in cited} != set(annotation_urls.values())
+            or type(obs.get("citations")) is not int or obs["citations"]!=len(set(annotation_urls.values()))):
+        return False
+    entries = rows(obs.get("recommendation_entries"))
+    if type(obs.get("recommendations")) is not int or obs["recommendations"] != len(entries):
+        return False
+    positions = set()
+    target_positions = []
+    for entry in entries:
+        position = entry.get("position")
+        if (type(position) is not int or position < 1 or position in positions or not text(entry.get("name"))
+                or (entry.get("is_target") is not None and type(entry["is_target"]) is not bool)):
+            return False
+        positions.add(position)
+        urls = entry.get("citation_urls")
+        if not isinstance(urls,list) or not refs(entry) <= annotation_urls.keys():
+            return False
+        links = {public_url(url) for url in urls}
+        if links != {annotation_urls[key] for key in refs(entry)}:
+            return False
+        if entry.get("is_target") is True:
+            if not any(same_business_site(site,url) for url in links):
+                return False
+            target_positions.append(position)
+    appeared, recommended = obs.get("target_appeared"), obs.get("target_recommended")
+    mentions = obs.get("mentions")
+    if not all(value is None or type(value) is bool for value in (appeared,recommended)):
+        return False
+    if mentions is not None and (type(mentions) is not int or mentions < 0):
+        return False
+    if (appeared is True or target_positions or (mentions or 0)>0) and not any(
+            same_business_site(site,url) for url in annotation_urls.values()):
+        return False
+    if len(target_positions)>1:
+        return appeared is None and recommended is None and obs.get("target_position") is None and mentions is None
+    if target_positions and (recommended is not True or appeared is not True):
+        return False
+    if not target_positions and recommended is True:
+        return False
+    return obs.get("target_position") == (min(target_positions) if target_positions else None)
+
+
+def observed_competitor(item, observations, site):
+    """Return the one grounded observation which supports the comparison."""
+    url = public_url(item.get("url"))
+    if not url or same_business_site(site,url) or item.get("observed") is not True:
+        return None
+    for obs in observations:
+        platform = obs["platform_id"]
+        if obs["query_id"]!=item.get("query_id") or item.get("platform_id",SEARCH_PLATFORM)!=platform:
+            continue
+        if platform==SEARCH_PLATFORM and any(not row["is_target"] and row["rank"]==item.get("position")
+                and public_url(row["url"])==url and row["source_id"] in refs(item)
+                for row in rows(obs.get("results"))):
+            return platform
+        if platform==GROUNDED_PLATFORM:
+            annotations = {row["id"]:public_url(row["url"]) for row in rows(obs.get("citation_evidence"))}
+            compared = refs(item)
+            if compared and compared <= annotations.keys() and any(
+                    row.get("is_target") is False and row.get("position")==item.get("position")
+                    and normalized(row.get("name"))==normalized(item.get("name"))
+                    and compared <= refs(row)
+                    and any(same_business_site(url,annotations[key]) for key in compared)
+                    for row in rows(obs.get("recommendation_entries"))):
+                return platform
+    return None
+
+
 def supported_observations(evidence, site, query_ids):
     visibility = evidence.get("visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
     platforms = {
         text(item.get("id")): item for item in rows(visibility.get("platforms"))
-        if normalized(item.get("id")) == "exa"
-        and item.get("measurement_type") == "search_result_placement"
+        if (text(item.get("id")),item.get("measurement_type")) in {
+            (SEARCH_PLATFORM,"search_result_placement"),(GROUNDED_PLATFORM,"web_grounded_recommendation")}
         and item.get("status") in {"MEASURED", "PARTIAL"}
     }
     valid = []
@@ -117,6 +198,11 @@ def supported_observations(evidence, site, query_ids):
         if (key in seen or platform not in platforms or query not in query_ids
                 or obs.get("status") != "MEASURED" or not parsed_time(obs.get("measured_at"))
                 or not text(obs.get("source_id"))):
+            continue
+        if platform == GROUNDED_PLATFORM:
+            if _grounded_answer_valid(obs,site):
+                seen.add(key)
+                valid.append(obs)
             continue
         found = rows(obs.get("results"))
         top = obs.get("top_k")
@@ -146,7 +232,7 @@ def supported_observations(evidence, site, query_ids):
     return valid
 
 
-def assess_report(result, *, expected_website=None, expected_business=None):
+def assess_report(result, *, expected_website=None, expected_business=None, require_grounded=False):
     evidence = report_evidence(result)
     if evidence is None:
         return (LEGACY_ISSUE,)
@@ -187,13 +273,13 @@ def assess_report(result, *, expected_website=None, expected_business=None):
 
     observations = supported_observations(evidence, site, queries.keys())
     measured_queries = defaultdict(set)
-    search_sources = {}
     for obs in observations:
-        measured_queries[obs["platform_id"]].add(obs["query_id"])
-        for found in rows(obs.get("results")):
-            search_sources[obs["query_id"], found["source_id"]] = found
+        if type(obs.get("target_appeared")) is bool:
+            measured_queries[obs["platform_id"]].add(obs["query_id"])
     if not any(len(covered) >= 3 for covered in measured_queries.values()):
-        issues.append("Capture actual, dated search observations for at least three discovery queries on one supported platform.")
+        issues.append("Capture actual, dated search observations or verified API answers for at least three discovery queries on one supported platform.")
+    if require_grounded and len(measured_queries[GROUNDED_PLATFORM])<3:
+        issues.append("Capture three web-grounded API answers with resolved target identity. Exa web placement alone does not measure recommendation visibility.")
     visibility = evidence.get("visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
     platforms = rows(visibility.get("platforms"))
@@ -202,19 +288,9 @@ def assess_report(result, *, expected_website=None, expected_business=None):
     if not all(label in unsupported_labels for label in ("chatgpt", "gemini", "google")):
         issues.append("Explicitly identify and explain unavailable ChatGPT, Gemini and Google measurements.")
 
-    competitor = False
-    for item in rows(evidence.get("competitors")):
-        competitor_url = public_url(item.get("url"))
-        query = text(item.get("query_id"))
-        if (competitor_url and not same_business_site(site, competitor_url) and text(item.get("name"))
-                and item.get("observed") is True and text(item.get("content_excerpt")) and any(
-                    (found := search_sources.get((query, key))) and not found["is_target"]
-                    and public_url(found["url"]) == competitor_url and found["rank"] == item.get("position")
-                    for key in refs(item)
-                )):
-            competitor = True
-    if not competitor:
-        issues.append("Identify at least one genuine same-query competitor with a public content excerpt tied to the recorded observations.")
+    if not any(text(item.get("content_excerpt")) and observed_competitor(item,observations,site)
+               for item in rows(evidence.get("competitors"))):
+        issues.append("Identify at least one genuine same-query competitor with a grounded excerpt tied to the recorded observations.")
 
     findings = set()
     for item in rows(evidence.get("findings")):

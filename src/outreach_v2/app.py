@@ -836,13 +836,21 @@ def create_app(database=None):
             else:execution={'status':'QUEUED','reason':'Another worker currently holds the durable worker lock'}
         return {**result,'research_execution':execution}
     @app.get('/api/research')
-    def research(request:Request,page:int=1):
+    def research(request:Request,page:int=1,q:str=''):
+        from .worker import BUSINESS_REVIEW_STAGE
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
+                invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
                 reports.c.id.label('report_id'),reports.c.sha256.label('report_sha256'),
                 reports.c.renderer_version,deliveries.c.status.label('delivery_status'),
-                deliveries.c.provider_message_id).join(invitations).outerjoin(reports,
+                deliveries.c.provider_message_id,invitations.c.consent_status,
+                candidate_table.c.fixture,candidate_table.c.suppressed).select_from(jobs).join(
+                    invitations,jobs.c.invitation_id==invitations.c.id).join(
+                    candidate_table,candidate_table.c.id==invitations.c.candidate_id).outerjoin(reports,
                     (reports.c.job_id==jobs.c.id)&reports.c.is_active.is_(True)).outerjoin(deliveries,deliveries.c.report_id==reports.c.id)
+            term=q.strip().lower()[:120]
+            if term:
+                query=query.where(func.lower(invitations.c.company_name).contains(term,autoescape=True))
             rows=[dict(r) for r in c.execute(query.order_by(jobs.c.created_at.desc()).limit(50).offset((max(page,1)-1)*50)).mappings()]
             for row in rows:
                 latest=c.execute(select(report_reviews.c.decision,report_reviews.c.reviewer_email,report_reviews.c.reviewed_at)
@@ -850,8 +858,19 @@ def create_app(database=None):
                     .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first() if row['report_id'] else None
                 row['review_status']=latest['decision'] if latest else ('PENDING_REVIEW' if row['report_id'] else None)
                 row['reviewer_email']=latest['reviewer_email'] if latest else None
+                row['business_report_action_allowed'] = (
+                    request.state.session.get('role')=='ADMIN' and bool(row['result_id'])
+                    and row['stage'] in {'REPORT','DELIVERY','DONE'}
+                    and row['status'] in {'COMPLETED','BLOCKED_CONFIGURATION','RETRY_PENDING','DRAFT_INCOMPLETE'}
+                    and row['consent_status']=='AUTHORIZED' and not row['fixture'] and not row['suppressed']
+                    and row['renderer_version']!=BUSINESS_RENDERER)
+                for internal_field in ('consent_status','fixture','suppressed'):
+                    row.pop(internal_field,None)
+                if row['stage']==BUSINESS_REVIEW_STAGE:
+                    row['delivery_status']='NOT_SCHEDULED'
                 if row['report_id']:
-                    incomplete = (row['renderer_version'] != BUSINESS_RENDERER or row['stage']=='REPORT')
+                    incomplete = (row['renderer_version'] != BUSINESS_RENDERER
+                                  or row['status']=='DRAFT_INCOMPLETE' or row['stage']=='REPORT')
                     row['report_quality'] = 'INCOMPLETE_DRAFT' if incomplete else 'READY_FOR_ADMIN_REVIEW'
                     if incomplete:
                         row['review_status'] = 'INCOMPLETE_DRAFT'
@@ -860,6 +879,25 @@ def create_app(database=None):
                     if not row['report_download_allowed']:
                         row['report_sha256'] = None
             return {'rows':rows}
+    @app.post('/api/admin/research/{job_id}/business-report')
+    async def run_business_report(job_id:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        body=await request.json()
+        if not isinstance(body,dict) or set(body)!={'confirm_research'} or body['confirm_research'] is not True:
+            raise ValueError('Explicit confirmation is required to run one versioned research report')
+        if not db.postgres:
+            return JSONResponse({'error':'This action requires PostgreSQL durable worker locking'},503)
+        from .worker import run_exact_business_report
+        from .integrations import ConfigurationBlocked, OutcomeUncertain
+        with db.worker_lock() as acquired:
+            if not acquired:
+                return JSONResponse({'error':'Another worker is active. Check the same job before retrying.'},409)
+            try:
+                result=await run_in_threadpool(run_exact_business_report,db,job_id)
+            except (ConfigurationBlocked,OutcomeUncertain) as exc:
+                return JSONResponse({'error':str(exc)},409)
+        return result
+
     def report_record_quality(connection, report):
         from .worker import business_approval_issues
         job = dict(connection.execute(select(jobs).where(jobs.c.id==report['job_id'])).mappings().one())

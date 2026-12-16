@@ -255,6 +255,21 @@ class Engine:
         if r.status_code in {401,403}:raise ConfigurationBlocked(f'GEO Engine result GET authorization denied: HTTP {r.status_code}')
         if r.status_code>=400:raise ConfigurationBlocked(f'GEO Engine result GET failed: HTTP {r.status_code}')
         return r.json()
+    def start_versioned(self, key, payload):
+        """Create only the exact authorized version of an existing Engine job."""
+        try:
+            response = self.client.post('/api/v1/integration/outreach-versioned-jobs',
+                headers={'Idempotency-Key':key},json=payload,timeout=httpx.Timeout(120.0,connect=10.0))
+        except httpx.TransportError as exc:
+            raise OutcomeUncertain('Versioned Engine submit outcome uncertain; check the same saved job before retrying') from exc
+        if response.status_code in {401,403}:
+            raise ConfigurationBlocked('Engine did not authorize this exact versioned job or the existing handoff credential')
+        if response.status_code == 404:
+            raise ConfigurationBlocked('Versioned Engine submit unavailable or the original authorized job is missing')
+        if response.status_code >= 400:
+            raise ConfigurationBlocked(f'Versioned Engine submit was rejected: HTTP {response.status_code}')
+        return response.json()
+
     def start(self,key,payload):
         existing=self.reconcile(key)
         if existing:return existing

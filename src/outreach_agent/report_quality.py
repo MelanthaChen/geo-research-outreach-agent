@@ -16,8 +16,9 @@ from urllib.parse import urlsplit
 
 SCHEMA = "geo-business-report/v2"
 EXPERIMENT_V1 = "business-v3-experiment-v1"
-EXPERIMENT_VERSION = "business-v3-experiment-v2"
-EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_VERSION)
+EXPERIMENT_V2 = "business-v3-experiment-v2"
+EXPERIMENT_VERSION = "business-v3-experiment-v3"
+EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -433,7 +434,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version")==EXPERIMENT_VERSION
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -542,6 +543,11 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
+        if result.get("report_version")==EXPERIMENT_VERSION:
+            quote=normalized(item.get("original_quote"))
+            if not quote or not any(public_url(checked_pages[key]["url"])==page_url
+                                    and quote in normalized(page_copy(checked_pages[key])) for key in support):
+                continue
         if guard_narrative and (website_narrative(item.get("proposed_copy"))[1]
                 or not all(website_narrative(item.get(field))[0] for field in (
                     "problem","rationale","validation","placement","implementation"))):

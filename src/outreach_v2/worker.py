@@ -8,20 +8,24 @@ from pathlib import Path
 from sqlalchemy import select,or_,and_,exists
 from .db import jobs,invitations,submissions,candidates,reports,deliveries,worker_runs,events,report_reviews,admin_users,email_templates,now
 from .migrate import dump,parse,sha
-from .consent import (BUSINESS_RESEARCH_STAGE,BUSINESS_EXPERIMENT_RESEARCH_STAGE,BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
+from .consent import (BUSINESS_RESEARCH_STAGE,BUSINESS_EXPERIMENT_RESEARCH_STAGE,
+    BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE,BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
     process,_email_domain_matches_business,_declared_authority)
 from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
 from outreach_agent.report_quality import (
-    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_VERSIONS, LEGACY_ISSUE, RENDERER as BUSINESS_RENDERER, assess_report, report_evidence, same_business_site,
+    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
+    RENDERER as BUSINESS_RENDERER, assess_report, controlled_evidence, report_evidence, same_business_site,
 )
 
 BUSINESS_REPORT_VERSION = EXPERIMENT_VERSION
 BUSINESS_REPORT_VERSIONS = ('business-v2','business-v3',*EXPERIMENT_VERSIONS)
 CONTROLLED_REPORT_VERSIONS = ('business-v3',*EXPERIMENT_VERSIONS)
+EXPERIMENT_FOLLOWUP_PARENTS = {EXPERIMENT_V2:EXPERIMENT_V1,EXPERIMENT_VERSION:EXPERIMENT_V2}
 BUSINESS_RESEARCH_VERSIONS = {BUSINESS_RESEARCH_STAGE:'business-v3',
-    BUSINESS_EXPERIMENT_RESEARCH_STAGE:EXPERIMENT_V1,BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE:BUSINESS_REPORT_VERSION}
+    BUSINESS_EXPERIMENT_RESEARCH_STAGE:EXPERIMENT_V1,BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE:EXPERIMENT_V2,
+    BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE:BUSINESS_REPORT_VERSION}
 BUSINESS_STAGES = {*BUSINESS_RESEARCH_VERSIONS,BUSINESS_REPORT_STAGE}
 BUSINESS_REVIEW_STAGE = 'ADMIN_REVIEW'
 
@@ -545,22 +549,25 @@ def _exact_engine_state(state,key):
 def next_controlled_report_version(prior_version, prior_status):
     if prior_version==EXPERIMENT_VERSION:
         return None
-    if prior_version==EXPERIMENT_V1:
-        return EXPERIMENT_VERSION if prior_status=='DRAFT_INCOMPLETE' else None
+    for followup,parent in EXPERIMENT_FOLLOWUP_PARENTS.items():
+        if prior_version==parent:
+            return followup if prior_status=='DRAFT_INCOMPLETE' else None
     return EXPERIMENT_V1 if prior_version=='business-v3' else 'business-v3'
 
 
-def _require_experiment_v2_parent(c, report, previous, inv, job):
-    # A follow-up reuses only the settled exact v1 draft. A missing artifact,
-    # v1 approval history, or any previous delivery makes it ineligible.
-    _business_result_binding(previous,inv,job,expected_version=EXPERIMENT_V1)
+def _require_experiment_followup_parent(c, report, previous, inv, job, version):
+    # Follow-ups reuse only their immediate intact draft, never an approved
+    # historical file or another company's authorized checkpoint.
+    _business_result_binding(previous,inv,job,expected_version=EXPERIMENT_FOLLOWUP_PARENTS[version])
     if (job['stage']!=BUSINESS_REVIEW_STAGE or job['status']!='DRAFT_INCOMPLETE'
             or job['result_id']!=previous['record_id'] or not report
             or report['id']!=_business_report_id(job['id'],previous)
             or not _valid_report_artifact(dict(report),previous['record_id'])
             or not assess_report(previous,expected_website=inv['website'],expected_business=inv['company_name'],
                                  require_grounded=True)):
-        raise ConfigurationBlocked('The experiment follow-up requires the exact intact v1 incomplete draft')
+        raise ConfigurationBlocked('The experiment follow-up requires the exact intact preceding incomplete draft')
+    if version==EXPERIMENT_VERSION and controlled_evidence(report_evidence(previous),inv['website']) is None:
+        raise ConfigurationBlocked('The analysis follow-up requires a valid saved paired intervention')
     approval=c.scalar(select(report_reviews.c.id).where(report_reviews.c.report_id==report['id'],
                       report_reviews.c.decision=='APPROVED').limit(1))
     delivery=c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==report['id']).limit(1))
@@ -601,7 +608,7 @@ def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=None
     prior_version=parse(saved.result).get('report_version')
     expected=next_controlled_report_version(prior_version,saved.status)
     if version is None:
-        if expected==EXPERIMENT_VERSION:
+        if expected in EXPERIMENT_FOLLOWUP_PARENTS:
             raise ConfigurationBlocked('Explicitly confirm the exact experiment follow-up version')
         version=expected or prior_version
     if (version not in CONTROLLED_REPORT_VERSIONS
@@ -624,7 +631,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
     inv, candidate, current = _require_research_binding(db, job)
     if version not in BUSINESS_REPORT_VERSIONS:
         raise ValueError('Unknown business report version')
-    if version==EXPERIMENT_VERSION and not (review_only or automatic):
+    if version in EXPERIMENT_FOLLOWUP_PARENTS and not (review_only or automatic):
         raise ConfigurationBlocked('The experimental follow-up can be adopted only in administrator review')
     stages = ({BUSINESS_REPORT_STAGE} if automatic else
         {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE} if review_only else {'REPORT','DELIVERY'})
@@ -648,8 +655,8 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
             with db.transaction() as c:
                 active=c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
                 _prior_report_replaceable(c,active,review_only=True,preserve_approved=True)
-                if version==EXPERIMENT_VERSION:
-                    _require_experiment_v2_parent(c,active,existing_result,inv,current)
+                if version in EXPERIMENT_FOLLOWUP_PARENTS:
+                    _require_experiment_followup_parent(c,active,existing_result,inv,current,version)
             completed = _exact_versioned_execution(db,job,inv,current,engine_factory(),version)
             if completed['status'] != 'COMPLETED':
                 return {'execution_status':completed['status'],'report_id':None,'review_only':True}
@@ -661,6 +668,11 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
         if not isinstance(result, dict):
             raise ConfigurationBlocked('The Engine did not return the completed business evidence')
         _business_result_binding(result, inv, current, expected_version=version)
+        if version==EXPERIMENT_VERSION:
+            saved_control=controlled_evidence(report_evidence(existing_result),inv['website'])
+            returned_control=controlled_evidence(report_evidence(result),inv['website'])
+            if not saved_control or not returned_control or dump(saved_control)!=dump(returned_control):
+                raise ConfigurationBlocked('The analysis follow-up must preserve the saved intervention and its exact tested copy')
 
     issues = assess_report(result, expected_website=inv['website'], expected_business=inv['company_name'],
                            require_grounded=review_only)
@@ -701,8 +713,8 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
         if fresh['result'] != current['result'] or fresh['result_id'] != current['result_id']:
             raise ConfigurationBlocked('Research checkpoint changed while the report was rendered')
         old = c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
-        if version==EXPERIMENT_VERSION and not automatic:
-            _require_experiment_v2_parent(c,old,existing_result,invitation,fresh)
+        if version in EXPERIMENT_FOLLOWUP_PARENTS and not automatic:
+            _require_experiment_followup_parent(c,old,existing_result,invitation,fresh,version)
         if old:
             _prior_report_replaceable(c,old,review_only=review_only,preserve_approved=True)
             c.execute(reports.update().where(reports.c.id==old['id']).values(
@@ -858,7 +870,7 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
     if response_selector and job_selector:
         raise ValueError('Ingest the selected response separately before the exact-job invocation')
     if report_version is not None and (report_version not in BUSINESS_REPORT_VERSIONS
-            or report_version==EXPERIMENT_VERSION or not force_report_regeneration):
+            or report_version in EXPERIMENT_FOLLOWUP_PARENTS or not force_report_regeneration):
         raise ValueError('Business report adoption requires the exact forced REPORT mode; use administrator review for the experiment follow-up')
     if stage=='REPORT' and not job_id:raise ValueError('Report-only tick requires an exact job ID')
     if response_selector and job_selector:raise ValueError('A tick cannot ingest and execute at once')

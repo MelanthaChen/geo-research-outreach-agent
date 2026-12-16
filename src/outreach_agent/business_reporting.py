@@ -43,6 +43,17 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     certificate=controlled_evidence(evidence,site) if experimental else None
     recommendations = rows(evidence.get("recommendations"))
     findings = rows(evidence.get("findings"))
+    neutral = bool(certificate and all(
+        row[key]==0 for row in certificate["paired_deltas"]
+        for key in ("citation_count","pawc","visibility_score")
+    ))
+    def tested_edit(item):
+        return bool(certificate and certificate["recommendation_id"]==item.get("id"))
+
+    def review_order(item):
+        # A neutral intervention is not a priority on visibility grounds.
+        return (pending_confirmation(item.get("owner_confirmation")), neutral and tested_edit(item),
+                {"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3))
     review_only = result.get("report_review_only") is True
     issues = assess_report(result,require_grounded=review_only)
 
@@ -106,14 +117,14 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                       f"{len(queries)} discovery queries, "
                       f"{sum(item['platform_id']==SEARCH_PLATFORM for item in observations)} measured web result lists and "
                       f"{sum(item['platform_id']==GROUNDED_PLATFORM for item in observations)} captured grounded API answers.")
+    if neutral:
+        _detail(doc, "Controlled test", f"Keep the current wording on {certificate['target_url']} for now. "
+                "In two matched comparisons the proposed edit did not change target citations or citation visibility. "
+                "This small test does not rule out a benefit for readers. Other edits have not been tested.")
     if recommendations:
-        first = sorted(
-            recommendations,
-            key=lambda item: ({"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3),
-                              pending_confirmation(item.get("owner_confirmation"))),
-        )[0]
+        first = min(recommendations, key=review_order)
         issue=narrative(first.get("problem"))
-        if issue:
+        if issue and not (neutral and tested_edit(first)):
             _detail(doc, "First change to review", issue)
     if issues:
         for issue in issues:
@@ -280,26 +291,28 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _detail(doc, "Owner check", _joined(finding.get("owner_confirmation")) or "Requires confirmation")
 
     doc.add_heading("6. Prioritized, ready-to-implement website modifications", 1)
-    ordered = sorted(recommendations, key=lambda item: (
-        {"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3),
-        pending_confirmation(item.get("owner_confirmation")),
-    ))
+    ordered = sorted(recommendations, key=review_order)
     if not ordered:
         doc.add_paragraph("No actionable edits were supplied.")
     for index, item in enumerate(ordered, 1):
         doc.add_heading(f"Edit {index} · " + _shown(item.get("section")), 2)
         _detail(doc, "Location", public_url(item.get("page_url")))
+        hold = neutral and tested_edit(item)
+        if hold:
+            _detail(doc,"Decision","Defer this edit. Both comparisons were unchanged; do not publish it for visibility alone. "
+                    "The wording and placement below document the tested proposal, not a rollout instruction.")
         if location := narrative(item.get("placement")):
             _detail(doc, "Where to edit", location)
         if action := narrative(item.get("implementation")):
             _detail(doc, "What to change", action)
-        _detail(doc, "Priority / effort", f"{_shown(item.get('priority'))} / {_shown(item.get('effort'))}")
+        priority = "defer" if hold else _shown(item.get('priority'))
+        _detail(doc, "Priority / effort", f"{priority} / {_shown(item.get('effort'))}")
         _detail(doc, "Problem", narrative(item.get("problem")))
         if text(item.get("original_quote")):
             _detail(doc, "Existing wording", item["original_quote"])
         _detail(doc, "Why this may help", narrative(item.get("rationale")))
         if experimental:
-            tested=certificate and certificate["recommendation_id"]==item.get("id")
+            tested=tested_edit(item)
             _detail(doc,"Evidence state","Evaluated in a controlled fixed-context test; no public-site improvement measured"
                     if tested else "Untested optimization hypothesis; no effect is established")
         _detail(doc, "Evidence IDs", _joined(item.get("evidence_ids")))
@@ -309,6 +322,13 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         _detail(doc, "How to check", narrative(item.get("validation")))
         if pending_confirmation(item.get("owner_confirmation")):
             _detail(doc, "Confirm before implementation", _joined(item.get("owner_confirmation")) or "Requires owner confirmation")
+
+        elif experimental:
+            _detail(doc, "Owner check", "No unresolved factual question recorded. Verify the quoted passage and current terms before making a change.")
+        if experimental:
+            _detail(doc,"API retest","Repeat the same linked query with the same web-enabled model and settings. "
+                    "Record identity-resolved recommendation rate, position when ranked, official-site citations and whether "
+                    "the answer reports the edited facts accurately. Log unknown identities and failed calls separately.")
 
     doc.add_heading("7. Proposed replacement content organized by URL", 1)
     by_url = {}
@@ -321,6 +341,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         for item in edits:
             status = "Owner confirmation required" if pending_confirmation(item.get("owner_confirmation")) else (
                 "Proposed copy for review" if issues else "Proposed copy")
+            if neutral and tested_edit(item):
+                status = "Tested wording only · defer"
             doc.add_paragraph(status + " · " + _shown(item.get("section")), style="Heading 3")
             copy=item.get("proposed_copy")
             if experimental and website_narrative(copy)[1]:
@@ -348,6 +370,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _add_table(doc,["Pair: treatment minus original","Target citations","PAWC","Experimental visibility"],
                 [[str(row["pair_index"]),f"{row['citation_count']:+g}",f"{row['pawc']:+.3f}",f"{row['visibility_score']:+.3f}"]
                  for row in certificate["paired_deltas"]])
+            if neutral:
+                doc.add_paragraph("Neither pair showed a change in target citations, PAWC or the displayed visibility score.")
+            if all(row["pawc"]==1 for row in certificate["samples"]):
+                doc.add_paragraph("The original already reached the maximum score in both runs. This metric had no room to register an improvement.")
             doc.add_paragraph("PAWC and the displayed visibility score express the same bounded evaluator signal. "
                               "Two pairs describe only this experiment and do not establish statistical significance or a causal public effect.")
             for item in certificate["samples"]:

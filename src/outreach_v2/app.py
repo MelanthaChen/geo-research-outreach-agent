@@ -839,8 +839,8 @@ def create_app(database=None):
         return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
-        from .worker import (BUSINESS_REVIEW_STAGE, BUSINESS_REPORT_VERSION, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
-                             next_controlled_report_version,report_admission,matching_report_delivery_authority)
+        from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
+                             EXPERIMENT_FOLLOWUP_PARENTS,next_controlled_report_version,report_admission,matching_report_delivery_authority)
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -865,7 +865,8 @@ def create_app(database=None):
                                     if (row['result_id'] or '').endswith(':'+version)),None)
                 next_version=next_controlled_report_version(prior_version,row['status'])
                 row['business_report_action_allowed'] = (
-                    bool(next_version) and (next_version!=BUSINESS_REPORT_VERSION or bool(row['report_id'])) and
+                    bool(next_version) and (next_version not in EXPERIMENT_FOLLOWUP_PARENTS
+                                            or (row['report_id'] and row['stage']==BUSINESS_REVIEW_STAGE)) and
                     request.state.session.get('role')=='ADMIN' and bool(row['result_id'])
                     and row['stage'] in {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE}
                     and row['status'] in {'COMPLETED','BLOCKED_CONFIGURATION','RETRY_PENDING','DRAFT_INCOMPLETE'}
@@ -1384,9 +1385,9 @@ def create_app(database=None):
         if force_regeneration and (not job_selector or body.get('stage')!='REPORT' or max_jobs!=1):
             raise HTTPException(status_code=400,detail='Forced regeneration requires exact-job REPORT mode')
         report_version=body.get('report_version')
-        from .worker import BUSINESS_REPORT_VERSIONS,BUSINESS_REPORT_VERSION
+        from .worker import BUSINESS_REPORT_VERSIONS,EXPERIMENT_FOLLOWUP_PARENTS
         if 'report_version' in body and (report_version not in BUSINESS_REPORT_VERSIONS
-                or report_version==BUSINESS_REPORT_VERSION or not force_regeneration):
+                or report_version in EXPERIMENT_FOLLOWUP_PARENTS or not force_regeneration):
             raise HTTPException(status_code=400,detail='Business report adoption requires exact forced REPORT mode; use administrator review for the experiment follow-up')
         if max_jobs not in {0,1}:
             raise HTTPException(status_code=400,detail='Only one exact response or one exact job is allowed')

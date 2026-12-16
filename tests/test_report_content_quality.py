@@ -86,3 +86,41 @@ def test_render_qa_rejects_stranded_short_final_page():
             "Substantive middle page. " * 40,
             "Short concluding note.",
         ])
+
+
+def test_archived_exa_listing_must_match_exact_provider_and_address_evidence():
+    from copy import deepcopy
+    from hashlib import sha256
+    from outreach_agent.report_quality import _corroborated_target
+
+    url = "https://tourism.example.com/river-house"
+    snippet = "Address: 12 River Road, Example Harbor, Maine 01234"
+    address = "12 River Rd, Example Harbor, ME 01234"
+    captured = "2026-12-16T16:00:00+00:00"
+    match = {"source_id": "exa:result:2", "url": url, "is_target": False,
+             "title": "River House Inn | Tourism Office", "snippet": snippet}
+    search = {"source_id": "exa:result", "provider_request_id": "request-123",
+              "query_id": "one", "measured_at": captured, "results": [match]}
+    evidence = {"id": "proof:one", "verification": "ARCHIVED_EXA_EXACT_LISTING_NAME_FULL_ADDRESS_LOCALITY",
+                "source_observation_id": "openai:obs", "citation_id": "annotation:1",
+                "url": url, "observed_name": "River House Inn", "name_evidence": match["title"],
+                "observed_address": address, "address_evidence": snippet.removeprefix("Address: "),
+                "observed_locality": "Example Harbor", "captured_at": captured,
+                "content_sha256": sha256(snippet.encode()).hexdigest(), "official_website": None,
+                "exa_observation_id": search["source_id"], "exa_result_id": match["source_id"],
+                "exa_request_id": search["provider_request_id"]}
+    obs = {"source_observation_id": "openai:obs", "query_id": "one",
+           "citation_evidence": [{"id": "annotation:1", "url": url}], "identity_evidence": [evidence]}
+    entry = {"name": "River House Inn", "evidence_ids": ["annotation:1"],
+             "identity_resolution": {"basis": "CORROBORATED_THIRD_PARTY_ENTITY", "evidence_ids": ["proof:one"]}}
+    identity = {"business_name": "River House Inn", "address": address, "location": "Example Harbor, ME"}
+    site = "https://river-house.example.com/"
+    assert _corroborated_target(obs, entry, {url}, identity, site, search)
+    assert not _corroborated_target(obs, entry, {url}, identity, site, None)
+    for key, value in [("query_id", "two"), ("provider_request_id", "another"), ("measured_at", "2026-12-16T16:02:00Z")]:
+        assert not _corroborated_target(obs, entry, {url}, identity, site, dict(search, **{key: value}))
+    for key, value in [("title", "The 10 Best Inns near Example Harbor"), ("snippet", "Different address"),
+                       ("url", "https://tourism.example.com/other-house"), ("source_id", "wrong")]:
+        drift = deepcopy(search)
+        drift["results"][0][key] = value
+        assert not _corroborated_target(obs, entry, {url}, identity, site, drift)

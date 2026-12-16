@@ -161,16 +161,75 @@ def fingerprint(value):
     return bool(re.fullmatch(r"[a-fA-F0-9]{64}",text(value)))
 
 
+_ADDRESS_ALIASES = {
+    "rd": "road", "st": "street", "ave": "avenue", "blvd": "boulevard",
+    "dr": "drive", "ln": "lane", "ct": "court", "cir": "circle",
+    "pl": "place", "pkwy": "parkway", "hwy": "highway", "trl": "trail",
+}
+_US_STATES = dict(item.split(":", 1) for item in (
+    "al:alabama|ak:alaska|az:arizona|ar:arkansas|ca:california|co:colorado|ct:connecticut|de:delaware|dc:district of columbia|"
+    "fl:florida|ga:georgia|hi:hawaii|id:idaho|il:illinois|in:indiana|ia:iowa|ks:kansas|ky:kentucky|la:louisiana|"
+    "me:maine|md:maryland|ma:massachusetts|mi:michigan|mn:minnesota|ms:mississippi|mo:missouri|mt:montana|"
+    "ne:nebraska|nv:nevada|nh:new hampshire|nj:new jersey|nm:new mexico|ny:new york|nc:north carolina|"
+    "nd:north dakota|oh:ohio|ok:oklahoma|or:oregon|pa:pennsylvania|ri:rhode island|sc:south carolina|sd:south dakota|"
+    "tn:tennessee|tx:texas|ut:utah|vt:vermont|va:virginia|wa:washington|wv:west virginia|wi:wisconsin|wy:wyoming"
+).split("|"))
+
+
 def _location_key(value):
-    aliases={"rd":"road","st":"street","ave":"avenue","ln":"lane","me":"maine"}
-    return " ".join(aliases.get(token,token) for token in normalized(value).split())
+    return " ".join(_ADDRESS_ALIASES.get(word, _US_STATES.get(word, word)) for word in normalized(value).split())
+
+
+def _entity_heading(value, target):
+    """Exclude roundup/mention headlines; allow ordinary entity descriptors."""
+    first = re.split(r"\s+[|—–]\s+|\s+[-:]\s+", str(value or ""), maxsplit=1)[0].rstrip(":")
+    page, name = (normalized(item).removeprefix("the ") for item in (first, target))
+    if not name:
+        return False
+    if page == name:
+        return True
+    suffix = page.removeprefix(name + " ") if page.startswith(name + " ") else ""
+    return suffix in {"bed and breakfast", "bed breakfast", "lodging", "inn", "hotel",
+                      "restaurant", "destination listing", "official website"}
 
 
 def _citation_locator(value):
     return public_url(value).split("?",1)[0].rstrip("/")
 
 
-def _corroborated_target(obs, entry, links, identity, site):
+def _exa_listing_identity(item, obs, links, identity, search):
+    """Only re-use a verified same-query placement row and its exact listing excerpt."""
+    if (not search or search.get("query_id") != obs.get("query_id")
+            or not search.get("provider_request_id") or search["provider_request_id"] != item.get("exa_request_id")
+            or search["source_id"] != item.get("exa_observation_id")
+            or search["measured_at"] != item.get("captured_at")
+            or item.get("official_website") is not None):
+        return False
+    listing = _citation_locator(item.get("url"))
+    if not listing.startswith("https://") or listing not in {_citation_locator(url) for url in links}:
+        return False
+    candidates = [candidate for candidate in rows(search.get("results"))
+                  if _citation_locator(candidate.get("url")) == listing]
+    if len(candidates) != 1:
+        return False
+    matched = candidates[0]
+    excerpt = text(matched.get("snippet"))
+    witness = text(item.get("address_evidence"))
+    locality = normalized(str(identity.get("location") or "").split(",")[0])
+    address = _location_key(identity.get("address"))
+    # Allow recognized postal aliases, not missing or approximate address data.
+    return bool(excerpt and witness and witness in excerpt
+                and re.match(r"^\d+\b", address) and re.search(r"\b\d{5}(?: \d{4})?\b", address)
+                and address == _location_key(witness) == _location_key(item.get("observed_address"))
+                and locality == normalized(item.get("observed_locality"))
+                and locality and f" {locality} " in f" {normalized(witness)} "
+                and not matched["is_target"] and matched.get("source_id") == item.get("exa_result_id")
+                and matched.get("title") == item.get("name_evidence")
+                and _entity_heading(item.get("name_evidence"), identity.get("business_name"))
+                and sha256(excerpt.encode()).hexdigest() == item.get("content_sha256"))
+
+
+def _corroborated_target(obs, entry, links, identity, site, search=None):
     resolution=entry.get("identity_resolution")
     if not isinstance(resolution,dict) or resolution.get("basis")!="CORROBORATED_THIRD_PARTY_ENTITY":
         return False
@@ -181,26 +240,31 @@ def _corroborated_target(obs, entry, links, identity, site):
     if (not sources or not sources <= indexed.keys() or not source_id or not business
             or normalized(entry.get("name")).removeprefix("the ")!=business):
         return False
+    annotations = {item.get("id"): item.get("url") for item in rows(obs.get("citation_evidence"))}
     for key in sources:
         item=indexed[key]
         website=item.get("official_website")
         address=_location_key(item.get("observed_address"))
         expected_address=_location_key(identity.get("address"))
-        if (text(item.get("source_observation_id"))==source_id
-                and any(_citation_locator(item.get("url"))==_citation_locator(url)
-                        or same_business_site(item.get("url"),url) for url in links)
-                and text(item.get("citation_id")) in refs(entry)
-                and item.get("verification")=="INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK"
+        if (text(item.get("source_observation_id"))!=source_id
+                or text(item.get("citation_id")) not in refs(entry)
+                or _citation_locator(item.get("url")) != _citation_locator(annotations.get(item.get("citation_id")))
+                or business not in normalized(item.get("name_evidence"))
+                or normalized(item.get("observed_name")).removeprefix("the ")!=business
+                or not fingerprint(item.get("content_sha256")) or not parsed_time(item.get("captured_at"))):
+            continue
+        if item.get("verification")=="ARCHIVED_EXA_EXACT_LISTING_NAME_FULL_ADDRESS_LOCALITY":
+            if _exa_listing_identity(item, obs, links, identity, search):
+                return True
+        elif (item.get("verification")=="INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK"
+                and any(_citation_locator(item.get("url"))==_citation_locator(url) for url in links)
                 and text(item.get("observed_locality")) and address
-                and business in normalized(item.get("name_evidence"))
-                and normalized(item.get("observed_name")).removeprefix("the ")==business
-                and fingerprint(item.get("content_sha256")) and parsed_time(item.get("captured_at"))
-                and (same_business_site(site,website) or (address and expected_address and address==expected_address))):
+                and same_business_site(site,website) and address==expected_address):
             return True
     return False
 
 
-def _grounded_answer_valid(obs, site, identity, *, experimental=False):
+def _grounded_answer_valid(obs, site, identity, *, experimental=False, search=None):
     if (obs.get("measurement_type") != "web_grounded_recommendation"
             or obs.get("protocol")!="openai-grounded-discovery/v1"
             or type(obs.get("web_tool_calls")) is not int
@@ -236,7 +300,7 @@ def _grounded_answer_valid(obs, site, identity, *, experimental=False):
             return False
         if entry.get("is_target") is True:
             direct=any(same_business_site(site,url) for url in links)
-            corroborated=experimental and _corroborated_target(obs,entry,links,identity,site)
+            corroborated=experimental and _corroborated_target(obs,entry,links,identity,site,search)
             if not direct and not corroborated:
                 return False
             if experimental and not normalized(entry["name"]).removeprefix("the ")==normalized(
@@ -306,7 +370,8 @@ def supported_observations(evidence, site, query_ids, *, experimental=False):
     identity=identity if isinstance(identity,dict) else {}
     valid = []
     seen = set()
-    for obs in rows(visibility.get("observations")):
+    saved = rows(visibility.get("observations"))
+    for obs in sorted(saved, key=lambda item: item.get("platform_id") != SEARCH_PLATFORM):
         platform, query = text(obs.get("platform_id")), text(obs.get("query_id"))
         key = (platform, query)
         if (key in seen or platform not in platforms or query not in query_ids
@@ -314,7 +379,9 @@ def supported_observations(evidence, site, query_ids, *, experimental=False):
                 or not text(obs.get("source_id"))):
             continue
         if platform == GROUNDED_PLATFORM:
-            if _grounded_answer_valid(obs,site,identity,experimental=experimental):
+            search = next((item for item in valid if item["platform_id"] == SEARCH_PLATFORM
+                           and item["query_id"] == query), None)
+            if _grounded_answer_valid(obs,site,identity,experimental=experimental,search=search):
                 seen.add(key)
                 valid.append(obs)
             continue
@@ -343,7 +410,8 @@ def supported_observations(evidence, site, query_ids, *, experimental=False):
             continue
         seen.add(key)
         valid.append(obs)
-    return valid
+    # Preserve persisted rendering order even though Exa is validated first.
+    return [obs for obs in saved if any(obs is item for item in valid)]
 
 
 def controlled_evidence(evidence, site):

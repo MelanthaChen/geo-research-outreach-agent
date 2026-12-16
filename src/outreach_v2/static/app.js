@@ -231,9 +231,12 @@ function renderDeliveryAuthorityAction(row,target){
 function renderBusinessReportAction(row,target){
  if(currentRole!=='ADMIN'||!row.business_report_action_allowed)return;
  const experimental=row.next_business_report_version?.startsWith('business-v3-experiment-');
- const button=el('button',experimental?'Run controlled experiment':'Run versioned report','secondary');
+ const finalize=row.next_business_report_version==='business-v3-experiment-v3';
+ const button=el('button',finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
  button.onclick=async()=>{
-  if(!confirm(`Generate the controlled report for ${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'}) using this existing authorized job? This may make paid research requests. It will not send email or edit consent.`))return;
+  const scope=`${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'})`;
+  const action=finalize?`Complete the remaining analysis for ${scope}? This preserves the saved comparison without running its samples again.`:`Generate the controlled report for ${scope} using this existing authorized job?`;
+  if(!confirm(`${action} This may make paid research requests. It will not send email or edit consent.`))return;
   button.disabled=true;clearActionFailure(button);
   try{
    const result=await(await api(`admin/research/${encodeURIComponent(row.id)}/business-report`,{method:'POST',body:JSON.stringify({confirm_research:true,report_version:row.next_business_report_version})})).json();

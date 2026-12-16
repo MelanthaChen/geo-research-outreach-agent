@@ -204,7 +204,9 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                     if corroboration.get("id") and public_url(corroboration.get("url")):
                         _detail(doc,"Identity evidence "+str(corroboration["id"]),
                                 public_url(corroboration["url"])+" · "+_shown(corroboration.get("observed_name"))+
-                                " · "+_shown(corroboration.get("observed_address")))
+                                " · "+_shown(corroboration.get("observed_address"))+
+                                (" · matched to an archived Exa listing excerpt"
+                                 if corroboration.get("content_scope")=="ARCHIVED_EXA_RESULT_SNIPPET" else ""))
                 if obs["cited_urls"]:
                     _detail(doc,"Annotated answer URLs",_joined(obs["cited_urls"]))
                 continue

@@ -1524,11 +1524,23 @@ def test_v3_controlled_run_archives_v2_admin_review_without_automatic_claim(db):
         old=dict(c.execute(select(reports).where(reports.c.id==old_info['report_id'])).mappings().one())
         c.execute(jobs.update().values(lease_token=None,lease_until=None))
     assert worker.claim(db,scheduled=True,business_queue=True) is None
+    calls=[]
     class V3:
         def reconcile(self,key):
-            assert key.endswith(':business-v3')
+            assert key=='outreach-v2:'+original['invitation_id']+':business-v3'
+            calls.append(('reconcile',key))
+            return {'job_id':key,'status':'BLOCKED_CONFIGURATION'}
+        def start_versioned(self,*_):
+            pytest.fail('A saved blocked checkpoint must never create another job')
+        def advance(self,key):
+            assert key==calls[0][1]
+            calls.append(('advance',key))
             return {'job_id':key,'status':'COMPLETED','result':_v3_envelope(original)}
     outcome=worker.run_exact_business_report(db,original['id'],V3)
+    assert [action for action,_ in calls]==['reconcile','advance']
+    repeat=worker.run_exact_business_report(db,original['id'],
+        lambda:pytest.fail('An already saved report requires no Engine request'))
+    assert repeat==outcome
     assert outcome['report_id']!=old['id'] and outcome['quality_status']=='READY_FOR_ADMIN_REVIEW'
     with db.transaction() as c:
         preserved=c.execute(select(reports).where(reports.c.id==old['id'])).mappings().one()

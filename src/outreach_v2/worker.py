@@ -536,13 +536,19 @@ def _exact_engine_state(state,key):
 def _exact_versioned_execution(db, job, inv, current, engine, version):
     key = 'outreach-v2:' + inv['id'] + ':' + version
     state = engine.reconcile(key)
+    existing_checkpoint = state is not None
     if state is None:
         _require_research_binding(db,job)
         state = engine.start_versioned(key, {
             'report_version':version,'invitation_id':inv['id'],
             'submission_id':current['submission_id'],'profile_id':inv['candidate_id'],'website':inv['website']})
     _exact_engine_state(state,key)
-    if (state['status'] in {'QUEUED','RETRY_PENDING'}
+    # An explicit administrator action may resume a previously blocked v3
+    # checkpoint after its configuration is repaired. Engine's persisted
+    # request ledger governs any recovery; this never starts a replacement.
+    recoverable_block = (existing_checkpoint and version==BUSINESS_REPORT_VERSION
+                         and state['status']=='BLOCKED_CONFIGURATION')
+    if (recoverable_block or state['status'] in {'QUEUED','RETRY_PENDING'}
             or (version==BUSINESS_REPORT_VERSION and state['status']=='RUNNING' and _engine_run_stale(state))):
         _require_research_binding(db,job)
         state=engine.advance(key)

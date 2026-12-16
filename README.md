@@ -1,22 +1,42 @@
 # GEO Research Outreach
 
-The current application is the authenticated V2 workflow. It filters companies and hotels, validates and selects recipients, generates invitation packages, requires review before ZIP download, records manual send confirmation, ingests Google Forms consent, hands authorized research to the GEO Engine, and generates and delivers reports.
+The research team uses Outreach to select businesses, review invitation packages, record external sends, match consent, and review reports. GEO Engine performs authorized website research. **Downloading a ZIP does not send invitations. Approving a report does not prove delivery.**
 
-## Run locally
+## Start here
+
+| Audience | Read online | Print or share with approved readers |
+| --- | --- | --- |
+| Faculty and research assistants | [User Manual](docs/handoff/user-manual.md) | [PDF](docs/handoff/user-manual.pdf) |
+| Maintaining both services | [Technical and Maintenance Manual](docs/handoff/technical-maintenance-manual.md) | [PDF](docs/handoff/technical-maintenance-manual.pdf) |
+| Project and account owners | [Final Handoff Summary](docs/handoff/final-handoff-summary.md) | [PDF](docs/handoff/final-handoff-summary.pdf) |
+
+This is the shared manual set for Outreach and [GEO Engine](https://github.com/MelanthaChen/geo-engine/tree/geo-handoff-2026-12). Edit the Markdown here rather than maintaining two copies. For this repository's entry points and operational checks see [Outreach operations](docs/operations.md).
+
+## Run an isolated development workspace
+
+Use Python 3.12 or newer and uv. Start in a clean shell at the repository root, with **no inherited service credentials, worker switches, or production database URLs**. The following POSIX example is for a new, disposable local database only. Choose a private password of at least 14 characters when prompted.
 
 ```sh
-uv sync --extra dev --extra gmail --extra cloud
+uv sync --frozen --extra dev --extra gmail --extra cloud
+mkdir -p data
 export OUTREACH_V2_DATABASE_URL=sqlite:///data/outreach_v2.db
-uv run python scripts/run_outreach_v2.py init
-uv run python scripts/run_outreach_v2.py serve --host 127.0.0.1 --port 8020
+export OUTREACH_ADMIN_EMAIL=admin@example.invalid
+export OUTREACH_COOKIE_SECURE=false
+keydir="$(mktemp -d)"
+.venv/bin/python scripts/init_admin_password.py --output "$keydir/admin-password-hash"
+export OUTREACH_ADMIN_PASSWORD_HASH="$(cat "$keydir/admin-password-hash")"
+.venv/bin/python scripts/run_outreach_v2.py serve --host 127.0.0.1 --port 8020
 ```
 
-Set `OUTREACH_ADMIN_EMAIL` and `OUTREACH_ADMIN_PASSWORD_HASH` for administrator login. Keep database URLs, service-account credentials, Graph credentials, and Engine tokens in the environment or hosting secret store.
+Open [the local dashboard](http://127.0.0.1:8020/) and sign in with the local email and the password you just set. An empty list is normal: this initializes tables, not a candidate dataset. Remove the temporary hash file securely and close the shell after use. Secure cookies must stay enabled on hosted HTTPS services.
 
-## Invitation and research operation
+Both `serve` and `init` call database initialization, which can **remove legacy data**. Do not point these commands at a shared database to check connectivity. SQLite does not validate the hosted PostgreSQL worker path. Do not run `tick` as a smoke test: it can ingest responses, invoke paid research or deliver reports when configured.
 
-Use Companies or Hotels filters to find candidates. Review the displayed contact evidence and eligibility before generating an invitation batch. Review each generated package, approve it in the application, then download the approved ZIP. Send invitations through the approved manual mail process and record the actual send evidence in the batch; that record is an operator attestation, not delivery verification.
+## Repository map
 
-Google Forms responses are read through the authenticated Sheets integration. Consent must be affirmative and identity checks must pass before the worker starts a GEO Engine job. Reports are generated from completed Engine results and delivered to the authorized recipient. These operations remain subject to the configured research and report-delivery safeguards.
+- [src/outreach_v2](src/outreach_v2/): FastAPI, dashboard assets, roles, eligibility, batch processing, consent, integrations and worker lifecycle.
+- [src/outreach_agent](src/outreach_agent/): active Forms parsing and report rendering helpers. The older package name does not mean these modules are obsolete.
+- [scripts](scripts/), [templates](templates/) and [tests](tests/): CLI entry points, maintenance utilities, the report template and regression coverage.
+- [render.yaml](render.yaml), [GitHub Actions](.github/workflows/) and [.env.example](.env.example): deployment blueprint, workflow definitions and configuration reference. Review the service branch and the default branch separately.
 
-For deployment, authentication, consent integration, and runtime operations, see the current notes under `docs/`.
+Keep exports, reports, form responses, secrets, screenshots and database copies outside version control. The reviewed application code is on `codex/outreach-platform-rebuild`; the default branch `main` carries separate scheduled workflows. This review branch is not a release or evidence of a live deployment.

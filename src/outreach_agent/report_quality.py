@@ -232,11 +232,30 @@ def supported_observations(evidence, site, query_ids):
     return valid
 
 
+def _semantically_validated(value):
+    return isinstance(value,dict) and value.get("method")=="evidence_bound_llm" and value.get("status")=="VALIDATED"
+
+
+def _competitor_page_matches(item, candidates, observations, target_site):
+    name=normalized(item.get("competitor_name"))
+    references={text(value) for value in item["provider_evidence_ids"] if text(value)} if isinstance(item.get("provider_evidence_ids"),list) else set()
+    if (item.get("status")!="VERIFIED" or not text(item.get("id")) or not name or not references
+            or not public_url(item.get("url")) or not text(item.get("excerpt")) or not parsed_time(item.get("captured_at"))
+            or not re.fullmatch(r"[a-fA-F0-9]{64}",text(item.get("content_sha256")))):
+        return False
+    return any(item.get("query_id")==candidate.get("query_id") and name==normalized(candidate.get("name"))
+               and same_business_site(item["url"],candidate.get("url"))
+               and references <= refs(candidate)
+               and observed_competitor(candidate,observations,target_site)
+               for candidate in candidates)
+
+
 def assess_report(result, *, expected_website=None, expected_business=None, require_grounded=False):
     evidence = report_evidence(result)
     if evidence is None:
         return (LEGACY_ISSUE,)
     issues = []
+    v3=result.get("report_version")=="business-v3"
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -278,7 +297,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
             measured_queries[obs["platform_id"]].add(obs["query_id"])
     if not any(len(covered) >= 3 for covered in measured_queries.values()):
         issues.append("Capture actual, dated search observations or verified API answers for at least three discovery queries on one supported platform.")
-    if require_grounded and len(measured_queries[GROUNDED_PLATFORM])<3:
+    if (require_grounded or v3) and len(measured_queries[GROUNDED_PLATFORM])<3:
         issues.append("Capture three web-grounded API answers with resolved target identity. Exa web placement alone does not measure recommendation visibility.")
     visibility = evidence.get("visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
@@ -292,7 +311,36 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
                for item in rows(evidence.get("competitors"))):
         issues.append("Identify at least one genuine same-query competitor with a grounded excerpt tied to the recorded observations.")
 
+    competitor_page_ids=set()
+    if v3:
+        understanding=evidence.get("business_understanding")
+        facts=rows(understanding.get("facts")) if isinstance(understanding,dict) else []
+        witnessed_facts=set()
+        fact_kinds=set()
+        for fact in facts:
+            support=refs(fact)
+            quote=normalized(fact.get("quote"))
+            if (text(fact.get("id")) and text(fact.get("value")) and normalized(fact.get("kind"))
+                    and support and support <= checked_pages.keys() and quote
+                    and any(quote in normalized(page_copy(checked_pages[key])) for key in support)):
+                witnessed_facts.add(fact["id"])
+                fact_kinds.add(normalized(fact["kind"]))
+        if not _semantically_validated(understanding) or len(witnessed_facts)<3 or len(fact_kinds)<2:
+            issues.append("Complete evidence-bound business understanding with at least three verified facts across two kinds.")
+        if not _semantically_validated(evidence.get("semantic_analysis")):
+            issues.append("Complete validated evidence-grounded analysis. Deterministic placeholders are not a completed analysis.")
+        competitor_page_ids={item["id"] for item in rows(evidence.get("competitor_evidence"))
+            if _competitor_page_matches(item,rows(evidence.get("competitors")),observations,site)}
+        if not competitor_page_ids:
+            issues.append("Capture first-party competitor content linked to an actual discovery result or answer citation.")
+        progress=evidence.get("research_progress")
+        budget=evidence.get("provider_budget")
+        if ((isinstance(progress,dict) and progress.get("unsettled_provider"))
+                or (isinstance(budget,dict) and budget.get("unresolved_provider_usage"))):
+            issues.append("Reconcile the unresolved provider request from its saved checkpoint before approval.")
+
     findings = set()
+    uses_competitor_page=False
     for item in rows(evidence.get("findings")):
         page_url = public_url(item.get("page_url"))
         support = refs(item)
@@ -300,7 +348,13 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
                 and support and support <= checked_pages.keys()
                 and any(public_url(checked_pages[key]["url"]) == page_url for key in support)):
             findings.add((page_url, normalized(item["section"])))
+            refs_for_comparison=item.get("competitor_evidence_ids")
+            if isinstance(refs_for_comparison,list):
+                uses_competitor_page |= bool({text(key) for key in refs_for_comparison} & competitor_page_ids)
+    if v3 and competitor_page_ids and not uses_competitor_page:
+        issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
+    observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in observations}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
         support = refs(item)
@@ -308,6 +362,17 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
+        if v3:
+            related_queries = {text(value) for value in item.get("related_query_ids",[])
+                               if text(value)} if isinstance(item.get("related_query_ids"),list) else set()
+            related_observations = {text(value) for value in item.get("related_observation_ids",[])
+                                    if text(value)} if isinstance(item.get("related_observation_ids"),list) else set()
+            if (item.get("method")!="evidence_bound_llm" or not text(item.get("placement"))
+                    or not text(item.get("implementation")) or len(normalized(item.get("proposed_copy")).split())<30
+                    or not related_queries or not related_queries <= queries.keys()
+                    or not related_observations or not related_observations <= observed_by_id.keys()
+                    or not any(observed_by_id[key] in related_queries for key in related_observations)):
+                continue
         pages = [checked_pages[key] for key in support]
         if any(public_url(page["url"]) == page_url for page in pages) and copy_is_evidence_bound(item, pages):
             edits.add(page_url)

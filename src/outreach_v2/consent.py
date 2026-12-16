@@ -18,6 +18,9 @@ CURRENT_FORM_HEADERS={
  'Invitation Reference','Does your company authorize our research team to conduct the research described above?',
  'Your full name','Your job title','Your business email address','Timestamp'}
 
+BUSINESS_RESEARCH_STAGE = 'BUSINESS_RESEARCH'
+BUSINESS_REPORT_STAGE = 'BUSINESS_REPORT'
+
 def record_owner_identity_binding(db,invitation_id,verified_respondent_email,operator_email):
     """Persist an audited binding between one invitation and a verified account.
 
@@ -94,18 +97,18 @@ def approve_manual_respondent_review(db,submission_id,operator_email,review_note
         c.execute(invitations.update().where(invitations.c.id==inv['id']).values(consent_status='AUTHORIZED'))
         job_id='job-'+sha(inv['id'])[:24];key='outreach-v2:'+inv['id']
         if job:
-            c.execute(jobs.update().where(jobs.c.id==job['id']).values(submission_id=submission_id,status='QUEUED',stage='RESEARCH',
+            c.execute(jobs.update().where(jobs.c.id==job['id']).values(submission_id=submission_id,status='QUEUED',stage=job['stage'],
                 next_attempt_at=stamp,lease_until=None,lease_token=None,error=None,updated_at=stamp))
-        else:_upsert_research_job(c,db,inv,submission_id,stamp)
+        else:_upsert_research_job(c,db,inv,submission_id,stamp,fixture=candidate['fixture'])
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=inv['id'],event='ADMIN_MANUAL_FORM_REVIEW_RESOLVED',
             detail=dump(audit),created_at=stamp))
         return {'status':'AUTHORIZED','submission_id':submission_id,'invitation_id':inv['id'],
             'invitation_reference':inv['reference'],'job_id':job_id,'idempotency_key':key,
             'identity_source':'ADMIN_MANUAL_FORM_REVIEW'}
 
-def _upsert_research_job(c,db,inv,submission_id,stamp):
+def _upsert_research_job(c,db,inv,submission_id,stamp,*,fixture=False):
     db.upsert(c,jobs,[dict(id='job-'+sha(inv['id'])[:24],invitation_id=inv['id'],submission_id=submission_id,
-        status='QUEUED',stage='RESEARCH',idempotency_key='outreach-v2:'+inv['id'],property_id=None,audit_id=None,
+        status='QUEUED',stage='RESEARCH' if fixture else BUSINESS_RESEARCH_STAGE,idempotency_key='outreach-v2:'+inv['id'],property_id=None,audit_id=None,
         opportunity_ids=None,engine_job_id=None,result_id=None,result=None,attempts=0,next_attempt_at=stamp,
         lease_until=None,lease_token=None,error=None,created_at=stamp,started_at=None,completed_at=None,updated_at=stamp)],update=False)
 
@@ -252,9 +255,9 @@ def process(db,row,verified_identity=None,source_response_id=None):
             if status=='AUTHORIZED':
                 job=c.execute(select(jobs).where(jobs.c.invitation_id==inv['id'])).mappings().first()
                 if job:
-                    c.execute(jobs.update().where(jobs.c.id==job['id']).values(submission_id=ident,status='QUEUED',stage='RESEARCH',
+                    c.execute(jobs.update().where(jobs.c.id==job['id']).values(submission_id=ident,status='QUEUED',stage=job['stage'],
                         next_attempt_at=stamp,lease_until=None,lease_token=None,error=None,updated_at=stamp))
-                else:_upsert_research_job(c,db,inv,ident,stamp)
+                else:_upsert_research_job(c,db,inv,ident,stamp,fixture=candidate['fixture'])
                 event='RESPONDENT_CONSENT_AUTO_MATCHED' if audit else status
                 detail=audit or {'reason':reason}
             else:

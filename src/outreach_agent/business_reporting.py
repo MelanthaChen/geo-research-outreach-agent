@@ -64,7 +64,7 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     else:
         doc.add_paragraph("Evidence checks passed. Administrator approval of this exact document is still required.")
         if review_only:
-            doc.add_paragraph("Controlled run: administrator review only. No delivery is scheduled.")
+            doc.add_paragraph("Administrator review only. No delivery is scheduled.")
 
     doc.add_heading("1. Executive summary", 1)
     _detail(doc, "Business", name + (f" · {identity['location']}" if text(identity.get("location")) else ""))
@@ -180,7 +180,27 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         _detail(doc, "Comparison limit", _shown(competitor.get("limitation"),
             "This sample does not establish which content caused the observed placement."))
 
+    for page in rows(evidence.get("competitor_evidence")):
+        if page.get("status")!="VERIFIED":
+            continue
+        doc.add_heading(_shown(page.get("competitor_name"))+" · public website evidence", 2)
+        _detail(doc,"Page",public_url(page.get("url")))
+        _detail(doc,"Observed site content",text(page.get("excerpt"))[:650])
+        _detail(doc,"Linked provider evidence",_joined(page.get("provider_evidence_ids")))
+        if text(page.get("captured_at")):
+            _detail(doc,"Captured",page["captured_at"])
+
     doc.add_heading("5. Website findings and supporting evidence", 1)
+    understanding=evidence.get("business_understanding")
+    if isinstance(understanding,dict):
+        doc.add_heading("Business facts grounded in the captured pages", 2)
+        for fact in rows(understanding.get("facts")):
+            if text(fact.get("value")):
+                _detail(doc,_shown(fact.get("kind"),"Observed fact"),
+                        text(fact["value"])+" ["+_joined(fact.get("evidence_ids"))+"]")
+        for uncertainty in understanding.get("uncertainties",[]) if isinstance(understanding.get("uncertainties"),list) else []:
+            if text(uncertainty):
+                _detail(doc,"Uncertain",uncertainty)
     if not findings:
         doc.add_paragraph("No evidenced findings were supplied.")
     for finding in findings:
@@ -188,6 +208,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         _detail(doc, "Page", public_url(finding.get("page_url")))
         _detail(doc, "Observed gap", finding.get("observation"))
         _detail(doc, "Evidence IDs", _joined(finding.get("evidence_ids")))
+        if _joined(finding.get("competitor_evidence_ids")):
+            _detail(doc,"Competitor evidence used",_joined(finding["competitor_evidence_ids"]))
         if pending_confirmation(finding.get("owner_confirmation")):
             _detail(doc, "Owner check", _joined(finding.get("owner_confirmation")) or "Requires confirmation")
 
@@ -211,6 +233,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _detail(doc, "Existing wording", item["original_quote"])
         _detail(doc, "Why this may help", item.get("rationale"))
         _detail(doc, "Evidence IDs", _joined(item.get("evidence_ids")))
+        if _joined(item.get("related_observation_ids")):
+            _detail(doc, "Discovery observations", _joined(item["related_observation_ids"]))
+        if _joined(item.get("competitor_evidence_ids")):
+            _detail(doc, "Competitor page evidence", _joined(item["competitor_evidence_ids"]))
         _detail(doc, "How to check", item.get("validation"))
         if pending_confirmation(item.get("owner_confirmation")):
             _detail(doc, "Confirm before implementation", _joined(item.get("owner_confirmation")) or "Requires owner confirmation")
@@ -281,6 +307,40 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _detail(doc, "Captured excerpt", excerpt[:650] + ("…" if len(excerpt) > 650 else ""))
     doc.add_paragraph("Website statements are first-party published information. A detected statement has not necessarily been independently verified. "
                       "Search observations report only the query, source, cutoff and capture time shown.")
+    progress=evidence.get("research_progress")
+    if isinstance(progress,dict):
+        stages={key.replace("_"," ").title():text(value) for key,value in progress.items()
+                if isinstance(key,str) and text(value)}
+        if stages:
+            doc.add_heading("Research stage evidence", 2)
+            for label,status in list(stages.items())[:12]:
+                _detail(doc,label,status)
+    budget = evidence.get("provider_budget")
+    if isinstance(budget,dict) and budget.get("currency")=="USD" and budget.get("is_invoice") is False:
+        from math import isfinite
+        def money(value):
+            return f"USD {value:.4f}" if type(value) in {float,int} and isfinite(value) and value>=0 else "Not established"
+        doc.add_heading("Provider requests and estimated usage", 2)
+        _detail(doc,"Estimated known-usage cost",money(budget.get("estimated_usd_by_known_usage")))
+        _detail(doc,"Reserved or accounted budget",money(budget.get("reserved_or_accounted_usd")))
+        _detail(doc,"Configured ceiling",money(budget.get("configured_ceiling_usd")))
+        surfaces=budget.get("surfaces")
+        labels={"exa_search":"Exa search","openai_semantic":"OpenAI evidence analysis",
+                "openai_web_recommendations":"OpenAI web-grounded recommendations"}
+        if isinstance(surfaces,dict):
+            for surface,label in labels.items():
+                counts=surfaces.get(surface)
+                if not isinstance(counts,dict):
+                    continue
+                reserved=counts.get("requests_reserved")
+                settled=counts.get("responses_settled")
+                if type(reserved) is int and type(settled) is int:
+                    _detail(doc,label,f"{reserved} reserved; {settled} settled responses; "
+                            f"{money(counts.get('estimated_usd_by_known_usage'))} estimated known usage")
+        doc.add_paragraph("These are recorded estimates and reservations, not the provider invoice. "
+                          "A reservation alone does not prove a request was sent or billed.")
+        if budget.get("unresolved_provider_usage"):
+            doc.add_paragraph("Some provider usage remains unresolved; do not treat the estimate as a final charge.")
     limitations = evidence.get("limitations") if isinstance(evidence.get("limitations"), list) else []
     for limitation in limitations:
         if text(limitation):

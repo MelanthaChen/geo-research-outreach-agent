@@ -79,7 +79,7 @@ def _answer_value(answer):
         if values:return ', '.join(str(v.get('value','')) for v in values if v.get('value') is not None)
     return ''
 
-def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezone='UTC'):
+def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezone='UTC',submitted_after=None):
     """Convert Forms responses to consent rows, preserving unverified submissions for review."""
     collection=(form.get('settings') or {}).get('emailCollectionType')
     from .consent import REQUIRED_HEADERS
@@ -107,6 +107,10 @@ def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezo
     for response in responses:
         submitted=_utc_datetime(response.get('lastSubmittedTime') or response.get('createTime'))
         if not submitted or submitted<=HISTORICAL_RESPONSE_CUTOFF:continue
+        if submitted_after is not None:
+            created=_utc_datetime(response.get('createTime'))
+            if not created or created<=submitted_after:
+                continue
         respondent=str(response.get('respondentEmail') or '').strip().lower()
         row={}
         for qid,answer in (response.get('answers') or {}).items():
@@ -133,7 +137,7 @@ def verified_form_rows(form,responses,sheet_headers,*,sheet_rows=(),sheet_timezo
     return output
 
 class Sheets:
-    def read(self,*,response_id=None,response_reference=None):
+    def read(self,*,response_id=None,response_reference=None,submitted_after=None):
         from google.oauth2 import service_account
         from google.auth.transport.requests import AuthorizedSession
         encoded=os.environ.get('GEO_RESEARCH_SERVICE_ACCOUNT_JSON_B64')
@@ -182,7 +186,7 @@ class Sheets:
             historical_contract=required_questions.issubset(form_questions) and REQUIRED_HEADERS.issubset(header_set)
             current_contract=current_questions.issubset(form_questions) and CURRENT_FORM_HEADERS.issubset(header_set)
             if historical_contract or current_contract:
-                form_rows=verified_form_rows(form,responses,rows[0],sheet_rows=all_sheet_rows,sheet_timezone=sheet_timezone)
+                form_rows=verified_form_rows(form,responses,rows[0],sheet_rows=all_sheet_rows,sheet_timezone=sheet_timezone,submitted_after=submitted_after)
                 if response_id:
                     form_rows=[r for r in form_rows if (isinstance(r,VerifiedFormResponse) and r.identity.get('response_id')==response_id)
                         or (isinstance(r,UnverifiedFormResponse) and r.response_id==response_id)]
@@ -193,6 +197,8 @@ class Sheets:
                 has_unverified=any(isinstance(r,UnverifiedFormResponse) for r in form_rows)
                 reason='Respondent identity is unavailable; submission was retained for ADMIN review' if has_unverified else None
                 return SheetRead(form_rows,'UNVERIFIED' if has_unverified else 'VERIFIED',reason)
+            if submitted_after is not None:
+                raise ConfigurationBlocked('Future business consent ingestion requires a supported Forms API form contract')
             api_counts=Counter(key for item in responses if (key:=_response_timestamp_key(item)) and key>HISTORICAL_RESPONSE_CUTOFF)
             sheet_keys=[_sheet_timestamp_key(item.get('Timestamp'),sheet_timezone) for item in all_sheet_rows]
             sheet_counts=Counter(key for key in sheet_keys if key)
@@ -205,7 +211,7 @@ class Sheets:
                 if len(fresh_rows)!=1:raise ConfigurationBlocked('Exact invitation reference did not resolve to exactly one response row')
             return SheetRead(fresh_rows,'UNAVAILABLE','Google Form email collection is not VERIFIED')
         except ConfigurationBlocked as exc:
-            if response_id or response_reference:raise
+            if response_id or response_reference or submitted_after is not None:raise
             # Continue processing already-authorized owner fixtures and record
             # ordinary responses as blocked identity, while surfacing the missing
             # verification capability in worker health.
@@ -255,6 +261,19 @@ class Engine:
         if r.status_code in {401,403}:raise ConfigurationBlocked(f'GEO Engine result GET authorization denied: HTTP {r.status_code}')
         if r.status_code>=400:raise ConfigurationBlocked(f'GEO Engine result GET failed: HTTP {r.status_code}')
         return r.json()
+    def start_business(self, key, payload):
+        """Admit a future consent-bound business; no legacy Engine job is needed."""
+        try:
+            response=self.client.post('/api/v1/integration/outreach-business-jobs',
+                headers={'Idempotency-Key':key},json=payload,timeout=httpx.Timeout(120.0,connect=10.0))
+        except httpx.TransportError as exc:
+            raise OutcomeUncertain('Business Engine submit outcome uncertain; reconcile the same durable job') from exc
+        if response.status_code in {401,403}:
+            raise ConfigurationBlocked('Engine did not authorize the business profile, the handoff credential, or this pipeline')
+        if response.status_code>=400:
+            raise ConfigurationBlocked(f'Business Engine submit was rejected: HTTP {response.status_code}')
+        return response.json()
+
     def start_versioned(self, key, payload):
         """Create only the exact authorized version of an existing Engine job."""
         try:

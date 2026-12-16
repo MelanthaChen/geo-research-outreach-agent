@@ -8,7 +8,8 @@ from pathlib import Path
 from sqlalchemy import select,or_,and_,exists
 from .db import jobs,invitations,submissions,candidates,reports,deliveries,worker_runs,events,report_reviews,admin_users,email_templates,now
 from .migrate import dump,parse,sha
-from .consent import process,_email_domain_matches_business,_declared_authority
+from .consent import (BUSINESS_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
+    process,_email_domain_matches_business,_declared_authority)
 from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
@@ -16,7 +17,9 @@ from outreach_agent.report_quality import (
     LEGACY_ISSUE, RENDERER as BUSINESS_RENDERER, assess_report, report_evidence, same_business_site,
 )
 
-BUSINESS_REPORT_VERSION = 'business-v2'
+BUSINESS_REPORT_VERSION = 'business-v3'
+BUSINESS_REPORT_VERSIONS = {'business-v2',BUSINESS_REPORT_VERSION}
+BUSINESS_STAGES = {BUSINESS_RESEARCH_STAGE,BUSINESS_REPORT_STAGE}
 BUSINESS_REVIEW_STAGE = 'ADMIN_REVIEW'
 
 def later(seconds):return (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat()
@@ -24,7 +27,7 @@ def transition(c,job_id,**values):
     c.execute(jobs.update().where(jobs.c.id==job_id).values(updated_at=now(),**values))
     c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=job_id,event=values.get('status') or values.get('stage') or 'UPDATED',detail=dump({k:v for k,v in values.items() if k not in {'result','lease_token'}}),created_at=now()))
 
-def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,controlled=False,force_report_regeneration=False,business_review_only=False):
+def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,controlled=False,force_report_regeneration=False,business_review_only=False,business_queue=False):
     if business_review_only and (not job_id or not idempotency_key or stage!='REPORT'):
         raise ValueError('Versioned research requires the exact existing Outreach job')
     research_only=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').strip().lower()=='true'
@@ -36,7 +39,6 @@ def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,contr
     # research and delivery switches gate those side-effecting stages before
     # a lease or attempt counter is changed.
     if job_id or idempotency_key:
-        if controlled and stage=='RESEARCH' and not research_only:return None
         if stage=='DELIVERY' and not delivery_enabled:return None
     if job_id and idempotency_key:
         with db.transaction() as c:
@@ -50,25 +52,35 @@ def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,contr
                 or_(jobs.c.next_attempt_at.is_(None),jobs.c.next_attempt_at<=now())])
         if not force_report_regeneration:
             eligible.append(jobs.c.status!='DRAFT_INCOMPLETE')
-        if scheduled or research_only or business_review_only:
+        if scheduled or research_only or business_review_only or business_queue:
             eligible.append(exists(select(submissions.c.id).select_from(
                 invitations.join(submissions,submissions.c.invitation_id==invitations.c.id)
                     .join(candidates,candidates.c.id==invitations.c.candidate_id)).where(
                     invitations.c.id==jobs.c.invitation_id,submissions.c.id==jobs.c.submission_id,
                     invitations.c.consent_status=='AUTHORIZED',submissions.c.status=='AUTHORIZED',
                     submissions.c.authorization=='YES',candidates.c.fixture.is_(False),candidates.c.suppressed.is_(False))))
+        if scheduled and not business_queue:
+            eligible.append(jobs.c.stage.not_in(BUSINESS_STAGES))
         if scheduled and not research_only:
             eligible.append(jobs.c.stage!='RESEARCH')
         if scheduled and not delivery_enabled:
             eligible.append(jobs.c.stage!='DELIVERY')
         if job_id:eligible.append(jobs.c.id==job_id)
         if idempotency_key:eligible.append(jobs.c.idempotency_key==idempotency_key)
-        if business_review_only:
+        if business_queue:
+            eligible.append(jobs.c.stage.in_(BUSINESS_STAGES))
+        elif business_review_only:
             eligible.append(jobs.c.stage.in_(['REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE]))
         elif force_report_regeneration:
             eligible.append(jobs.c.stage.in_(['REPORT','DELIVERY']))
+        elif stage=='RESEARCH':
+            allowed=['RESEARCH'] if research_only or not controlled else []
+            if not controlled or os.getenv('OUTREACH_BUSINESS_WORKER_ENABLED','false').lower()=='true':
+                allowed.append(BUSINESS_RESEARCH_STAGE)
+            eligible.append(jobs.c.stage.in_(allowed))
         elif stage:eligible.append(jobs.c.stage==stage)
-        row=c.execute(select(jobs).where(*eligible).order_by(jobs.c.created_at).limit(1)).mappings().first()
+        order=(jobs.c.next_attempt_at.asc().nulls_first(),jobs.c.created_at) if business_queue else (jobs.c.created_at,)
+        row=c.execute(select(jobs).where(*eligible).order_by(*order).limit(1)).mappings().first()
         if not row:return None
         token=uuid.uuid4().hex
         claimed_stage=row['stage']
@@ -222,6 +234,30 @@ def _verified_research_submission(db,inv,submission):
         and bool(binding.get('recorded_at'))
     )
 
+def _research_profile(inv,candidate,job,submission):
+    binding=parse(inv.get('authority')).get('owner_identity_binding') or {}
+    return {'profile_id':inv['candidate_id'],'profile_version':inv['id'],'invitation_id':inv['id'],
+        'invitation_recipient':inv['recipient'],
+        'profile_type':'owner_controlled_test' if candidate['fixture'] else ('hotel_property' if candidate['kind']=='hotel' else 'business_company'),
+        'identity':{'name':inv['company_name'],'website':inv['website'],'industry':candidate['industry'],'location':candidate['location']},
+        'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v3' if submission.get('interest')=='NOT_ASKED' else 'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':submission.get('interest'),'research_authorization':submission.get('authorization'),'representative_email':submission.get('representative_email'),
+            'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='GOOGLE_FORMS_VERIFIED' else None),
+            'manual_form_review':({'provider':'ADMIN_MANUAL_FORM_REVIEW','response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='ADMIN_MANUAL_FORM_REVIEW' else None),
+            'invitation_form_match':({
+                'provider':'INVITATION_AND_FORM_CONSENT_MATCH',
+                'invitation_reference':inv['reference'],'invitation_recipient':inv['recipient'],
+                'website':inv['website'],'submitted_business_email':submission.get('representative_email'),
+                'email_match':((parse(submission.get('raw')) or {}).get('automatic_identity_consent_match') or {}).get('email_match'),
+                'respondent_name':submission.get('representative_name'),
+                'respondent_role':submission.get('representative_role'),
+                'authority_basis':((parse(submission.get('raw')) or {}).get('automatic_identity_consent_match') or {}).get('authority_basis'),
+                'research_authorization':'YES',
+                'mailbox_ownership_verified':False,'google_identity_verified':False,
+                'source_response_id':(parse(submission.get('raw')) or {}).get('source_response_id')}
+                if submission.get('identity_provider')=='INVITATION_AND_FORM_CONSENT_MATCH' else None),
+            'owner_identity_binding':binding},
+        }
+
 def research_step(db,job,engine_factory):
     with db.transaction() as c:inv,candidate=context(c,job)
     research_enabled=os.environ.get('GEO_OUTREACH_RESEARCH_ENABLED','').lower()=='true'
@@ -229,7 +265,6 @@ def research_step(db,job,engine_factory):
         submission=dict(c.execute(select(submissions).where(submissions.c.id==job['submission_id'])).mappings().one())
     if submission.get('authorization')!='YES' or not _verified_research_submission(db,inv,submission):
         raise PermissionError('Research requires explicit YES consent and a valid invitation/business match or audited ADMIN resolution')
-    binding=parse(inv.get('authority')).get('owner_identity_binding') or {}
     engine=engine_factory()
     # Reconciliation is a read-only GET. Always allow it so an Engine result
     # completed under its own authorization can advance to report generation.
@@ -237,27 +272,7 @@ def research_step(db,job,engine_factory):
     if result is None:
         if not research_enabled:
             raise ConfigurationBlocked('GEO research execution is disabled; no existing Engine job is available to reconcile')
-        payload={'profile_id':inv['candidate_id'],'profile_version':inv['id'],'invitation_id':inv['id'],
-            'invitation_recipient':inv['recipient'],
-            'profile_type':'owner_controlled_test' if candidate['fixture'] else ('hotel_property' if candidate['kind']=='hotel' else 'business_company'),
-            'identity':{'name':inv['company_name'],'website':inv['website'],'industry':candidate['industry'],'location':candidate['location']},
-            'consent':{'status':'VERIFIED','consent_id':job['submission_id'],'version':'outreach-consent-v3' if submission.get('interest')=='NOT_ASKED' else 'outreach-consent-v2','research_scope':'Read-only public website analysis and model-based research; no website modifications or monitoring','submission_id':job['submission_id'],'invitation_reference':inv['reference'],'scope_website':inv['website'],'research_interest':submission.get('interest'),'research_authorization':submission.get('authorization'),'representative_email':submission.get('representative_email'),
-                'verified_identity':({'provider':submission.get('identity_provider'),'email':submission.get('identity_verified_email'),'response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='GOOGLE_FORMS_VERIFIED' else None),
-                'manual_form_review':({'provider':'ADMIN_MANUAL_FORM_REVIEW','response_id':submission.get('identity_reference')} if submission.get('identity_provider')=='ADMIN_MANUAL_FORM_REVIEW' else None),
-                'invitation_form_match':({
-                    'provider':'INVITATION_AND_FORM_CONSENT_MATCH',
-                    'invitation_reference':inv['reference'],'invitation_recipient':inv['recipient'],
-                    'website':inv['website'],'submitted_business_email':submission.get('representative_email'),
-                    'email_match':((parse(submission.get('raw')) or {}).get('automatic_identity_consent_match') or {}).get('email_match'),
-                    'respondent_name':submission.get('representative_name'),
-                    'respondent_role':submission.get('representative_role'),
-                    'authority_basis':((parse(submission.get('raw')) or {}).get('automatic_identity_consent_match') or {}).get('authority_basis'),
-                    'research_authorization':'YES',
-                    'mailbox_ownership_verified':False,'google_identity_verified':False,
-                    'source_response_id':(parse(submission.get('raw')) or {}).get('source_response_id')}
-                    if submission.get('identity_provider')=='INVITATION_AND_FORM_CONSENT_MATCH' else None),
-                'owner_identity_binding':binding},
-            }
+        payload=_research_profile(inv,candidate,job,submission)
         result=engine.start(job['idempotency_key'],payload)
     if research_enabled and result.get('status') in {'QUEUED','RUNNING','RETRY_PENDING','BLOCKED_CONFIGURATION'}:
         result=engine.advance(job['idempotency_key'])
@@ -391,13 +406,15 @@ def _business_report_id(job_id, result):
     return 'report-' + sha(f"{job_id}:{result['record_id']}:{BUSINESS_RENDERER}:{evidence_hash}")[:24]
 
 
-def _business_result_binding(result, inv, job):
+def _business_result_binding(result, inv, job, *, expected_version=None):
     consent = result.get('consent_evidence')
-    if (report_evidence(result) is None or result.get('report_version') != BUSINESS_REPORT_VERSION
+    version=result.get('report_version')
+    if (report_evidence(result) is None or version not in BUSINESS_REPORT_VERSIONS
+            or (expected_version is not None and version!=expected_version)
             or result.get('contract_version') not in {'geo-research-integration/v1', 'geo-research-integration/v2'}
             or _test_only_result(result) or not result.get('record_id')
             or result.get('source_profile_id') != inv['candidate_id']
-            or result.get('source_profile_version') != inv['id'] + ':' + BUSINESS_REPORT_VERSION
+            or result.get('source_profile_version') != inv['id'] + ':' + version
             or not job.get('property_id') or str(result.get('property_id')) != str(job['property_id'])
             or not isinstance(consent, dict)
             or consent.get('invitation_id') != inv['id']
@@ -427,7 +444,7 @@ def business_approval_issues(report, job, inv):
                          require_grounded=job['stage']==BUSINESS_REVIEW_STAGE)
 
 
-def _require_research_binding(db, job):
+def _require_research_binding(db, job, *, include_submission=False):
     with db.transaction() as c:
         inv, candidate = context(c,job)
         current = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
@@ -435,7 +452,7 @@ def _require_research_binding(db, job):
             submissions.c.id==current['submission_id'])).mappings().one())
     if submission['invitation_id']!=inv['id'] or not _verified_research_submission(db,inv,submission):
         raise PermissionError('An exact, currently authorized invitation and consent record is required')
-    return inv, candidate, current
+    return (inv,candidate,current,submission) if include_submission else (inv,candidate,current)
 
 
 def _prior_report_replaceable(c, report, *, review_only):
@@ -452,27 +469,88 @@ def _prior_report_replaceable(c, report, *, review_only):
         raise ConfigurationBlocked('Cannot supersede an existing report with invalid integrity')
 
 
-def _exact_versioned_execution(db, job, inv, current, engine):
-    key = 'outreach-v2:' + inv['id'] + ':' + BUSINESS_REPORT_VERSION
+def business_research_step(db,job,engine_factory):
+    """Checkpoint one provider-bounded Engine advance for a new eligible invitation."""
+    inv,candidate,current,submission=_require_research_binding(db,job,include_submission=True)
+    if current['stage']!=BUSINESS_RESEARCH_STAGE or candidate['fixture'] or current.get('result_id'):
+        raise ConfigurationBlocked('Only a new authorized business job may use normal business research')
+    key=current['idempotency_key']+':'+BUSINESS_REPORT_VERSION
+    if current.get('engine_job_id') not in {None,'',key}:
+        raise ConfigurationBlocked('The original Engine job differs from this business job')
+    engine=engine_factory()
+    state=engine.reconcile(key)
+    if state is None:
+        if current.get('engine_job_id'):
+            raise ConfigurationBlocked('The saved Engine job could not be found; no replacement was submitted')
+        _require_research_binding(db,job)
+        state=engine.start_business(key,{**_research_profile(inv,candidate,current,submission),
+                                        'report_version':BUSINESS_REPORT_VERSION})
+    _exact_engine_state(state,key)
+    if (state['status'] in {'QUEUED','RETRY_PENDING','BLOCKED_CONFIGURATION'}
+            or (state['status']=='RUNNING' and _engine_run_stale(state))):
+        # If submit settled before the worker stopped, the next turn resumes
+        # the exact Engine key and never creates a replacement.
+        _require_research_binding(db,job)
+        state=engine.advance(key)
+        _exact_engine_state(state,key)
+    status=state['status']
+    property_id=str(state.get('property_id') or current.get('property_id') or '') or None
+    if current.get('property_id') and str(current['property_id'])!=property_id:
+        raise ConfigurationBlocked('The versioned Engine property changed')
+    values={'status':status,'engine_job_id':key,'property_id':property_id,
+        'audit_id':str(state.get('audit_id') or '') or None,
+        'started_at':current.get('started_at') or now(),
+        'error':('Versioned Engine job needs attention; open its saved diagnostics.' if status in {'FAILED','BLOCKED_CONFIGURATION'} else None),
+        'next_attempt_at':later(300 if status in {'RUNNING','BLOCKED_CONFIGURATION'} else 120)}
+    if status=='COMPLETED':
+        result=state.get('result')
+        if not isinstance(result,dict):
+            raise ConfigurationBlocked('The completed Engine job omitted its persisted business result')
+        _business_result_binding(result,inv,current|values,expected_version=BUSINESS_REPORT_VERSION)
+        values.update(result=dump(result),result_id=result['record_id'],stage=BUSINESS_REPORT_STAGE,
+                      completed_at=now(),next_attempt_at=now())
+    with db.transaction(serialized=True) as c:
+        exact,_=context(c,job)
+        binding=dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
+        if binding['submission_id']!=submission['id'] or exact['website']!=inv['website']:
+            raise PermissionError('The authorized research binding changed before the checkpoint')
+        transition(c,job['id'],**values)
+    return status
+
+
+def _engine_run_stale(state):
+    try:
+        stamp=datetime.fromisoformat(str(state.get('updated_at') or '').replace('Z','+00:00'))
+        return stamp.tzinfo is not None and datetime.now(timezone.utc)-stamp>timedelta(minutes=5)
+    except ValueError:
+        return False
+
+
+def _exact_engine_state(state,key):
+    if not isinstance(state,dict) or state.get('job_id')!=key:
+        raise ConfigurationBlocked('Engine did not return the exact versioned job')
+    if state.get('status') not in {'QUEUED','RUNNING','RETRY_PENDING','COMPLETED','BLOCKED_CONFIGURATION','FAILED'}:
+        raise ConfigurationBlocked('Engine returned an unknown versioned job state')
+
+
+def _exact_versioned_execution(db, job, inv, current, engine, version):
+    key = 'outreach-v2:' + inv['id'] + ':' + version
     state = engine.reconcile(key)
     if state is None:
         _require_research_binding(db,job)
         state = engine.start_versioned(key, {
-            'report_version':BUSINESS_REPORT_VERSION,'invitation_id':inv['id'],
+            'report_version':version,'invitation_id':inv['id'],
             'submission_id':current['submission_id'],'profile_id':inv['candidate_id'],'website':inv['website']})
-    if not isinstance(state,dict) or state.get('job_id')!=key:
-        raise ConfigurationBlocked('Engine did not return the exact versioned job')
-    if state.get('status') in {'QUEUED','RETRY_PENDING'}:
+    _exact_engine_state(state,key)
+    if (state['status'] in {'QUEUED','RETRY_PENDING'}
+            or (version==BUSINESS_REPORT_VERSION and state['status']=='RUNNING' and _engine_run_stale(state))):
         _require_research_binding(db,job)
-        state = engine.advance(key)
-        if not isinstance(state,dict) or state.get('job_id')!=key:
-            raise ConfigurationBlocked('Engine returned a different versioned job after advance')
-    if state.get('status') not in {'QUEUED','RUNNING','RETRY_PENDING','COMPLETED','BLOCKED_CONFIGURATION','FAILED'}:
-        raise ConfigurationBlocked('Engine returned an unknown versioned job state')
+        state=engine.advance(key)
+        _exact_engine_state(state,key)
     return state
 
 
-def run_exact_business_report(db, job_id, engine_factory=Engine):
+def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=BUSINESS_REPORT_VERSION):
     """Run at most one advance of one already-authorized job for admin review only."""
     with db.transaction() as c:
         key=c.scalar(select(jobs.c.idempotency_key).where(jobs.c.id==job_id))
@@ -483,36 +561,41 @@ def run_exact_business_report(db, job_id, engine_factory=Engine):
     if not job:
         raise ConfigurationBlocked('This job is not eligible for review-only versioned research or is already being processed')
     try:
-        return business_report_step(db,job,engine_factory,review_only=True)
+        return business_report_step(db,job,engine_factory,review_only=True,version=version)
     finally:
         with db.transaction() as c:
             c.execute(jobs.update().where(jobs.c.id==job_id,jobs.c.lease_token==job['lease_token']).values(
                 lease_until=None,lease_token=None))
 
 
-def business_report_step(db, job, engine_factory, *, review_only=False):
+def business_report_step(db, job, engine_factory, *, review_only=False, version=BUSINESS_REPORT_VERSION, automatic=False):
     """Read-adopt an existing result, or explicitly start/advance its exact review-only version."""
     inv, candidate, current = _require_research_binding(db, job)
-    stages = {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE} if review_only else {'REPORT','DELIVERY'}
+    if version not in BUSINESS_REPORT_VERSIONS:
+        raise ValueError('Unknown business report version')
+    stages = ({BUSINESS_REPORT_STAGE} if automatic else
+        {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE} if review_only else {'REPORT','DELIVERY'})
     if (current['stage'] not in stages
             or current['status'] not in {'COMPLETED','BLOCKED_CONFIGURATION','RETRY_PENDING','DRAFT_INCOMPLETE'}
             or not current['result_id'] or not current['result'] or (review_only and candidate['fixture'])):
         raise ConfigurationBlocked('An existing completed, eligible business checkpoint is required')
     existing_result = parse(current['result'])
-    if report_evidence(existing_result) is not None:
-        if review_only and current['stage']!=BUSINESS_REVIEW_STAGE:
+    if report_evidence(existing_result) is not None and existing_result.get('report_version')==version:
+        if review_only and not automatic and current['stage']!=BUSINESS_REVIEW_STAGE:
             raise ConfigurationBlocked('This exact business version already exists outside review-only mode; view the saved copy')
         _business_result_binding(existing_result, inv, current)
         result = existing_result
     else:
-        key = 'outreach-v2:' + inv['id'] + ':' + BUSINESS_REPORT_VERSION
+        if automatic:
+            raise ConfigurationBlocked('Automatic report rendering requires the exact saved business research checkpoint')
+        key = 'outreach-v2:' + inv['id'] + ':' + version
         if review_only:
             # Block before any paid request when the existing document cannot
             # safely be superseded. Recheck in the adoption transaction too.
             with db.transaction() as c:
                 active=c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
                 _prior_report_replaceable(c,active,review_only=True)
-            completed = _exact_versioned_execution(db,job,inv,current,engine_factory())
+            completed = _exact_versioned_execution(db,job,inv,current,engine_factory(),version)
             if completed['status'] != 'COMPLETED':
                 return {'execution_status':completed['status'],'report_id':None,'review_only':True}
         else:
@@ -522,7 +605,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False):
         result = completed.get('result')
         if not isinstance(result, dict):
             raise ConfigurationBlocked('The Engine did not return the completed business evidence')
-        _business_result_binding(result, inv, current)
+        _business_result_binding(result, inv, current, expected_version=version)
 
     issues = assess_report(result, expected_website=inv['website'], expected_business=inv['company_name'],
                            require_grounded=review_only)
@@ -559,7 +642,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False):
     with db.transaction(serialized=True) as c:
         invitation, _ = context(c, job)
         fresh = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
-        _business_result_binding(result, invitation, fresh)
+        _business_result_binding(result, invitation, fresh, expected_version=version)
         if fresh['result'] != current['result'] or fresh['result_id'] != current['result_id']:
             raise ConfigurationBlocked('Research checkpoint changed while the report was rendered')
         old = c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
@@ -571,7 +654,8 @@ def business_report_step(db, job, engine_factory, *, review_only=False):
         # original immutable Engine run, DOCX and approval history.
         c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=job['id'],
             event='BUSINESS_REPORT_VERSION_ADOPTED',created_at=now(),detail=dump({
-                'prior_result':existing_result,'prior_result_id':current['result_id'],
+                'prior_result':None if automatic else existing_result,
+                'prior_result_id':None if automatic else current['result_id'],
                 'new_result_id':result['record_id'],'prior_report_id':old['id'] if old else None,
                 'new_report_id':report_id,'review_issues':list(issues),'review_only':review_only})))
         c.execute(reports.insert().values(id=report_id,job_id=job['id'],recipient=invitation['recipient'],
@@ -660,10 +744,26 @@ def delivery_step(db,job,mail_factory):
         c.execute(deliveries.update().where(deliveries.c.id==delivery['id']).values(status='ACCEPTED',provider_message_id=provider['id'],accepted_at=now(),error=None))
         transition(c,job['id'],stage='DONE',status='COMPLETED',error=None)
 
+def business_intake_floor(db):
+    """Do not replay Google Forms responses submitted before v3 intake was enabled."""
+    marker='business-v3-forms-intake-floor'
+    with db.transaction(serialized=True) as c:
+        saved=c.scalar(select(events.c.detail).where(events.c.id==marker))
+        if not saved:
+            saved=dump({'activated_at':now()})
+            db.upsert(c,events,[{'id':marker,'entity_id':marker,'event':'BUSINESS_FORMS_INTAKE_ENABLED',
+                                 'detail':saved,'created_at':now()}],update=False)
+            saved=c.scalar(select(events.c.detail).where(events.c.id==marker))
+    return datetime.fromisoformat(parse(saved)['activated_at'])
+
+
 def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,renderer=None,max_jobs=20,
-         response_id=None,response_reference=None,job_id=None,idempotency_key=None,stage=None,force_report_regeneration=False,report_version=None):
+         response_id=None,response_reference=None,job_id=None,idempotency_key=None,stage=None,force_report_regeneration=False,report_version=None,
+         business_queue=False,ingest_forms=True):
     response_selector=bool(response_id or response_reference)
     job_selector=bool(job_id or idempotency_key)
+    if business_queue and (job_selector or response_selector or stage is not None or max_jobs!=1):
+        raise ValueError('The normal business queue processes at most one existing authorized job')
     if response_id and response_reference:raise ValueError('Select a Forms response by ID or invitation reference, not both')
     if response_selector and not job_selector and (stage is not None or max_jobs!=0):
         raise ValueError('Exact-response ingestion-only tick requires max_jobs=0 and no job stage')
@@ -673,7 +773,7 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
         raise ValueError('Forced report regeneration requires an exact job-only REPORT tick')
     if response_selector and job_selector:
         raise ValueError('Ingest the selected response separately before the exact-job invocation')
-    if report_version is not None and (report_version != BUSINESS_REPORT_VERSION or not force_report_regeneration):
+    if report_version is not None and (report_version not in BUSINESS_REPORT_VERSIONS or not force_report_regeneration):
         raise ValueError('Business report adoption requires the exact forced REPORT mode')
     if stage=='REPORT' and not job_id:raise ValueError('Report-only tick requires an exact job ID')
     if response_selector and job_selector:raise ValueError('A tick cannot ingest and execute at once')
@@ -683,7 +783,9 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
     try:
         if response_id or response_reference:
             rows=(sheets or Sheets()).read(response_id=response_id,response_reference=response_reference)
-        elif not job_selector:
+        elif business_queue and ingest_forms:
+            rows=(sheets or Sheets()).read(submitted_after=business_intake_floor(db))
+        elif not job_selector and ingest_forms:
             rows=(sheets or Sheets()).read()
         else:
             rows=[]
@@ -705,12 +807,19 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
     for _ in range(max_jobs):
         job=claim(db,job_id=job_id if job_selector else None,idempotency_key=idempotency_key if job_selector else None,
                   stage=stage,scheduled=not job_selector,controlled=job_selector,
-                  force_report_regeneration=force_report_regeneration)
+                  force_report_regeneration=force_report_regeneration,business_queue=business_queue)
         if not job:break
         try:
             stage=job['stage']
-            if report_version == BUSINESS_REPORT_VERSION:
-                adopted_report=business_report_step(db,job,engine_factory)
+            if report_version in BUSINESS_REPORT_VERSIONS:
+                adopted_report=business_report_step(db,job,engine_factory,version=report_version)
+            elif stage==BUSINESS_RESEARCH_STAGE:
+                state=business_research_step(db,job,engine_factory)
+                if state=='COMPLETED':
+                    stage=BUSINESS_REPORT_STAGE
+                    adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True)
+            elif stage==BUSINESS_REPORT_STAGE:
+                adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True)
             elif stage=='RESEARCH':research_step(db,job,engine_factory)
             elif stage=='REPORT' or (force_report_regeneration and stage=='DELIVERY'):
                 report_step(db,job,renderer,force_regeneration=force_report_regeneration,
@@ -722,15 +831,15 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
         except Exception as e:
             status='BLOCKED_CONSENT' if isinstance(e,PermissionError) else 'BLOCKED_CONFIGURATION' if isinstance(e,ConfigurationBlocked) else 'FAILED' if isinstance(e,ValueError) else 'RETRY_PENDING'
             error=safe_error(e);message=job['id']+': '+error;errors.append(message)
-            subsystem_errors[{'RESEARCH':'research','REPORT':'report','DELIVERY':'delivery'}.get(job['stage'],'research')].append(message)
+            subsystem_errors[{'RESEARCH':'research','REPORT':'report','DELIVERY':'delivery',BUSINESS_REPORT_STAGE:'report'}.get(stage,'research')].append(message)
             with db.transaction(serialized=True) as c:
                 row=c.execute(select(jobs.c.lease_token).where(jobs.c.id==job['id'])).first()
-                if (report_version is None and report_evidence(parse(job.get('result'))) is None
+                if (report_version is None and (stage in BUSINESS_STAGES or report_evidence(parse(job.get('result'))) is None)
                         and row and row.lease_token==job['lease_token']):
                     transition(c,job['id'],status=status,error=error,next_attempt_at=later(min(3600,60*2**min(job['attempts'],6))))
         finally:
             with db.transaction() as c:c.execute(jobs.update().where(jobs.c.id==job['id'],jobs.c.lease_token==job['lease_token']).values(lease_until=None,lease_token=None))
-    if report_version == BUSINESS_REPORT_VERSION and not adopted_report and not errors:
+    if report_version in BUSINESS_REPORT_VERSIONS and not adopted_report and not errors:
         message = 'No eligible existing job was claimed for exact business report adoption'
         errors.append(message)
         subsystem_errors['report'].append(message)

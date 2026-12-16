@@ -1075,7 +1075,7 @@ def _adopt_business_report(db, leased, *, measured=True):
             return {'status':'COMPLETED','result':envelope}
         def start(self,*_):pytest.fail('Report-only adoption must not create research')
         def advance(self,*_):pytest.fail('Report-only adoption must not run research')
-    return business_report_step(db,leased,VersionedEngine)
+    return business_report_step(db,leased,VersionedEngine,version='business-v2')
 
 
 def test_disabled_outreach_reconciles_completed_engine_result_and_creates_docx_without_delivery(db,monkeypatch):
@@ -1212,7 +1212,7 @@ def test_incomplete_business_report_stays_admin_visible_but_cannot_be_approved_o
         def reconcile(self,key):return {'status':'COMPLETED','result':wrong_scope}
     from outreach_v2.worker import business_report_step
     with pytest.raises(ConfigurationBlocked,match='consent version'):
-        business_report_step(db,leased,WrongConsentEngine)
+        business_report_step(db,leased,WrongConsentEngine,version='business-v2')
     assert count(db,reports)==0
 
     outcome=_adopt_business_report(db,leased,measured=False)
@@ -1301,10 +1301,10 @@ def test_exact_business_run_starts_once_advances_once_and_holds_new_docx_for_rev
             assert key==version_key
             timeline.append('advance')
             return {'job_id':key,'status':'COMPLETED','result':envelope}
-    outcome=worker.run_exact_business_report(db,original['id'],VersionedEngine)
+    outcome=worker.run_exact_business_report(db,original['id'],VersionedEngine,version='business-v2')
     assert timeline==['reconcile','start','advance']
     assert outcome['quality_status']=='READY_FOR_ADMIN_REVIEW' and outcome['review_only'] is True
-    again=worker.run_exact_business_report(db,original['id'],lambda:pytest.fail('Saved report needs no Engine calls'))
+    again=worker.run_exact_business_report(db,original['id'],lambda:pytest.fail('Saved report needs no Engine calls'),version='business-v2')
     assert again==outcome
     monkeypatch.setenv('OUTREACH_REPORT_DELIVERY_ENABLED','true')
     assert worker.claim(db) is None
@@ -1399,6 +1399,142 @@ def test_grounded_api_recommendations_are_reported_separately_from_search():
     assert not assess_report(result,require_grounded=True)
     visibility['observations'][-1]['recommendation_entries'][0]['citation_urls']=['https://similar-name.example/']
     assert len(supported_observations(evidence,site,queries))==5
+
+
+def _v3_envelope(job):
+    result=_business_envelope(job)
+    _add_grounded_fixture(result)
+    result.update(report_version='business-v3',source_profile_version=job['invitation_id']+':business-v3',
+                  record_id='research-result:a:'+job['invitation_id']+':business-v3')
+    evidence=result['report_evidence']
+    evidence['business_understanding']={'method':'evidence_bound_llm','status':'VALIDATED','facts':[
+        {'id':'fact-one','kind':'service','value':'application workshops',
+         'quote':'Visit our downtown studio for application workshops.','evidence_ids':['home']},
+        {'id':'fact-two','kind':'location','value':'Cambridge, Massachusetts',
+         'quote':'In-person application workshops in Cambridge, Massachusetts.','evidence_ids':['workshops']},
+        {'id':'fact-three','kind':'service','value':'Personalized application support',
+         'quote':'Personalized application support.','evidence_ids':['home']},
+    ]}
+    evidence['semantic_analysis']={'method':'evidence_bound_llm','status':'VALIDATED'}
+    evidence['competitor_evidence']=[{'id':'competitor-page','status':'VERIFIED','competitor_name':'Career Center',
+        'query_id':'q1','provider_evidence_ids':['retrieved:q1:1'],'url':'https://career.example/workshops',
+        'excerpt':'An application workshop listing and what to bring.','captured_at':'2026-12-16T13:00:00+00:00',
+        'content_sha256':'d'*64}]
+    for edit in evidence['recommendations']:
+        edit.update(method='evidence_bound_llm',placement='Add after the heading',implementation='Update the existing content block',
+                    related_query_ids=['q1'],related_observation_ids=['observed:q1'],competitor_evidence_ids=['competitor-page'])
+        edit['proposed_copy']+=' If you are already working on a draft, review it before your visit. You can use it to think through which part of the application you want to discuss.'
+    evidence['findings'][0]['competitor_evidence_ids']=['competitor-page']
+    evidence['provider_budget']={'currency':'USD','is_invoice':False,'estimated_usd_by_known_usage':0.021,
+        'configured_ceiling_usd':0.25,'reserved_or_accounted_usd':0.04,'surfaces':{
+            'openai_web_recommendations':{'requests_reserved':3,'responses_settled':3,'estimated_usd_by_known_usage':0.021}}}
+    return result
+
+
+def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine_call(db,monkeypatch):
+    from datetime import timedelta
+    from docx import Document
+    from outreach_v2 import worker
+    from outreach_v2.integrations import SheetRead
+
+    candidate(db)
+    candidate(db,'history',email='editor@historical.org',website='https://historical.org',name='Historical')
+    invite(db,['a','history'])
+    historical=response(db,id='history')
+    assert process(db,historical,verified_identity=verified_form(historical))=='AUTHORIZED'
+    with db.transaction(serialized=True) as c:
+        c.execute(jobs.update().values(stage='RESEARCH'))
+        history_before=dict(c.execute(select(submissions)).mappings().one())
+    floor=worker.business_intake_floor(db)
+    fresh=response(db) | {'Timestamp':(floor+timedelta(seconds=2)).isoformat()}
+    invitation={**fresh,'Invitation Reference':fresh['Invitation Reference']}
+    settings={'emailCollectionType':'VERIFIED'}
+    questions=[name for name in fresh if name!='Timestamp']
+    form={'settings':settings,'items':[{'title':field,'questionItem':{'question':{'questionId':str(i)}}}
+          for i,field in enumerate(questions)]}
+    def api_row(row,created,ident):
+        return {'responseId':ident,'respondentEmail':row['Business Email Address of the Authorized Company Representative'],
+            'createTime':created,'lastSubmittedTime':fresh['Timestamp'],'answers':{str(i):{'textAnswers':{
+            'answers':[{'value':row[field]}]}} for i,field in enumerate(questions)}}
+    class Forms:
+        def read(self,*,submitted_after):
+            assert submitted_after==floor
+            entries=verified_form_rows(form,
+                [api_row(historical,(floor-timedelta(days=1)).isoformat(),'ignored-historical'),
+                 api_row(invitation,fresh['Timestamp'],'new-response')],list(fresh),submitted_after=submitted_after)
+            assert len(entries)==1 and entries[0].identity['response_id']=='new-response'
+            return SheetRead(entries,'VERIFIED')
+
+    calls=[]
+    class Engine:
+        def reconcile(self,key):
+            calls.append(('reconcile',key));return None
+        def start_business(self,key,payload):
+            assert key=='outreach-v2:'+payload['invitation_id']+':business-v3'
+            assert payload['consent']['research_authorization']=='YES'
+            assert payload['report_version']=='business-v3' and payload['profile_id']=='a'
+            self.payload=payload;calls.append(('submit',key))
+            return {'job_id':key,'status':'QUEUED'}
+        def advance(self,key):
+            calls.append(('advance',key))
+            result=_v3_envelope({'invitation_id':self.payload['invitation_id'],
+                                 'submission_id':self.payload['consent']['submission_id']})
+            return {'job_id':key,'status':'COMPLETED','property_id':'property-existing',
+                    'audit_id':'audit-v3','result':result}
+    no_mail=lambda:pytest.fail('The normal business queue must never initialize delivery')
+    monkeypatch.setenv('OUTREACH_REPORT_TEMPLATE','missing-local-test-template.docx')
+    blocked=worker.tick(db,sheets=Forms(),engine_factory=Engine,mail_factory=no_mail,business_queue=True,max_jobs=1)
+    assert blocked['status']=='ATTENTION_REQUIRED'
+    assert list(item[0] for item in calls)==['reconcile','submit','advance']
+    assert count(db,submissions)==2 and count(db,reports)==0
+    with db.transaction(serialized=True) as c:
+        saved=c.execute(select(jobs).where(jobs.c.stage==worker.BUSINESS_REPORT_STAGE)).mappings().one()
+        assert saved['result_id'].endswith(':business-v3') and saved['engine_job_id']==calls[0][1]
+        untouched=c.execute(select(submissions).where(submissions.c.id==history_before['id'])).mappings().one()
+        assert dict(untouched)==history_before
+        c.execute(jobs.update().where(jobs.c.id==saved['id']).values(next_attempt_at=None))
+    monkeypatch.delenv('OUTREACH_REPORT_TEMPLATE')
+    ready=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,
+        engine_factory=lambda:pytest.fail('Report retry must use saved research only'),mail_factory=no_mail)
+    assert ready['business_report']['quality_status']=='READY_FOR_ADMIN_REVIEW'
+    assert count(db,deliveries)==0 and count(db,reports)==1 and count(db,jobs)==2
+    with db.transaction() as c:
+        report=c.execute(select(reports)).mappings().one()
+        assert c.scalar(select(jobs.c.stage).where(jobs.c.id==report['job_id']))==worker.BUSINESS_REVIEW_STAGE
+        doc=Document(io.BytesIO(report['document']))
+        paragraphs='\n'.join(p.text for p in doc.paragraphs)
+        assert 'Provider requests and estimated usage' in paragraphs and 'USD 0.0210' in paragraphs
+        assert 'public website evidence' in paragraphs and 'Business facts grounded' in paragraphs
+    idle=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,engine_factory=Engine,mail_factory=no_mail)
+    assert idle['processed_stages']==0 and len(calls)==3
+
+
+def test_v3_controlled_run_archives_v2_admin_review_without_automatic_claim(db):
+    from outreach_v2 import worker
+    original=_authorized_leased_job(db)
+    class OriginalEngine:
+        def reconcile(self,key):return _completed_engine_result(original)
+    research_step(db,original,OriginalEngine)
+    result=_business_envelope(original,measured=False)
+    class V2:
+        def reconcile(self,key):return {'job_id':key,'status':'COMPLETED','result':result}
+    old_info=worker.business_report_step(db,original,V2,review_only=True,version='business-v2')
+    assert old_info['quality_status']=='INCOMPLETE_DRAFT'
+    with db.transaction(serialized=True) as c:
+        old=dict(c.execute(select(reports).where(reports.c.id==old_info['report_id'])).mappings().one())
+        c.execute(jobs.update().values(lease_token=None,lease_until=None))
+    assert worker.claim(db,scheduled=True,business_queue=True) is None
+    class V3:
+        def reconcile(self,key):
+            assert key.endswith(':business-v3')
+            return {'job_id':key,'status':'COMPLETED','result':_v3_envelope(original)}
+    outcome=worker.run_exact_business_report(db,original['id'],V3)
+    assert outcome['report_id']!=old['id'] and outcome['quality_status']=='READY_FOR_ADMIN_REVIEW'
+    with db.transaction() as c:
+        preserved=c.execute(select(reports).where(reports.c.id==old['id'])).mappings().one()
+        assert preserved['document']==old['document'] and preserved['sha256']==old['sha256'] and not preserved['is_active']
+        assert c.scalar(select(jobs.c.stage))==worker.BUSINESS_REVIEW_STAGE
+    assert count(db,deliveries)==0 and count(db,submissions)==1
 
 
 def test_admin_invites_are_one_time_and_role_scoped(db,monkeypatch):

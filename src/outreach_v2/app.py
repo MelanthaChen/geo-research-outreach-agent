@@ -86,6 +86,8 @@ def create_app(database=None):
         app.state.invitation_generation_runner_task=None
         app.state.contact_discovery_runner_status='DISABLED'
         app.state.contact_discovery_runner_task=None
+        from . import business_worker_runner
+        app.state.business_worker_runner_status=business_worker_runner.ensure_started(app,db)
         from .invitation_generation_runner import ensure_started
         app.state.invitation_generation_runner_status=ensure_started(app,db)
         from . import contact_discovery
@@ -102,7 +104,7 @@ def create_app(database=None):
                 app.state.contact_discovery_runner_status='RUNNING'
         try:yield
         finally:
-            for prefix in ('invitation_generation_runner','contact_discovery_runner'):
+            for prefix in ('invitation_generation_runner','contact_discovery_runner','business_worker_runner'):
                 stop=getattr(app.state,f'{prefix}_stop',None);task=getattr(app.state,f'{prefix}_task',None)
                 if stop is not None:stop.set()
                 if task is not None:
@@ -837,7 +839,7 @@ def create_app(database=None):
         return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
-        from .worker import BUSINESS_REVIEW_STAGE
+        from .worker import BUSINESS_REPORT_VERSION,BUSINESS_REVIEW_STAGE
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -860,10 +862,10 @@ def create_app(database=None):
                 row['reviewer_email']=latest['reviewer_email'] if latest else None
                 row['business_report_action_allowed'] = (
                     request.state.session.get('role')=='ADMIN' and bool(row['result_id'])
-                    and row['stage'] in {'REPORT','DELIVERY','DONE'}
+                    and row['stage'] in {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE}
                     and row['status'] in {'COMPLETED','BLOCKED_CONFIGURATION','RETRY_PENDING','DRAFT_INCOMPLETE'}
                     and row['consent_status']=='AUTHORIZED' and not row['fixture'] and not row['suppressed']
-                    and row['renderer_version']!=BUSINESS_RENDERER)
+                    and not row['result_id'].endswith(':'+BUSINESS_REPORT_VERSION))
                 for internal_field in ('consent_status','fixture','suppressed'):
                     row.pop(internal_field,None)
                 if row['stage']==BUSINESS_REVIEW_STAGE:
@@ -1260,7 +1262,8 @@ def create_app(database=None):
     @app.get('/api/settings')
     def settings():
         with db.transaction() as c:run=c.execute(select(worker_runs).order_by(worker_runs.c.started_at.desc()).limit(1)).mappings().first()
-        return {'administrator':os.environ.get('OUTREACH_ADMIN_EMAIL','chen.yuxuan9@northeastern.edu'),
+        return {'business_queue_runner':getattr(app.state,'business_worker_runner_status','NOT_STARTED'),
+            'administrator':os.environ.get('OUTREACH_ADMIN_EMAIL','chen.yuxuan9@northeastern.edu'),
             'sheets_configured':bool(os.environ.get('GEO_RESEARCH_SERVICE_ACCOUNT_JSON_B64') or os.environ.get('GOOGLE_APPLICATION_CREDENTIALS')),
             'engine_url':os.environ.get('GEO_ENGINE_API_URL'),
             'engine_configured':bool(os.environ.get('GEO_ENGINE_HANDOFF_TOKEN')),
@@ -1290,7 +1293,7 @@ def create_app(database=None):
             body=json.loads(raw or b'{}')
         except json.JSONDecodeError:
             raise HTTPException(status_code=400,detail='Invalid worker request')
-        if not isinstance(body,dict) or set(body)-{'max_jobs','response_id','response_reference','job_id','idempotency_key','stage','force_report_regeneration','report_version'}:
+        if not isinstance(body,dict) or set(body)-{'max_jobs','response_id','response_reference','job_id','idempotency_key','stage','force_report_regeneration','report_version','mode'}:
             raise HTTPException(status_code=400,detail='Invalid worker request')
         max_jobs=body.get('max_jobs',1)
         if type(max_jobs) is not int:
@@ -1300,8 +1303,14 @@ def create_app(database=None):
         force_regeneration=body.get('force_report_regeneration',False)
         if type(force_regeneration) is not bool:
             raise HTTPException(status_code=400,detail='Report regeneration selector must be boolean')
-        if response_selector==job_selector:
-            raise HTTPException(status_code=400,detail='Select exactly one response-ingestion or exact-job mode')
+        business_queue=(body.get('mode')=='business_queue' or body=={'max_jobs':1})
+        if business_queue and (max_jobs!=1 or set(body)-{'mode','max_jobs'}):
+            raise HTTPException(status_code=400,detail='Business queue accepts only one job per invocation')
+        if business_queue and os.getenv('OUTREACH_BUSINESS_WORKER_ENABLED','false').lower()!='true':
+            return {'status':'DISABLED','invocation_status':'DISABLED','processed_stages':0,
+                    'reason':'Business queue is not enabled on this service'}
+        if not business_queue and ('mode' in body or response_selector==job_selector):
+            raise HTTPException(status_code=400,detail='Select the business queue, one response, or one exact job')
         if response_selector and (max_jobs!=0 or body.get('stage') or body.get('job_id') or body.get('idempotency_key')):
             raise HTTPException(status_code=400,detail='Response ingestion must be isolated with max_jobs=0')
         if job_selector and (max_jobs!=1 or not body.get('job_id') or not body.get('idempotency_key') or body.get('stage') not in {'RESEARCH','REPORT'}):
@@ -1309,7 +1318,7 @@ def create_app(database=None):
         if force_regeneration and (not job_selector or body.get('stage')!='REPORT' or max_jobs!=1):
             raise HTTPException(status_code=400,detail='Forced regeneration requires exact-job REPORT mode')
         report_version=body.get('report_version')
-        if 'report_version' in body and (report_version!='business-v2' or not force_regeneration):
+        if 'report_version' in body and (report_version not in {'business-v2','business-v3'} or not force_regeneration):
             raise HTTPException(status_code=400,detail='Business report adoption requires the exact forced REPORT mode')
         if max_jobs not in {0,1}:
             raise HTTPException(status_code=400,detail='Only one exact response or one exact job is allowed')
@@ -1323,7 +1332,7 @@ def create_app(database=None):
             result=await run_in_threadpool(tick,db,max_jobs=max_jobs,
                 response_id=body.get('response_id'),response_reference=body.get('response_reference'),
                 job_id=body.get('job_id'),idempotency_key=body.get('idempotency_key'),stage=body.get('stage'),
-                force_report_regeneration=force_regeneration,report_version=report_version)
+                force_report_regeneration=force_regeneration,report_version=report_version,business_queue=business_queue)
         return result
     @app.post('/api/internal/invitation-generation-tick')
     async def invitation_generation_tick(request:Request):

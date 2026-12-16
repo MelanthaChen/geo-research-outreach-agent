@@ -215,9 +215,9 @@ def _metric_bars(doc, baseline, treatment):
 
 
 def _page(doc, number, title, dek=None):
-    if number>1:
-        doc.add_page_break()
     p=doc.add_paragraph()
+    p.paragraph_format.page_break_before=(number>1)
+    p.paragraph_format.keep_with_next=True
     _run(p,f"GEO WEBSITE BRIEF   /   {number:02d}",size=8.6,color=TEAL,bold=True)
     doc.add_heading(title,0)
     if dek:
@@ -336,7 +336,7 @@ def generate_business_brief(result: dict, output: Path) -> Path:
     doc.add_paragraph(f"Usable web-enabled OpenAI API answers: {len(original_api)} original and {len(followup)} follow-up. "
                       "Search-list coverage and AI recommendations are different measurements.")
     doc.add_heading("In this brief",1)
-    doc.add_paragraph("2  Discovery by exact question     3  Peers and tests     4  Copy to review     5  Rollout and measurement")
+    doc.add_paragraph("Discovery by exact question  •  Peers and tests  •  Copy to review  •  Rollout and measurement")
 
     _page(doc,2,"How customers find you","Recorded responses only. Blank or failed observations are not a negative result.")
     qwidth=[3.29,1.04,1.35,1.38]
@@ -462,7 +462,10 @@ def generate_business_brief(result: dict, output: Path) -> Path:
         widths=[3.53,3.53]
         t=_table(doc,widths)
         _table_row(t,widths,["Exact wording before","Proposed wording"],header=True)
-        _table_row(t,widths,[text(edit["original_quote"]),text(edit["proposed_copy"])],fills=[PALE,MINT])
+        # Copyediting only: remove stray spaces before punctuation in proposed text.
+        # The original captured quote and scored experiment wording stay byte-exact.
+        proposed=re.sub(r"[ \t]+([.,;!?])(?=\s|$)",r"\1",text(edit["proposed_copy"]))
+        _table_row(t,widths,[text(edit["original_quote"]),proposed],fills=[PALE,MINT])
         p=doc.add_paragraph()
         _run(p,"Sources: ",bold=True,color=NAVY)
         supports=[pages[key] for key in sorted(refs(edit)) if key in pages][:3]

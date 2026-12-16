@@ -103,8 +103,9 @@ def test_business_brief_shows_five_sections_without_merging_evidence(tmp_path):
                    "provider, model, settings","position when stated"):
         assert phrase in all_text, phrase
     assert "case budget" not in all_text and "Response record" not in all_text
-    # Four explicit boundaries; Office may flow exceptionally long material.
-    breaks=[node for node in root.findall(".//{*}br") if "page" in node.attrib.values()]
+    # Four paragraph-level boundaries, without blank break paragraphs that
+    # can spill onto an otherwise empty page when a preceding table is full.
+    breaks=[node for node in root.findall(".//{*}pageBreakBefore") if "0" not in node.attrib.values()]
     assert len(breaks)==4
     assert "Website decisions" in doc.core_properties.title or "Website improvement brief" in doc.core_properties.title
 

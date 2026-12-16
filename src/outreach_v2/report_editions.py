@@ -15,7 +15,7 @@ from .db import candidates, invitations, jobs, now, report_edition_pairs, report
 from .integrations import ConfigurationBlocked
 from .migrate import dump, parse
 
-PRESENTATION_VERSION = "paired-editions-v1"
+PRESENTATION_VERSION = "paired-editions-v2"
 BUSINESS_EDITION = "business"
 TECHNICAL_EDITION = "technical"
 

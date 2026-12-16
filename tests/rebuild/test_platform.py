@@ -912,8 +912,8 @@ def test_worker_consent_intake_automatically_creates_job_without_research_execut
         sub=c.execute(select(submissions).where(submissions.c.reference==invitation['reference'])).mappings().one()
         job=c.execute(select(jobs).where(jobs.c.invitation_id==invitation['id'])).mappings().one()
         assert sub['status']=='AUTHORIZED'
-        from outreach_v2.consent import BUSINESS_EXPERIMENT_RESEARCH_STAGE
-        assert job['stage']==BUSINESS_EXPERIMENT_RESEARCH_STAGE and job['status']=='QUEUED'
+        from outreach_v2.consent import BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE
+        assert job['stage']==BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE and job['status']=='QUEUED'
         assert job['attempts']==0 and job['lease_token'] is None
         run=c.execute(select(worker_runs).where(worker_runs.c.id==result['worker_run_id'])).mappings().one()
         assert run['finished_at'] is not None
@@ -1436,12 +1436,13 @@ def _v3_envelope(job):
     return result
 
 
-def _experiment_envelope(job):
+def _experiment_envelope(job, *, version=None):
     from hashlib import sha256
     from outreach_agent.report_quality import EXPERIMENT_VERSION,GROUNDED_PLATFORM
     result=_v3_envelope(job)
-    result.update(report_version=EXPERIMENT_VERSION,source_profile_version=job['invitation_id']+':'+EXPERIMENT_VERSION,
-                  record_id='research-result:a:'+job['invitation_id']+':'+EXPERIMENT_VERSION)
+    version=version or EXPERIMENT_VERSION
+    result.update(report_version=version,source_profile_version=job['invitation_id']+':'+version,
+                  record_id='research-result:a:'+job['invitation_id']+':'+version)
     evidence=result['report_evidence']
     answers=[item for item in evidence['visibility']['observations'] if item['platform_id']==GROUNDED_PLATFORM]
     for row in answers:
@@ -1644,7 +1645,7 @@ def test_v3_controlled_run_archives_v2_admin_review_without_automatic_claim(db):
 
 
 def test_experiment_upgrade_reuses_v3_checkpoint_but_protects_approved_report(db):
-    from outreach_agent.report_quality import EXPERIMENT_VERSION
+    from outreach_agent.report_quality import EXPERIMENT_V1
     from outreach_v2 import worker
     original=_authorized_leased_job(db)
     class Legacy:
@@ -1668,13 +1669,13 @@ def test_experiment_upgrade_reuses_v3_checkpoint_but_protects_approved_report(db
     calls=[]
     class Experimental:
         def reconcile(self,key):
-            assert key=='outreach-v2:'+original['invitation_id']+':'+EXPERIMENT_VERSION
+            assert key=='outreach-v2:'+original['invitation_id']+':'+EXPERIMENT_V1
             calls.append('reconcile')
             return {'job_id':key,'status':'BLOCKED_CONFIGURATION'}
         def start_versioned(self,*_):pytest.fail('A known Engine checkpoint never starts a second job')
         def advance(self,key):
             calls.append('advance')
-            return {'job_id':key,'status':'COMPLETED','result':_experiment_envelope(original)}
+            return {'job_id':key,'status':'COMPLETED','result':_experiment_envelope(original,version=EXPERIMENT_V1)}
     outcome=worker.run_exact_business_report(db,original['id'],Experimental)
     assert calls==['reconcile','advance'] and outcome['quality_status']=='READY_FOR_ADMIN_REVIEW'
     with db.transaction() as c:
@@ -1682,6 +1683,113 @@ def test_experiment_upgrade_reuses_v3_checkpoint_but_protects_approved_report(db
         assert archived['document']==old['document'] and not archived['is_active']
         assert worker.report_admission(c,original['id'],outcome['report_id'])['admission_mode']=='controlled'
     assert count(db,report_reviews)==2 and count(db,deliveries)==0
+
+
+
+def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_engine(db):
+    from outreach_agent.report_quality import EXPERIMENT_V1,EXPERIMENT_VERSION
+    from outreach_v2 import worker
+    original=_authorized_leased_job(db)
+    class Legacy:
+        def reconcile(self,key):return _completed_engine_result(original)
+    research_step(db,original,Legacy)
+    first=_v3_envelope(original)
+    class V3:
+        def reconcile(self,key):return {'job_id':key,'status':'COMPLETED','result':first}
+    worker.business_report_step(db,original,V3,review_only=True,version='business-v3')
+    with db.transaction() as c:
+        c.execute(jobs.update().values(lease_token=None,lease_until=None))
+    no_engine=lambda:pytest.fail('An ineligible or already saved follow-up must not reach Engine')
+    with pytest.raises(ConfigurationBlocked,match='not bound'):
+        worker.run_exact_business_report(db,original['id'],no_engine,version=EXPERIMENT_VERSION)
+    v1=_experiment_envelope(original,version=EXPERIMENT_V1)
+    v1['report_evidence']['controlled_intervention']={'status':'BLOCKED','reason':'No identical experiment context.'}
+    class V1:
+        def reconcile(self,key):
+            assert key.endswith(':'+EXPERIMENT_V1)
+            return {'job_id':key,'status':'COMPLETED','result':v1}
+    initial=worker.run_exact_business_report(db,original['id'],V1,version=EXPERIMENT_V1)
+    assert initial['quality_status']=='INCOMPLETE_DRAFT'
+    with pytest.raises(ConfigurationBlocked,match='Explicitly confirm'):
+        worker.run_exact_business_report(db,original['id'],no_engine)
+    with db.transaction() as c:
+        old=dict(c.execute(select(reports).where(reports.c.id==initial['report_id'])).mappings().one())
+        c.execute(report_reviews.insert().values(id='v1-approved',report_id=old['id'],document_sha256=old['sha256'],
+            decision='APPROVED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T15:00:00+00:00'))
+        c.execute(report_reviews.insert().values(id='draft-changes',report_id=old['id'],document_sha256=old['sha256'],
+            decision='CHANGES_REQUESTED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T16:00:00+00:00'))
+    with pytest.raises(ConfigurationBlocked,match='previously approved'):
+        worker.run_exact_business_report(db,original['id'],no_engine,version=EXPERIMENT_VERSION)
+    with db.transaction() as c:
+        c.execute(report_reviews.delete().where(report_reviews.c.id=='v1-approved'))
+        c.execute(jobs.update().values(status='COMPLETED'))
+    with pytest.raises(ConfigurationBlocked,match='not bound'):
+        worker.run_exact_business_report(db,original['id'],no_engine,version=EXPERIMENT_VERSION)
+    with db.transaction() as c:
+        c.execute(jobs.update().values(status='DRAFT_INCOMPLETE'))
+        consent_before=dict(c.execute(select(submissions)).mappings().one())
+    calls=[]
+    class V2:
+        key='outreach-v2:'+original['invitation_id']+':'+EXPERIMENT_VERSION
+        def reconcile(self,key):
+            calls.append('reconcile')
+            assert key==self.key
+            return None
+        def start_versioned(self,key,payload):
+            calls.append('submit')
+            assert key==self.key
+            assert payload=={'report_version':EXPERIMENT_VERSION,'invitation_id':original['invitation_id'],
+                'submission_id':original['submission_id'],'profile_id':'a','website':'https://geo-ai-resume.vercel.app'}
+            return {'job_id':key,'status':'QUEUED'}
+        def advance(self,key):
+            assert key==self.key
+            calls.append('advance')
+            return {'job_id':key,'status':'COMPLETED','result':_experiment_envelope(original)}
+    final=worker.run_exact_business_report(db,original['id'],V2,version=EXPERIMENT_VERSION)
+    assert final['quality_status']=='READY_FOR_ADMIN_REVIEW' and calls==['reconcile','submit','advance']
+    assert worker.run_exact_business_report(db,original['id'],no_engine,version=EXPERIMENT_VERSION)==final
+    assert count(db,jobs)==1 and count(db,reports)==3 and count(db,deliveries)==0
+    with db.transaction() as c:
+        archived=c.execute(select(reports).where(reports.c.id==old['id'])).mappings().one()
+        assert not archived['is_active'] and archived['document']==old['document'] and archived['sha256']==old['sha256']
+        assert dict(c.execute(select(submissions)).mappings().one())==consent_before
+        assert worker.report_admission(c,original['id'],final['report_id'])['admission_mode']=='controlled'
+
+
+def test_experiment_v2_docx_replaces_rank_prose_with_resolved_scope_and_keeps_page_analysis(tmp_path):
+    from docx import Document
+    from outreach_agent.business_reporting import generate_business_report
+    from outreach_agent.report_quality import GROUNDED_PLATFORM,assess_report,website_narrative
+    result=_experiment_envelope({'invitation_id':'inv-test','submission_id':'submission-test'})
+    evidence=result['report_evidence']
+    qid=evidence['queries'][0]['id']
+    obs=next(item for item in evidence['visibility']['observations']
+             if item['platform_id']==GROUNDED_PLATFORM and item['query_id']==qid)
+    obs.update(target_appeared=None,target_recommended=None,target_position=None,
+               target_resolution='UNRESOLVED',mentions=None)
+    obs['recommendation_entries'][0]['is_target']=None
+    evidence['findings'][0].update(
+        observation='The inn was recommended #2. The current landing page buries an important service detail.',
+        related_observation_ids=[obs['source_id']])
+    edit=evidence['recommendations'][0]
+    edit.update(problem='It was placed at No. 2. The link to visit information is hard to find.',
+                rationale='Put the visit details alongside the workshop overview. The AI ranked it second.',
+                related_observation_ids=[obs['source_id']])
+    output=tmp_path/'safe.docx'
+    generate_business_report(result,output,Path('templates/company_geo_analysis_report_template.docx'))
+    paragraphs='\n'.join(p.text for p in Document(output).paragraphs)
+    assert 'recommended #2' not in paragraphs and 'placed at No. 2' not in paragraphs and 'ranked it second' not in paragraphs
+    assert 'landing page buries an important service detail' in paragraphs
+    assert 'link to visit information is hard to find' in paragraphs and 'Put the visit details alongside' in paragraphs
+    assert 'target identity unresolved; neither absence nor position is established' in paragraphs
+    assert 'An unverified measurement statement was omitted' in paragraphs
+    assert 'INCOMPLETE DRAFT' in paragraphs and 'resolved target identity' in ' '.join(assess_report(result))
+    assert website_narrative('It was recommended No. 2. Useful next step.')[0]=='Useful next step.'
+    edit['proposed_copy']+=' OpenAI recommended us #2.'
+    assert any('copy-ready' in issue for issue in assess_report(result))
+    generate_business_report(result,output,Path('templates/company_geo_analysis_report_template.docx'))
+    paragraphs='\n'.join(p.text for p in Document(output).paragraphs)
+    assert 'Replacement copy withheld' in paragraphs and 'OpenAI recommended us #2' not in paragraphs
 
 
 def test_admin_invites_are_one_time_and_role_scoped(db,monkeypatch):

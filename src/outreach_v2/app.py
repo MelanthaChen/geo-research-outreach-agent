@@ -839,7 +839,8 @@ def create_app(database=None):
         return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
-        from .worker import BUSINESS_REPORT_VERSION,BUSINESS_REVIEW_STAGE,report_admission,matching_report_delivery_authority
+        from .worker import (BUSINESS_REVIEW_STAGE, BUSINESS_REPORT_VERSION, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
+                             next_controlled_report_version,report_admission,matching_report_delivery_authority)
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -860,15 +861,18 @@ def create_app(database=None):
                     .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first() if row['report_id'] else None
                 row['review_status']=latest['decision'] if latest else ('PENDING_REVIEW' if row['report_id'] else None)
                 row['reviewer_email']=latest['reviewer_email'] if latest else None
+                prior_version=next((version for version in CONTROLLED_REPORT_VERSIONS
+                                    if (row['result_id'] or '').endswith(':'+version)),None)
+                next_version=next_controlled_report_version(prior_version,row['status'])
                 row['business_report_action_allowed'] = (
+                    bool(next_version) and (next_version!=BUSINESS_REPORT_VERSION or bool(row['report_id'])) and
                     request.state.session.get('role')=='ADMIN' and bool(row['result_id'])
                     and row['stage'] in {'REPORT','DELIVERY','DONE',BUSINESS_REVIEW_STAGE}
                     and row['status'] in {'COMPLETED','BLOCKED_CONFIGURATION','RETRY_PENDING','DRAFT_INCOMPLETE'}
                     and row['consent_status']=='AUTHORIZED' and not row['fixture'] and not row['suppressed']
-                    and row['review_status']!='APPROVED' and not row['result_id'].endswith(':'+BUSINESS_REPORT_VERSION))
+                    and row['review_status']!='APPROVED')
                 if row['business_report_action_allowed']:
-                    row['next_business_report_version']=(BUSINESS_REPORT_VERSION if row['result_id'].endswith(':business-v3')
-                                                         else 'business-v3')
+                    row['next_business_report_version']=next_version
                 if row['stage']==BUSINESS_REVIEW_STAGE:
                     row['delivery_status']='NOT_SCHEDULED'
                 if row['report_id']:
@@ -883,7 +887,7 @@ def create_app(database=None):
                         row['report_sha256'] = None
                     if (not incomplete and row['review_status']=='APPROVED' and row['stage']==BUSINESS_REVIEW_STAGE
                             and row['consent_status']=='AUTHORIZED' and not row['suppressed']
-                            and row['result_id'].endswith(':'+BUSINESS_REPORT_VERSION)
+                            and prior_version in EXPERIMENT_VERSIONS
                             and report_admission(c,row['id'],row['report_id']).get('admission_mode')=='ordinary'):
                         exact={'id':row['report_id'],'sha256':row['report_sha256']}
                         authorized=matching_report_delivery_authority(c,exact,row,{'recipient':row['recipient']},dict(latest))
@@ -896,10 +900,10 @@ def create_app(database=None):
     async def run_business_report(job_id:str,request:Request):
         auth.require_role(request.state.session,'ADMIN')
         body=await request.json()
-        from .worker import BUSINESS_REPORT_VERSION
+        from .worker import CONTROLLED_REPORT_VERSIONS
         if (not isinstance(body,dict) or set(body)-{'confirm_research','report_version'}
                 or body.get('confirm_research') is not True
-                or ('report_version' in body and body['report_version'] not in ('business-v3',BUSINESS_REPORT_VERSION))):
+                or ('report_version' in body and body['report_version'] not in CONTROLLED_REPORT_VERSIONS)):
             raise ValueError('Explicit confirmation is required to run one versioned research report')
         if not db.postgres:
             return JSONResponse({'error':'This action requires PostgreSQL durable worker locking'},503)
@@ -975,7 +979,7 @@ def create_app(database=None):
                 or body.get('confirm_delivery_authorization') is not True or not isinstance(expected,str)
                 or not re.fullmatch(r'[0-9a-f]{64}',expected)):
             raise ValueError('Explicit separate authorization of the exact DOCX hash is required')
-        from .worker import (BUSINESS_REVIEW_STAGE,BUSINESS_REPORT_VERSION,business_approval_issues,
+        from .worker import (BUSINESS_REVIEW_STAGE,EXPERIMENT_VERSIONS,business_approval_issues,
             report_admission,report_delivery_authority_id,matching_report_delivery_authority,_verified_research_submission)
         with db.transaction(serialized=True) as c:
             row=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
@@ -987,7 +991,7 @@ def create_app(database=None):
             invitation=dict(c.execute(select(invitations).where(invitations.c.id==job['invitation_id'])).mappings().one())
             admission=report_admission(c,job['id'],ident)
             if (job['stage']!=BUSINESS_REVIEW_STAGE or admission.get('admission_mode')!='ordinary'
-                    or admission.get('report_version')!=BUSINESS_REPORT_VERSION):
+                    or admission.get('report_version') not in EXPERIMENT_VERSIONS):
                 raise PermissionError('Controlled and historical reports are not eligible for delivery authorization')
             submission=dict(c.execute(select(submissions).where(
                 submissions.c.id==job['submission_id'])).mappings().one())
@@ -1380,9 +1384,10 @@ def create_app(database=None):
         if force_regeneration and (not job_selector or body.get('stage')!='REPORT' or max_jobs!=1):
             raise HTTPException(status_code=400,detail='Forced regeneration requires exact-job REPORT mode')
         report_version=body.get('report_version')
-        from .worker import BUSINESS_REPORT_VERSIONS
-        if 'report_version' in body and (report_version not in BUSINESS_REPORT_VERSIONS or not force_regeneration):
-            raise HTTPException(status_code=400,detail='Business report adoption requires the exact forced REPORT mode')
+        from .worker import BUSINESS_REPORT_VERSIONS,BUSINESS_REPORT_VERSION
+        if 'report_version' in body and (report_version not in BUSINESS_REPORT_VERSIONS
+                or report_version==BUSINESS_REPORT_VERSION or not force_regeneration):
+            raise HTTPException(status_code=400,detail='Business report adoption requires exact forced REPORT mode; use administrator review for the experiment follow-up')
         if max_jobs not in {0,1}:
             raise HTTPException(status_code=400,detail='Only one exact response or one exact job is allowed')
         from .worker import tick

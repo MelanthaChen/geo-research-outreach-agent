@@ -230,7 +230,7 @@ function renderDeliveryAuthorityAction(row,target){
 }
 function renderBusinessReportAction(row,target){
  if(currentRole!=='ADMIN'||!row.business_report_action_allowed)return;
- const experimental=row.next_business_report_version==='business-v3-experiment-v1';
+ const experimental=row.next_business_report_version?.startsWith('business-v3-experiment-');
  const button=el('button',experimental?'Run controlled experiment':'Run versioned report','secondary');
  button.onclick=async()=>{
   if(!confirm(`Generate the controlled report for ${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'}) using this existing authorized job? This may make paid research requests. It will not send email or edit consent.`))return;

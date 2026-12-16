@@ -15,7 +15,9 @@ import unicodedata
 from urllib.parse import urlsplit
 
 SCHEMA = "geo-business-report/v2"
-EXPERIMENT_VERSION = "business-v3-experiment-v1"
+EXPERIMENT_V1 = "business-v3-experiment-v1"
+EXPERIMENT_VERSION = "business-v3-experiment-v2"
+EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -32,6 +34,55 @@ def text(value):
 
 def normalized(value):
     return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text(value)).casefold()))
+
+
+# Never surface historical AI ranking assertions as narrative facts. The
+# renderer instead cites re-adjudicated observation rows for these statements.
+_RANK = r"(?:#\s*\d+|(?:no\.?|number|position|rank|result|spot)\s*#?\s*\d+|\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|top[ -]?\d+)"
+_DISCOVERY_ASSERTION = re.compile(
+    rf"(?:\b(?:rank(?:ed|s|ing)?|recommend(?:ed|s|ation)?|"
+    rf"appear(?:ed|s|ance)?|plac(?:ed|es|ement)|list(?:ed|s|ing)?|"
+    rf"position(?:ed)?|cited|feature[ds]|mention(?:ed|s)?|"
+    rf"result|option|choice)\b[^.!?;\n]{{0,64}}{_RANK}|"
+    rf"{_RANK}[^.!?;\n]{{0,44}}\b(?:rank(?:ed|ing)?|recommend(?:ation|ed)?|"
+    rf"result|option|choice|position|mention|cite|citation|answer|listing|pick)\b|"
+    rf"\b(?:recommended|ranked|placed|listed|featured)\s+(?:in|among)\s+(?:the\s+)?top\b|"
+    rf"\b(?:was(?:n't|\s+not)?|is(?:n't|\s+not)?|were(?:n't|\s+not)?|"
+    rf"did(?:n't|\s+not)|does(?:n't|\s+not)|never|not)\s+"
+    rf"(?:appear|shown|found|ranked|recommended|listed|mentioned|cited|surfaced)\b|"
+    rf"\b(?:ai|openai|chatgpt|gemini|google|exa|answer|"
+    rf"the\s+results|the\s+sample)\b[^.!?;\n]{{0,50}}"
+    rf"\b(?:recommended|ranked|omitted|cited|placed|surfaced|excluded|mentioned)\b|"
+    rf"\b(?:appeared|ranked|recommended|listed|mentioned|cited)\b[^.!?;\n]{{0,25}}"
+    rf"\b(?:\d+\s*(?:of|out\s+of)\s*\d+|\d+\s*%)|"
+    rf"\b(?:gained|lost|rose|fell|increased|decreased|improved|boosted)\b"
+    rf"[^.!?;\n]{{0,40}}\b(?:ranking|visibility|recommendations|citations|pawc)\b)",
+    re.IGNORECASE,
+)
+_NARRATIVE_BOUNDARY = re.compile(r"(?<=[.!?;])\s+|[\r\n]+")
+
+
+def website_narrative(value):
+    """Keep descriptive prose, not unverified rank/visibility assertions.
+
+    This deliberately excludes measurement-like prose even when a supported
+    observation is available. Its citation, scope, and entity adjudication
+    come from the structured row, never free text from an older run.
+    """
+    fragments = [part.strip() for part in _NARRATIVE_BOUNDARY.split(text(value)) if part.strip()]
+    # Check the full clause too, catching rank claims that use 'No. 2'.
+    if not _DISCOVERY_ASSERTION.search(text(value)):
+        return text(value), False
+    suppressed = set()
+    for index, fragment in enumerate(fragments):
+        if _DISCOVERY_ASSERTION.search(fragment):
+            suppressed.add(index)
+        if index+1<len(fragments) and fragment.lower().endswith("no.") and re.match(r"^\d", fragments[index+1]):
+            if _DISCOVERY_ASSERTION.search(fragment+" "+fragments[index+1]):
+                suppressed.update((index,index+1))
+    if not suppressed:  # An assertion spans an unexpected boundary.
+        return "", True
+    return " ".join(fragment for index,fragment in enumerate(fragments) if index not in suppressed), True
 
 
 def public_url(value):
@@ -380,8 +431,9 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     if evidence is None:
         return (LEGACY_ISSUE,)
     issues = []
-    experiment=result.get("report_version")==EXPERIMENT_VERSION
+    experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
+    guard_narrative=result.get("report_version")==EXPERIMENT_VERSION
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -470,7 +522,8 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     for item in rows(evidence.get("findings")):
         page_url = public_url(item.get("page_url"))
         support = refs(item)
-        if (page_url in page_urls and text(item.get("section")) and text(item.get("observation"))
+        description=website_narrative(item.get("observation"))[0] if guard_narrative else text(item.get("observation"))
+        if (page_url in page_urls and text(item.get("section")) and description
                 and support and support <= checked_pages.keys()
                 and any(public_url(checked_pages[key]["url"]) == page_url for key in support)):
             findings.add((page_url, normalized(item["section"])))
@@ -488,6 +541,10 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         needed = ("section", "problem", "proposed_copy", "rationale", "priority", "effort", "validation")
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
+            continue
+        if guard_narrative and (website_narrative(item.get("proposed_copy"))[1]
+                or not all(website_narrative(item.get(field))[0] for field in (
+                    "problem","rationale","validation","placement","implementation"))):
             continue
         if v3:
             related_queries = {text(value) for value in item.get("related_query_ids",[])

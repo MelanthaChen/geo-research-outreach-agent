@@ -7,8 +7,8 @@ from docx import Document
 from docx.shared import Inches, Pt
 
 from .report_quality import (
-    EXPERIMENT_VERSION, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, normalized, observed_competitor, page_copy,
-    page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text,
+    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, normalized, observed_competitor, page_copy,
+    page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text, website_narrative,
 )
 from .reporting import _add_table, _clear_document
 
@@ -38,13 +38,43 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     pages = page_index(evidence, site)
     visibility = evidence.get("visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
-    experimental=result.get("report_version")==EXPERIMENT_VERSION
+    experimental=result.get("report_version") in EXPERIMENT_VERSIONS
     observations = supported_observations(evidence,site,query_by_id.keys(),experimental=experimental)
     certificate=controlled_evidence(evidence,site) if experimental else None
     recommendations = rows(evidence.get("recommendations"))
     findings = rows(evidence.get("findings"))
     review_only = result.get("report_review_only") is True
     issues = assess_report(result,require_grounded=review_only)
+
+    def narrative(value):
+        return website_narrative(value)[0] if experimental else text(value)
+
+    def discovery_context(doc, item, *prose_fields):
+        refs=item.get("related_observation_ids")
+        obs_keys={text(key) for key in refs} if isinstance(refs,list) else set()
+        linked=[row for row in observations if row["source_id"] in obs_keys]
+        if experimental:
+            if any(website_narrative(item.get(field))[1] for field in prose_fields):
+                doc.add_paragraph("An unverified measurement statement was omitted from the analysis. "
+                                  "Only the linked observations below or in Section 3 establish discovery results.")
+            for obs in linked:
+                query=_shown(query_by_id[obs["query_id"]].get("text"))
+                position=obs["target_position"]
+                if obs["platform_id"]==GROUNDED_PLATFORM:
+                    label="OpenAI API answer"
+                    disposition=(f"verified target at answer position {position}" if position is not None
+                                 else "target identity unresolved; neither absence nor position is established"
+                                 if obs.get("target_appeared") is None
+                                 else "verified target appearance without ranked position" if obs["target_appeared"]
+                                 else "no verified target appearance in this answer")
+                else:
+                    label="Exa web search"
+                    disposition=(f"target website at web result {position}" if position is not None
+                                 else "target website not identified in returned links")
+                _detail(doc,label+" discovery context",
+                        f'{query} · {disposition} [{obs["source_id"]}]')
+        elif obs_keys:
+            _detail(doc,"Discovery observations",_joined(refs))
 
     doc = Document(str(template))
     _clear_document(doc)
@@ -82,7 +112,9 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             key=lambda item: ({"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3),
                               pending_confirmation(item.get("owner_confirmation"))),
         )[0]
-        _detail(doc, "First change to review", first.get("problem"))
+        issue=narrative(first.get("problem"))
+        if issue:
+            _detail(doc, "First change to review", issue)
     if issues:
         for issue in issues:
             doc.add_paragraph(issue, style="List Bullet")
@@ -149,7 +181,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 _detail(doc,"Observation evidence",obs.get("source_id"))
                 for entry in rows(obs.get("recommendation_entries")):
                     links = _joined(entry.get("citation_urls"))
-                    doc.add_paragraph(f"{entry['position']}. {entry['name']}"+(f" — {links}" if links else " — no verified citation"))
+                    unresolved=(" (entry name as returned; target identity not verified)"
+                                if experimental and obs.get("target_appeared") is None and entry.get("is_target") is None else "")
+                    doc.add_paragraph(f"{entry['position']}. {entry['name']}{unresolved}"+
+                                      (f" — {links}" if links else " — no verified citation"))
                     adjudication=entry.get("identity_resolution")
                     if (entry.get("is_target") is True and isinstance(adjudication,dict)
                             and adjudication.get("basis")=="CORROBORATED_THIRD_PARTY_ENTITY"):
@@ -194,14 +229,16 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _detail(doc,label,f"Position {competitor['position']} for {_shown(query.get('text'))}")
         else:
             doc.add_paragraph("This competitor was not confirmed in the recorded same-query results.")
-        if text(competitor.get("content_excerpt")):
-            label = "Model answer excerpt, not independent site copy" if comparison_source==GROUNDED_PLATFORM else "Public excerpt"
-            _detail(doc,label,competitor["content_excerpt"][:650])
+        model_excerpt=competitor.get("platform_id")==GROUNDED_PLATFORM
+        excerpt=narrative(competitor.get("content_excerpt")) if model_excerpt else text(competitor.get("content_excerpt"))
+        if excerpt:
+            label = "Model answer excerpt, not independent site copy" if model_excerpt else "Public excerpt"
+            _detail(doc,label,excerpt[:650])
         if _joined(competitor.get("information_topics")):
             _detail(doc, "Information communicated", _joined(competitor["information_topics"]))
         if _joined(competitor.get("evidence_ids")):
             _detail(doc, "Evidence IDs", _joined(competitor["evidence_ids"]))
-        _detail(doc, "Comparison limit", _shown(competitor.get("limitation"),
+        _detail(doc, "Comparison limit", _shown(narrative(competitor.get("limitation")),
             "This sample does not establish which content caused the observed placement."))
 
     for page in rows(evidence.get("competitor_evidence")):
@@ -232,8 +269,11 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     for finding in findings:
         doc.add_heading(_shown(finding.get("section")), 2)
         _detail(doc, "Page", public_url(finding.get("page_url")))
-        _detail(doc, "Observed gap", finding.get("observation"))
+        gap=narrative(finding.get("observation"))
+        _detail(doc, "Observed gap", _shown(gap,"No independent description of the site gap remains after evidence checks."))
         _detail(doc, "Evidence IDs", _joined(finding.get("evidence_ids")))
+        if experimental:
+            discovery_context(doc,finding,"observation")
         if _joined(finding.get("competitor_evidence_ids")):
             _detail(doc,"Competitor evidence used",_joined(finding["competitor_evidence_ids"]))
         if pending_confirmation(finding.get("owner_confirmation")):
@@ -249,25 +289,24 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     for index, item in enumerate(ordered, 1):
         doc.add_heading(f"Edit {index} · " + _shown(item.get("section")), 2)
         _detail(doc, "Location", public_url(item.get("page_url")))
-        if text(item.get("placement")):
-            _detail(doc, "Where to edit", item["placement"])
-        if text(item.get("implementation")):
-            _detail(doc, "What to change", item["implementation"])
+        if location := narrative(item.get("placement")):
+            _detail(doc, "Where to edit", location)
+        if action := narrative(item.get("implementation")):
+            _detail(doc, "What to change", action)
         _detail(doc, "Priority / effort", f"{_shown(item.get('priority'))} / {_shown(item.get('effort'))}")
-        _detail(doc, "Problem", item.get("problem"))
+        _detail(doc, "Problem", narrative(item.get("problem")))
         if text(item.get("original_quote")):
             _detail(doc, "Existing wording", item["original_quote"])
-        _detail(doc, "Why this may help", item.get("rationale"))
+        _detail(doc, "Why this may help", narrative(item.get("rationale")))
         if experimental:
             tested=certificate and certificate["recommendation_id"]==item.get("id")
             _detail(doc,"Evidence state","Evaluated in a controlled fixed-context test; no public-site improvement measured"
                     if tested else "Untested optimization hypothesis; no effect is established")
         _detail(doc, "Evidence IDs", _joined(item.get("evidence_ids")))
-        if _joined(item.get("related_observation_ids")):
-            _detail(doc, "Discovery observations", _joined(item["related_observation_ids"]))
+        discovery_context(doc,item,"placement","implementation","problem","rationale","validation")
         if _joined(item.get("competitor_evidence_ids")):
             _detail(doc, "Competitor page evidence", _joined(item["competitor_evidence_ids"]))
-        _detail(doc, "How to check", item.get("validation"))
+        _detail(doc, "How to check", narrative(item.get("validation")))
         if pending_confirmation(item.get("owner_confirmation")):
             _detail(doc, "Confirm before implementation", _joined(item.get("owner_confirmation")) or "Requires owner confirmation")
 
@@ -283,8 +322,13 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             status = "Owner confirmation required" if pending_confirmation(item.get("owner_confirmation")) else (
                 "Proposed copy for review" if issues else "Proposed copy")
             doc.add_paragraph(status + " · " + _shown(item.get("section")), style="Heading 3")
-            for paragraph in _shown(item.get("proposed_copy"), "No publishable wording supplied.").split("\n\n"):
-                doc.add_paragraph(paragraph)
+            copy=item.get("proposed_copy")
+            if experimental and website_narrative(copy)[1]:
+                # Do not rewrite copy covered by the intervention fingerprint.
+                doc.add_paragraph("Replacement copy withheld pending review of an unverified measurement claim.")
+            else:
+                for paragraph in _shown(copy, "No publishable wording supplied.").split("\n\n"):
+                    doc.add_paragraph(paragraph)
 
     if experimental:
         doc.add_heading("Controlled intervention evaluation", 2)
@@ -336,7 +380,7 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 action = f"{label}: {action}" if label and action else action or label
             else:
                 action = text(step)
-            if action:
+            if action := narrative(action):
                 roadmap_steps.append(action[:500])
     if roadmap_steps:
         for step in roadmap_steps:
@@ -355,11 +399,11 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     if isinstance(plan, dict):
         for key, label in (("baseline", "Baseline to save"), ("followup", "Follow-up"),
                            ("metrics", "Metrics to track"), ("attribution", "Interpretation")):
-            if value := _joined(plan.get(key)):
+            if value := narrative(_joined(plan.get(key))):
                 _detail(doc, label, value[:700])
     for item in ordered:
-        if text(item.get("validation")):
-            _detail(doc, _shown(item.get("section")), item["validation"])
+        if check := narrative(item.get("validation")):
+            _detail(doc, _shown(item.get("section")), check)
 
     doc.add_heading("10. Evidence, methodology, and limitations", 1)
     for key, page in pages.items():
@@ -409,8 +453,8 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             doc.add_paragraph("Some provider usage remains unresolved; do not treat the estimate as a final charge.")
     limitations = evidence.get("limitations") if isinstance(evidence.get("limitations"), list) else []
     for limitation in limitations:
-        if text(limitation):
-            doc.add_paragraph(limitation, style="List Bullet")
+        if description := narrative(limitation):
+            doc.add_paragraph(description, style="List Bullet")
     output.parent.mkdir(parents=True, exist_ok=True)
     doc.save(output)
     return output

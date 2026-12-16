@@ -15,7 +15,7 @@ from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,Outcom
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
 from outreach_agent.report_quality import (
-    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
+    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
     RENDERER as BUSINESS_RENDERER, assess_report, controlled_evidence, report_evidence, same_business_site,
 )
 
@@ -23,7 +23,8 @@ BUSINESS_REPORT_VERSION = EXPERIMENT_VERSION
 BUSINESS_REPORT_VERSIONS = ('business-v2','business-v3',*EXPERIMENT_VERSIONS)
 CONTROLLED_REPORT_VERSIONS = ('business-v3',*EXPERIMENT_VERSIONS)
 EXPERIMENT_FOLLOWUP_PARENTS = {EXPERIMENT_V2:EXPERIMENT_V1,EXPERIMENT_VERSION:EXPERIMENT_V2,
-                               EXPERIMENT_REFINEMENT_VERSION:EXPERIMENT_VERSION}
+                               EXPERIMENT_REFINEMENT_VERSION:EXPERIMENT_VERSION,
+                               EXPERIMENT_DEPTH_VERSION:EXPERIMENT_REFINEMENT_VERSION}
 BUSINESS_RESEARCH_VERSIONS = {BUSINESS_RESEARCH_STAGE:'business-v3',
     BUSINESS_EXPERIMENT_RESEARCH_STAGE:EXPERIMENT_V1,BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE:EXPERIMENT_V2,
     BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE:BUSINESS_REPORT_VERSION}
@@ -548,27 +549,32 @@ def _exact_engine_state(state,key):
 
 
 def next_controlled_report_version(prior_version, prior_status):
-    if prior_version==EXPERIMENT_REFINEMENT_VERSION:
+    if prior_version==EXPERIMENT_DEPTH_VERSION:
         return None
     for followup,parent in EXPERIMENT_FOLLOWUP_PARENTS.items():
         if prior_version==parent:
-            return followup if prior_status=='DRAFT_INCOMPLETE' else None
+            return followup if prior_status==('COMPLETED' if followup==EXPERIMENT_DEPTH_VERSION else 'DRAFT_INCOMPLETE') else None
     return EXPERIMENT_V1 if prior_version=='business-v3' else 'business-v3'
 
 
 def _require_experiment_followup_parent(c, report, previous, inv, job, version):
-    # Follow-ups reuse only their immediate intact draft, never an approved
-    # historical file or another company's authorized checkpoint.
+    # Version 5 expands an intact, ready but not approved v4 review copy.
+    # Earlier recovery versions are still limited to incomplete drafts.
     _business_result_binding(previous,inv,job,expected_version=EXPERIMENT_FOLLOWUP_PARENTS[version])
-    if (job['stage']!=BUSINESS_REVIEW_STAGE or job['status']!='DRAFT_INCOMPLETE'
+    ready_parent=version==EXPERIMENT_DEPTH_VERSION
+    expected_status='COMPLETED' if ready_parent else 'DRAFT_INCOMPLETE'
+    parent_issues=assess_report(previous,expected_website=inv['website'],expected_business=inv['company_name'],
+                                require_grounded=True)
+    if (job['stage']!=BUSINESS_REVIEW_STAGE or job['status']!=expected_status
             or job['result_id']!=previous['record_id'] or not report
             or report['id']!=_business_report_id(job['id'],previous)
             or not _valid_report_artifact(dict(report),previous['record_id'])
-            or not assess_report(previous,expected_website=inv['website'],expected_business=inv['company_name'],
-                                 require_grounded=True)):
-        raise ConfigurationBlocked('The experiment follow-up requires the exact intact preceding incomplete draft')
-    if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION) and controlled_evidence(report_evidence(previous),inv['website']) is None:
-        raise ConfigurationBlocked('The analysis follow-up requires a valid saved paired intervention')
+            or bool(parent_issues)==ready_parent):
+        raise ConfigurationBlocked('The follow-up requires the intact exact preceding '
+                                   + ('ready-for-review report' if ready_parent else 'incomplete draft'))
+    if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION,EXPERIMENT_DEPTH_VERSION) and controlled_evidence(
+            report_evidence(previous),inv['website']) is None:
+        raise ConfigurationBlocked('The research follow-up requires a valid saved paired intervention')
     approval=c.scalar(select(report_reviews.c.id).where(report_reviews.c.report_id==report['id'],
                       report_reviews.c.decision=='APPROVED').limit(1))
     delivery=c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==report['id']).limit(1))
@@ -669,7 +675,11 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
         if not isinstance(result, dict):
             raise ConfigurationBlocked('The Engine did not return the completed business evidence')
         _business_result_binding(result, inv, current, expected_version=version)
-        if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION):
+        if version==EXPERIMENT_DEPTH_VERSION:
+            before,after=report_evidence(existing_result),report_evidence(result)
+            if any(dump(before.get(field))!=dump(after.get(field)) for field in ("queries","visibility")):
+                raise ConfigurationBlocked('The deeper research must preserve the captured baseline separately')
+        if version in (EXPERIMENT_VERSION,EXPERIMENT_REFINEMENT_VERSION,EXPERIMENT_DEPTH_VERSION):
             saved_control=controlled_evidence(report_evidence(existing_result),inv['website'])
             returned_control=controlled_evidence(report_evidence(result),inv['website'])
             if not saved_control or not returned_control or dump(saved_control)!=dump(returned_control):

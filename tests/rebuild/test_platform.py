@@ -1230,7 +1230,8 @@ def test_incomplete_business_report_stays_admin_visible_but_cannot_be_approved_o
     doc=Document(io.BytesIO(report['document']))
     doc_text='\n'.join(p.text for p in doc.paragraphs)
     assert 'DO NOT SEND' in doc_text and 'No verified search observations' in doc_text
-    assert 'Publish the services-page clarification.' in doc_text
+    assert 'Publish the services-page clarification.' not in doc_text
+    assert 'Resolve the draft issues before authorizing changes' in doc_text
     assert 'Repeat after recrawl.' in doc_text
     assert 'Career Center' not in doc_text
 
@@ -1575,7 +1576,7 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
         doc=Document(io.BytesIO(report['document']))
         paragraphs='\n'.join(p.text for p in doc.paragraphs)
         assert 'Provider requests and estimated usage' in paragraphs and 'USD 0.0210' in paragraphs
-        assert 'public website evidence' in paragraphs and 'Business facts grounded' in paragraphs
+        assert 'Independently captured website' in paragraphs and 'Business facts grounded' in paragraphs
         assert 'Controlled intervention evaluation' in paragraphs and 'no public-site improvement measured' in paragraphs
         assert 'Untested optimization hypothesis' in paragraphs and 'independently corroborated' in paragraphs
         report_id,digest=report['id'],report['sha256']
@@ -1812,6 +1813,94 @@ def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_e
         assert dict(c.execute(select(submissions)).mappings().one())==consent_before
         assert worker.report_admission(c,original['id'],latest['report_id'])['admission_mode']=='controlled'
         assert not c.scalar(select(reports.c.is_active).where(reports.c.id==followup['report_id']))
+
+    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION as V5
+    assert worker.next_controlled_report_version(V4, 'COMPLETED')==V5
+    assert worker.next_controlled_report_version(V4, 'DRAFT_INCOMPLETE') is None
+    assert worker.next_controlled_report_version(V5, 'COMPLETED') is None
+    with db.transaction() as c:
+        saved_v4=dict(c.execute(select(reports).where(reports.c.id==latest['report_id'])).mappings().one())
+        c.execute(report_reviews.insert().values(id='v4-old-approval',report_id=saved_v4['id'],document_sha256=saved_v4['sha256'],
+            decision='APPROVED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T15:00:00+00:00'))
+        c.execute(report_reviews.insert().values(id='v4-later-review',report_id=saved_v4['id'],document_sha256=saved_v4['sha256'],
+            decision='CHANGES_REQUESTED',reviewer_email='admin@example.org',reviewed_at='2026-12-16T16:00:00+00:00'))
+    with pytest.raises(ConfigurationBlocked,match='previously approved'):
+        worker.run_exact_business_report(db,original['id'],no_engine,version=V5)
+    with db.transaction() as c:
+        c.execute(report_reviews.delete().where(report_reviews.c.report_id==saved_v4['id']))
+    v5,_=_depth_case(original)
+    class Depth:
+        def reconcile(self,key):
+            assert key.endswith(':'+V5)
+            return {'job_id':key,'status':'COMPLETED','result':v5}
+    changed=v5['report_evidence']['queries'][0]
+    name=changed['text']
+    changed['text']='Changed baseline text'
+    with pytest.raises(ConfigurationBlocked,match='preserve the captured baseline'):
+        worker.run_exact_business_report(db,original['id'],Depth,version=V5)
+    changed['text']=name
+    expanded=worker.run_exact_business_report(db,original['id'],Depth,version=V5)
+    assert expanded['quality_status']=='READY_FOR_ADMIN_REVIEW' and expanded['review_only']
+    assert worker.run_exact_business_report(db,original['id'],no_engine,version=V5)==expanded
+    assert count(db,jobs)==1 and count(db,reports)==6 and count(db,deliveries)==0
+    with db.transaction() as c:
+        archived=c.execute(select(reports).where(reports.c.id==saved_v4['id'])).mappings().one()
+        assert not archived['is_active'] and archived['document']==saved_v4['document']
+        assert dict(c.execute(select(submissions)).mappings().one())==consent_before
+        assert worker.report_admission(c,original['id'],expanded['report_id'])['admission_mode']=='controlled'
+
+
+def _depth_case(original):
+    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION, DEPTH_METRICS
+    result=_experiment_envelope(original,version=EXPERIMENT_DEPTH_VERSION)
+    evidence=result['report_evidence']
+    old=evidence['controlled_intervention']
+    tested=evidence['recommendations'][-1]
+    from hashlib import sha256
+    arms={}
+    samples=[]
+    for arm in ("original","treatment"):
+        values={"target_listed":1,"target_position":1,"target_reciprocal_rank":1,"target_source_cited":1,
+                "fact_quote_support":1,"required_fact_coverage":float(arm=="treatment")}
+        arms[arm]={"valid_samples":2,**{key:{"mean":value,"scored_samples":2} for key,value in values.items()}}
+        samples.extend({"pair_index":i,"condition":arm,"provider_response_id":f"depth-{i}-{arm}","metrics":dict(values),
+                        "captured_at":"2026-12-16T14:30:00+00:00","answer":"Fixture report answer"} for i in (1,2))
+    evaluation={**old,"protocol":"bounded-geo-depth/v1","sampling_protocol":old["protocol"],
+                "recommendation_id":tested["id"],"target_url":tested["page_url"],
+                "proposed_copy_sha256":sha256(tested["proposed_copy"].encode()).hexdigest(),
+                "evaluation_record_id":"depth-evaluation-xyz","samples":samples,"arms":arms,"fact_checks":[],
+                "paired_deltas":[{"pair_index":i,**{name:int(name=="required_fact_coverage") for name in DEPTH_METRICS}}
+                                 for i in (1,2)]}
+    evidence["deep_study"]={"new_candidate_ids":[tested["id"]],"evaluations":[evaluation]}
+    return result,evaluation
+
+
+def test_experiment_depth_docx_keeps_audit_separate_and_does_not_claim_fake_gains(tmp_path):
+    from docx import Document
+    from outreach_agent.business_reporting import generate_business_report
+    from outreach_agent.report_quality import assess_report
+    job={'invitation_id':'inv-test','submission_id':'submission-test'}
+    result,data=_depth_case(job)
+    evidence=result['report_evidence']
+    competitor=evidence['competitors'][0]
+    evidence['competitors'].append(dict(competitor))
+    evidence['findings'].append(dict(evidence['findings'][0],
+         observation="This is a complete sentence. The archived long sentence does not state wh"))
+    assert not assess_report(result)
+    path=tmp_path/'depth.docx'
+    generate_business_report(result,path,Path('templates/company_geo_analysis_report_template.docx'))
+    doc=Document(path)
+    paragraphs='\n'.join(p.text for p in doc.paragraphs)
+    body,appendix=paragraphs.split('Appendix A · Technical evidence')
+    assert body.count('\n'+competitor['name']+'\n')==1
+    assert 'This is a complete sentence.' in body and 'does not state wh' not in body
+    assert 'Review first for clearer answers' in body and 'Consumer' not in body
+    assert 'depth-evaluation-xyz' not in body and 'depth-evaluation-xyz' in appendix
+    assert 'Plan fingerprint' not in body and 'Plan fingerprint' in appendix
+    data['arms']['treatment']['required_fact_coverage']['mean']=.5
+    assert any('lacks valid responses' in issue for issue in assess_report(result))
+    generate_business_report(result,path,Path('templates/company_geo_analysis_report_template.docx'))
+    assert 'Review first for clearer answers' not in '\n'.join(p.text for p in Document(path).paragraphs)
 
 
 def test_experiment_v3_neutral_docx_and_exact_quote_requirement(tmp_path):

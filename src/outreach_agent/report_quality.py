@@ -19,7 +19,8 @@ EXPERIMENT_V1 = "business-v3-experiment-v1"
 EXPERIMENT_V2 = "business-v3-experiment-v2"
 EXPERIMENT_VERSION = "business-v3-experiment-v3"
 EXPERIMENT_REFINEMENT_VERSION = "business-v3-experiment-v4"
-EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION)
+EXPERIMENT_DEPTH_VERSION = "business-v3-experiment-v5"
+EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -491,6 +492,108 @@ def controlled_evidence(evidence, site):
     return experiment
 
 
+DEPTH_PROTOCOL = "bounded-geo-depth/v1"
+DEPTH_METRICS = ("target_listed","target_position","target_reciprocal_rank","target_source_cited",
+                 "fact_quote_support","required_fact_coverage")
+
+
+def depth_discovery(evidence, site):
+    """An expanded retrieval row never replaces a previously measured baseline row."""
+    depth=evidence.get("deep_study")
+    extra=depth.get("expanded_discovery") if isinstance(depth,dict) else None
+    if not isinstance(extra,dict) or extra.get("protocol")!=DEPTH_PROTOCOL or extra.get("platform_id")!=SEARCH_PLATFORM:
+        return (), ()
+    queries={q["id"]:q for q in rows(evidence.get("queries")) if text(q.get("id"))}
+    sampled={r.get("query_id") for r in rows((evidence.get("visibility") or {}).get("observations"))
+             if r.get("platform_id")==SEARCH_PLATFORM and r.get("status")=="MEASURED"}
+    accepted=[]
+    for row in rows(extra.get("queries"))[:2]:
+        key=row.get("id")
+        if (key in queries and key not in sampled and row.get("text")==queries[key].get("text")
+                and row.get("intent")==queries[key].get("intent") and row not in accepted):
+            accepted.append(row)
+    visibility=evidence.get("visibility") or {}
+    return accepted,supported_observations({**evidence,"visibility":{**visibility,"observations":[
+        r for r in rows(extra.get("observations")) if r.get("platform_id")==SEARCH_PLATFORM]}},
+        site,{row["id"] for row in accepted},experimental=True)
+
+
+def depth_evaluation(evaluation, evidence, site):
+    """Only promote a complete evaluation that is bound to four unique matched responses."""
+    if (not isinstance(evaluation,dict) or evaluation.get("protocol")!=DEPTH_PROTOCOL
+            or evaluation.get("sampling_protocol")!="outreach-controlled-intervention/v1"
+            or evaluation.get("status")!="COMPLETE"
+            or evaluation.get("environment")!="controlled_fixed_document_context"
+            or not text(evaluation.get("evaluation_record_id")) or not text(evaluation.get("model"))
+            or not all(fingerprint(evaluation.get(key)) for key in (
+                "plan_sha256","original_sha256","treatment_sha256","proposed_copy_sha256"))
+            or evaluation["original_sha256"]==evaluation["treatment_sha256"]
+            or not isinstance(evaluation.get("settings"),dict) or not evaluation["settings"]
+            or not same_business_site(site,evaluation.get("target_url"))):
+        return None
+    edit=next((r for r in rows(evidence.get("recommendations")) if r.get("id")==evaluation.get("recommendation_id")
+               and public_url(r.get("page_url"))==public_url(evaluation.get("target_url"))
+               and isinstance(r.get("proposed_copy"),str)
+               and sha256(r["proposed_copy"].encode()).hexdigest()==evaluation["proposed_copy_sha256"]),None)
+    if not edit or not any(r.get("id")==evaluation.get("query_id") and r.get("text")==evaluation.get("query_text")
+                          for r in rows(evidence.get("queries"))):
+        return None
+    refs=rows(evaluation.get("references"))
+    if (not refs or any(not public_url(r.get("url")) or not fingerprint(r.get("content_sha256"))
+                       or not parsed_time(r.get("captured_at")) for r in refs)):
+        return None
+    pairs={};used=set()
+    for row in rows(evaluation.get("samples")):
+        arm,index=row.get("condition"),row.get("pair_index")
+        key=(arm,index)
+        provider_id=text(row.get("provider_response_id"))
+        metrics=row.get("metrics")
+        if (arm not in ("original","treatment") or type(index) is not int or index not in (1,2) or key in pairs
+                or not provider_id or provider_id in used or not parsed_time(row.get("captured_at"))
+                or not text(row.get("answer")) or not isinstance(metrics,dict)):
+            return None
+        for name in DEPTH_METRICS:
+            val=metrics.get(name)
+            if val is None and name in ("target_position","fact_quote_support","required_fact_coverage"):
+                continue
+            if type(val) not in (int,float) or not isfinite(val):
+                return None
+            if ((name=="target_position" and (type(val) is not int or not 1<=val<=3))
+                    or (name in ("target_listed","target_source_cited") and val not in (0,1))
+                    or (name!="target_position" and not 0<=val<=1)):
+                return None
+        position=metrics.get("target_position")
+        if (metrics["target_listed"]!=(1 if position else 0)
+                or not isclose(metrics["target_reciprocal_rank"],1/position if position else 0,abs_tol=1e-6)):
+            return None
+        pairs[key]=metrics
+        used.add(provider_id)
+    deltas={row.get("pair_index"):row for row in rows(evaluation.get("paired_deltas"))}
+    arms=evaluation.get("arms")
+    if len(pairs)!=4 or set(deltas)!={1,2} or not isinstance(arms,dict):
+        return None
+    for name in DEPTH_METRICS:
+        for arm in ("original","treatment"):
+            aggregate=arms.get(arm)
+            block=aggregate.get(name) if isinstance(aggregate,dict) else None
+            values=[pairs[arm,i].get(name) for i in (1,2) if pairs[arm,i].get(name) is not None]
+            if not isinstance(block,dict) or aggregate.get("valid_samples")!=2 or block.get("scored_samples")!=len(values):
+                return None
+            mean=block.get("mean")
+            if (not values and mean is not None) or (values and (
+                    type(mean) not in (float,int) or not isclose(mean,sum(values)/len(values),abs_tol=1e-6))):
+                return None
+        for i in (1,2):
+            a,b=(pairs[arm,i].get(name) for arm in ("original","treatment"))
+            delta=deltas[i].get(name)
+            if a is None or b is None:
+                if delta is not None:
+                    return None
+            elif type(delta) not in (int,float) or not isclose(delta,b-a,abs_tol=1e-6):
+                return None
+    return evaluation
+
+
 def _semantically_validated(value):
     return isinstance(value,dict) and value.get("method")=="evidence_bound_llm" and value.get("status")=="VALIDATED"
 
@@ -516,7 +619,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION)
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -617,7 +720,8 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
     eligible_edit_ids=set()
-    observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in observations}
+    additional=depth_discovery(evidence,site)[1] if result.get("report_version")==EXPERIMENT_DEPTH_VERSION else ()
+    observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in [*observations,*additional]}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
         support = refs(item)
@@ -625,7 +729,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION):
+        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):
@@ -655,6 +759,17 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         certificate=controlled_evidence(evidence,site)
         if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
             issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
+    if result.get("report_version")==EXPERIMENT_DEPTH_VERSION:
+        depth=evidence.get("deep_study")
+        if not isinstance(depth,dict):
+            issues.append("Document the additional research and disclose which proposed edits were not tested.")
+        else:
+            ids=depth.get("new_candidate_ids")
+            if not isinstance(ids,list) or any(not text(i) or i not in eligible_edit_ids for i in ids):
+                issues.append("Every new owner edit must be traceable to exact wording, source pages and observed evidence.")
+            if any(row.get("status")=="COMPLETE" and depth_evaluation(row,evidence,site) is None
+                   for row in rows(depth.get("evaluations"))):
+                issues.append("An additional claimed test lacks valid responses or a verified exact-edit binding.")
     limitations = evidence.get("limitations")
     if not isinstance(limitations, list) or not any(text(item) for item in limitations):
         issues.append("Document the measurement limits, evidence gaps and interpretation cautions.")

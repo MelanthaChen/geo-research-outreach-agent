@@ -24,8 +24,9 @@ EXPERIMENT_SOURCE_VERSION = "business-v3-experiment-v6"
 EXPERIMENT_LOCKED_VERSION = "business-v3-experiment-v7"
 EXPERIMENT_FINAL_VERSION = "business-v3-experiment-v8"
 EXPERIMENT_GROUNDED_RETRY_VERSION = "business-v3-experiment-v9"
+ROUTINE_VERSION = "business-v3-routine-v1"
 EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION,
-                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION)
+EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, ROUTINE_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -773,9 +774,11 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     if evidence is None:
         return (LEGACY_ISSUE,)
     issues = []
-    experiment=result.get("report_version") in EXPERIMENT_VERSIONS
+    version=result.get("report_version")
+    routine=version==ROUTINE_VERSION
+    experiment=version in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION)
+    guard_narrative=routine or version in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -811,6 +814,11 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Use at least three distinct, non-branded discovery queries across two evidence-based consumer intents.")
 
     observations = supported_observations(evidence,site,queries.keys(),experimental=experiment)
+    if routine:
+        # Use only separately validated rows, not raw statuses or an edited frozen cohort.
+        _, extra_search = depth_discovery(evidence,site)
+        _, extra_answers = final_grounded_evidence(evidence,site)
+        observations = [*observations, *extra_search, *extra_answers]
     measured_queries = defaultdict(set)
     for obs in observations:
         if type(obs.get("target_appeared")) is bool:
@@ -827,8 +835,16 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     if not all(label in unsupported_labels for label in ("chatgpt", "gemini", "google")):
         issues.append("Explicitly identify and explain unavailable ChatGPT, Gemini and Google measurements.")
 
+    competitors = rows(evidence.get("competitors"))
+    competitor_pages = rows(evidence.get("competitor_evidence"))
+    if routine:
+        expanded_study = evidence.get("deep_study")
+        extra_discovery = expanded_study.get("expanded_discovery") if isinstance(expanded_study,dict) else None
+        if isinstance(extra_discovery,dict):
+            competitors += rows(extra_discovery.get("competitors"))
+            competitor_pages += rows(extra_discovery.get("competitor_evidence"))
     if not any(text(item.get("content_excerpt")) and observed_competitor(item,observations,site)
-               for item in rows(evidence.get("competitors"))):
+               for item in competitors):
         issues.append("Identify at least one genuine same-query competitor with a grounded excerpt tied to the recorded observations.")
 
     competitor_page_ids=set()
@@ -849,8 +865,8 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
             issues.append("Complete evidence-bound business understanding with at least three verified facts across two kinds.")
         if not _semantically_validated(evidence.get("semantic_analysis")):
             issues.append("Complete validated evidence-grounded analysis. Deterministic placeholders are not a completed analysis.")
-        competitor_page_ids={item["id"] for item in rows(evidence.get("competitor_evidence"))
-            if _competitor_page_matches(item,rows(evidence.get("competitors")),observations,site)}
+        competitor_page_ids={item["id"] for item in competitor_pages
+            if _competitor_page_matches(item,competitors,observations,site)}
         if not competitor_page_ids:
             issues.append("Capture first-party competitor content linked to an actual discovery result or answer citation.")
         progress=evidence.get("research_progress")
@@ -858,6 +874,14 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((isinstance(progress,dict) and progress.get("unsettled_provider"))
                 or (isinstance(budget,dict) and budget.get("unresolved_provider_usage"))):
             issues.append("Reconcile the unresolved provider request from its saved checkpoint before approval.")
+        if routine:
+            accounted = budget.get("reserved_or_accounted_usd") if isinstance(budget,dict) else None
+            cap = budget.get("configured_ceiling_usd") if isinstance(budget,dict) else None
+            if (type(accounted) not in (int,float) or type(cap) not in (int,float)
+                    or not isfinite(accounted) or not isfinite(cap) or not 0 <= accounted <= cap
+                    or cap <= 0 or budget.get("currency")!="USD"
+                    or budget.get("unresolved_provider_usage") is not False):
+                issues.append("Verify the explicitly settled cumulative research budget within its authorized ceiling.")
 
     findings = set()
     uses_competitor_page=False
@@ -876,7 +900,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
     eligible_edit_ids=set()
-    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION) else ()
+    additional=depth_discovery(evidence,site)[1] if version in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION) else ()
     observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in [*observations,*additional]}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
@@ -885,7 +909,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
+        if routine or version in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):
@@ -913,9 +937,15 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Provide copy-ready edits on at least two pages, tied to specific evidenced findings, without unconfirmed facts.")
     if experiment:
         certificate=controlled_evidence(evidence,site)
-        if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
+        valid_trial = bool(certificate and certificate["recommendation_id"] in eligible_edit_ids)
+        if routine and not valid_trial:
+            depth = evidence.get("deep_study")
+            valid_trial = isinstance(depth,dict) and any(
+                trial.get("recommendation_id") in eligible_edit_ids and depth_evaluation(trial,evidence,site)
+                for trial in rows(depth.get("evaluations")))
+        if not valid_trial:
             issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
-    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
+    if routine or version in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
         depth=evidence.get("deep_study")
         if not isinstance(depth,dict):
             issues.append("Document the additional research and disclose which proposed edits were not tested.")
@@ -926,7 +956,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
             if any(row.get("status")=="COMPLETE" and depth_evaluation(row,evidence,site) is None
                    for row in rows(depth.get("evaluations"))):
                 issues.append("An additional claimed test lacks valid responses or a verified exact-edit binding.")
-    if result.get("report_version") in (EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
+    if routine or version in (EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
         final=evidence.get("final_study")
         if not isinstance(final,dict):
             issues.append("The final study must document expanded answer coverage and any competitive comparison separately.")

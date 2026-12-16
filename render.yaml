@@ -8,6 +8,8 @@ services:
     healthCheckPath: /health
     autoDeploy: false
     envVars:
+      - key: OUTREACH_BUSINESS_WORKER_ENABLED
+        value: "true"
       - key: OUTREACH_ALLOW_REMOTE
         value: "true"
       - key: OUTREACH_DATABASE_URL

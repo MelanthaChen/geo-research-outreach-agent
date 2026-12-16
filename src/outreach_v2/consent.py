@@ -22,6 +22,7 @@ BUSINESS_RESEARCH_STAGE = 'BUSINESS_RESEARCH'
 BUSINESS_EXPERIMENT_RESEARCH_STAGE = 'BUSINESS_EXPERIMENT_RESEARCH'
 BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE = 'BUSINESS_EXPERIMENT_V2_RESEARCH'
 BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE = 'BUSINESS_EXPERIMENT_V3_RESEARCH'
+BUSINESS_ROUTINE_RESEARCH_STAGE = 'BUSINESS_ROUTINE_RESEARCH'
 BUSINESS_REPORT_STAGE = 'BUSINESS_REPORT'
 
 def record_owner_identity_binding(db,invitation_id,verified_respondent_email,operator_email):
@@ -111,7 +112,7 @@ def approve_manual_respondent_review(db,submission_id,operator_email,review_note
 
 def _upsert_research_job(c,db,inv,submission_id,stamp,*,fixture=False):
     db.upsert(c,jobs,[dict(id='job-'+sha(inv['id'])[:24],invitation_id=inv['id'],submission_id=submission_id,
-        status='QUEUED',stage='RESEARCH' if fixture else BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE,idempotency_key='outreach-v2:'+inv['id'],property_id=None,audit_id=None,
+        status='QUEUED',stage='RESEARCH' if fixture else BUSINESS_ROUTINE_RESEARCH_STAGE,idempotency_key='outreach-v2:'+inv['id'],property_id=None,audit_id=None,
         opportunity_ids=None,engine_job_id=None,result_id=None,result=None,attempts=0,next_attempt_at=stamp,
         lease_until=None,lease_token=None,error=None,created_at=stamp,started_at=None,completed_at=None,updated_at=stamp)],update=False)
 

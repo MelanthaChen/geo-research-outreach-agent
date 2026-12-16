@@ -12,7 +12,7 @@ from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 from .report_quality import (
-    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, assess_report, controlled_evidence, depth_discovery, depth_evaluation, final_competitive_evidence, final_grounded_evidence, same_business_site, SOURCE_PROTOCOL, SOURCE_METRICS, normalized, observed_competitor, page_copy,
+    EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, ROUTINE_VERSION, SEARCH_PLATFORM, assess_report, controlled_evidence, depth_discovery, depth_evaluation, final_competitive_evidence, final_grounded_evidence, same_business_site, SOURCE_PROTOCOL, SOURCE_METRICS, normalized, observed_competitor, page_copy,
     page_index, pending_confirmation, public_url, report_evidence, rows, supported_observations, text, website_narrative,
 )
 from .reporting import _add_table, _clear_document
@@ -574,7 +574,7 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             _detail(doc,"Detail shown on its site",detail)
         doc.add_paragraph("This comparison shows how other pages present information; it does not explain their placement.")
 
-    if experimental:
+    if experimental and (result.get("report_version")!=ROUTINE_VERSION or certificate or not evaluations):
         doc.add_heading("What the controlled test found", 1)
         if certificate:
             _detail(doc, "Question tested", certificate["query_text"])

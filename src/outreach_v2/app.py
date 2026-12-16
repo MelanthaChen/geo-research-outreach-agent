@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import FileResponse,JSONResponse,Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select,func,exists,bindparam
+from sqlalchemy import select,func,exists,bindparam,or_
 from starlette.concurrency import run_in_threadpool
 from .db import (Database,batches,invitations,jobs,reports,deliveries,worker_runs,events,now,
     admin_users,admin_invites,email_templates,questionnaires,report_reviews,submissions,candidates as candidate_table,
@@ -840,7 +840,7 @@ def create_app(database=None):
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
         from .report_editions import PRESENTATION_VERSION, edition_pair_metadata
-        from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
+        from .worker import (BUSINESS_REVIEW_STAGE, BUSINESS_EDITION_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS, ROUTINE_VERSION,
                              EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,EXPERIMENT_GROUNDED_RETRY_VERSION,next_controlled_report_version,
                              report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible,final_parent_eligible,grounded_retry_parent_eligible)
         with db.transaction() as c:
@@ -863,7 +863,7 @@ def create_app(database=None):
                     .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first() if row['report_id'] else None
                 row['review_status']=latest['decision'] if latest else ('PENDING_REVIEW' if row['report_id'] else None)
                 row['reviewer_email']=latest['reviewer_email'] if latest else None
-                prior_version=next((version for version in CONTROLLED_REPORT_VERSIONS
+                prior_version=next((version for version in (*CONTROLLED_REPORT_VERSIONS,ROUTINE_VERSION)
                                     if (row['result_id'] or '').endswith(':'+version)),None)
                 next_version=next_controlled_report_version(prior_version,row['status'])
                 if next_version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,EXPERIMENT_GROUNDED_RETRY_VERSION) and request.state.session.get('role')=='ADMIN':
@@ -888,7 +888,7 @@ def create_app(database=None):
                     row['delivery_status']='NOT_SCHEDULED'
                 if row['report_id']:
                     incomplete = (row['renderer_version'] != BUSINESS_RENDERER
-                                  or row['status']=='DRAFT_INCOMPLETE' or row['stage']=='REPORT')
+                                  or row['status']=='DRAFT_INCOMPLETE' or row['stage'] in {'REPORT',BUSINESS_EDITION_STAGE})
                     row['report_quality'] = 'INCOMPLETE_DRAFT' if incomplete else 'READY_FOR_ADMIN_REVIEW'
                     if incomplete:
                         row['review_status'] = 'INCOMPLETE_DRAFT'
@@ -1039,10 +1039,12 @@ def create_app(database=None):
         return {'report_id':ident,'document_sha256':expected,'status':decision,'review_id':review_id}
 
     def report_record_quality(connection, report):
-        from .worker import business_approval_issues
+        from .worker import ROUTINE_VERSION, business_approval_issues
         job = dict(connection.execute(select(jobs).where(jobs.c.id==report['job_id'])).mappings().one())
         invitation = dict(connection.execute(select(invitations).where(
             invitations.c.id==job['invitation_id'])).mappings().one())
+        if parse(job.get('result')).get('report_version')==ROUTINE_VERSION:
+            return ('Only the separate business-facing edition can be approved.',)
         return business_approval_issues(dict(report), job, invitation)
 
     @app.get('/api/reports/{ident}')
@@ -1507,9 +1509,20 @@ def create_app(database=None):
         return {'id':ident,'version':version,'active':True}
 
     @app.get('/api/settings')
-    def settings():
-        with db.transaction() as c:run=c.execute(select(worker_runs).order_by(worker_runs.c.started_at.desc()).limit(1)).mappings().first()
+    def settings(request:Request):
+        from .worker import BUSINESS_ROUTINE_RESEARCH_STAGE, ROUTINE_VERSION
+        with db.transaction() as c:
+            run=c.execute(select(worker_runs).order_by(worker_runs.c.started_at.desc()).limit(1)).mappings().first()
+            routine_statuses={}
+            if request.state.session.get('role')=='ADMIN':
+                for stage, status, count in c.execute(select(jobs.c.stage,jobs.c.status,func.count()).where(or_(
+                    jobs.c.stage==BUSINESS_ROUTINE_RESEARCH_STAGE,
+                    jobs.c.engine_job_id.endswith(':'+ROUTINE_VERSION,autoescape=True),
+                )).group_by(jobs.c.stage,jobs.c.status)):
+                    routine_statuses[f'{stage} / {status}']=count
         return {'business_queue_runner':getattr(app.state,'business_worker_runner_status','NOT_STARTED'),
+            'routine_research_version':ROUTINE_VERSION,
+            **({'routine_research_counts':routine_statuses} if request.state.session.get('role')=='ADMIN' else {}),
             'administrator':os.environ.get('OUTREACH_ADMIN_EMAIL','chen.yuxuan9@northeastern.edu'),
             'sheets_configured':bool(os.environ.get('GEO_RESEARCH_SERVICE_ACCOUNT_JSON_B64') or os.environ.get('GOOGLE_APPLICATION_CREDENTIALS')),
             'engine_url':os.environ.get('GEO_ENGINE_API_URL'),
@@ -1565,9 +1578,9 @@ def create_app(database=None):
         if force_regeneration and (not job_selector or body.get('stage')!='REPORT' or max_jobs!=1):
             raise HTTPException(status_code=400,detail='Forced regeneration requires exact-job REPORT mode')
         report_version=body.get('report_version')
-        from .worker import BUSINESS_REPORT_VERSIONS,EXPERIMENT_FOLLOWUP_PARENTS
+        from .worker import BUSINESS_REPORT_VERSIONS,EXPERIMENT_FOLLOWUP_PARENTS,ROUTINE_VERSION
         if 'report_version' in body and (report_version not in BUSINESS_REPORT_VERSIONS
-                or report_version in EXPERIMENT_FOLLOWUP_PARENTS or not force_regeneration):
+                or report_version==ROUTINE_VERSION or report_version in EXPERIMENT_FOLLOWUP_PARENTS or not force_regeneration):
             raise HTTPException(status_code=400,detail='Business report adoption requires exact forced REPORT mode; use administrator review for the experiment follow-up')
         if max_jobs not in {0,1}:
             raise HTTPException(status_code=400,detail='Only one exact response or one exact job is allowed')

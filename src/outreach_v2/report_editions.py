@@ -51,7 +51,7 @@ class _CurrentTransaction:
 
 def _checked_source(c, source_id, *, expected_sha256=None, allow_delivery=False):
     from .worker import (
-        BUSINESS_RENDERER, BUSINESS_REVIEW_STAGE, _business_report_id, _business_result_binding,
+        BUSINESS_RENDERER, BUSINESS_REVIEW_STAGE, BUSINESS_EDITION_STAGE, ROUTINE_VERSION, _business_report_id, _business_result_binding,
         _valid_report_artifact, _verified_research_submission,
     )
 
@@ -65,12 +65,14 @@ def _checked_source(c, source_id, *, expected_sha256=None, allow_delivery=False)
     invitation = _read(c, invitations, job["invitation_id"])
     candidate = _read(c, candidates, invitation["candidate_id"])
     submission = _read(c, submissions, job["submission_id"])
+    result = parse(job.get("result"))
     stage_ok = (job["stage"] == BUSINESS_REVIEW_STAGE and job["status"] in {"COMPLETED", "DRAFT_INCOMPLETE"}
+                or not allow_delivery and job["stage"] == BUSINESS_EDITION_STAGE
+                and result.get("report_version") == ROUTINE_VERSION
                 or allow_delivery and job["stage"] == "DELIVERY"
                 and job["status"] in {"COMPLETED", "BLOCKED_CONFIGURATION", "RETRY_PENDING"})
     if not source["is_active"] or source["renderer_version"] != BUSINESS_RENDERER or not stage_ok:
         raise ConfigurationBlocked("Editions require the intact current administrator review report")
-    result = parse(job.get("result"))
     _business_result_binding(result, invitation, job)
     if (source["id"] != _business_report_id(job["id"], result)
             or job["result_id"] != result["record_id"] or source["recipient"] != invitation["recipient"]

@@ -912,8 +912,8 @@ def test_worker_consent_intake_automatically_creates_job_without_research_execut
         sub=c.execute(select(submissions).where(submissions.c.reference==invitation['reference'])).mappings().one()
         job=c.execute(select(jobs).where(jobs.c.invitation_id==invitation['id'])).mappings().one()
         assert sub['status']=='AUTHORIZED'
-        from outreach_v2.consent import BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE
-        assert job['stage']==BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE and job['status']=='QUEUED'
+        from outreach_v2.consent import BUSINESS_ROUTINE_RESEARCH_STAGE
+        assert job['stage']==BUSINESS_ROUTINE_RESEARCH_STAGE and job['status']=='QUEUED'
         assert job['attempts']==0 and job['lease_token'] is None
         run=c.execute(select(worker_runs).where(worker_runs.c.id==result['worker_run_id'])).mappings().one()
         assert run['finished_at'] is not None
@@ -1432,7 +1432,7 @@ def _v3_envelope(job):
         edit['proposed_copy']+=' If you are already working on a draft, review it before your visit. You can use it to think through which part of the application you want to discuss.'
     evidence['findings'][0]['competitor_evidence_ids']=['competitor-page']
     evidence['provider_budget']={'currency':'USD','is_invoice':False,'estimated_usd_by_known_usage':0.021,
-        'configured_ceiling_usd':0.25,'reserved_or_accounted_usd':0.04,'surfaces':{
+        'configured_ceiling_usd':0.25,'reserved_or_accounted_usd':0.04,'unresolved_provider_usage':False,'surfaces':{
             'openai_web_recommendations':{'requests_reserved':3,'responses_settled':3,'estimated_usd_by_known_usage':0.021}}}
     return result
 
@@ -1502,12 +1502,12 @@ def test_experiment_gate_rejects_replayed_pair_and_uncorroborated_same_name():
     assert any('resolved target identity' in issue for issue in assess_report(result))
 
 
-def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine_call(db,monkeypatch):
+def test_future_form_to_automatic_routine_report_resumes_render_without_second_engine_call(db,monkeypatch):
     from datetime import timedelta
     from docx import Document
     from outreach_v2 import worker
     from outreach_v2.integrations import SheetRead
-    from outreach_agent.report_quality import EXPERIMENT_VERSION
+    from outreach_agent.report_quality import ROUTINE_VERSION
     from outreach_v2 import report_editions
     newest_presentation=report_editions.PRESENTATION_VERSION
     monkeypatch.setattr(report_editions,'PRESENTATION_VERSION','paired-editions-v2')
@@ -1545,15 +1545,15 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
         def reconcile(self,key):
             calls.append(('reconcile',key));return None
         def start_business(self,key,payload):
-            assert key=='outreach-v2:'+payload['invitation_id']+':'+EXPERIMENT_VERSION
+            assert key=='outreach-v2:'+payload['invitation_id']+':'+ROUTINE_VERSION
             assert payload['consent']['research_authorization']=='YES'
-            assert payload['report_version']==EXPERIMENT_VERSION and payload['profile_id']=='a'
+            assert payload['report_version']==ROUTINE_VERSION and payload['profile_id']=='a'
             self.payload=payload;calls.append(('submit',key))
             return {'job_id':key,'status':'QUEUED'}
         def advance(self,key):
             calls.append(('advance',key))
-            result=_experiment_envelope({'invitation_id':self.payload['invitation_id'],
-                                 'submission_id':self.payload['consent']['submission_id']})
+            result=_routine_envelope_fixture({'invitation_id':self.payload['invitation_id'],
+                                            'submission_id':self.payload['consent']['submission_id']})
             return {'job_id':key,'status':'COMPLETED','property_id':'property-existing',
                     'audit_id':'audit-v3','result':result}
     no_mail=lambda:pytest.fail('The normal business queue must never initialize delivery')
@@ -1564,13 +1564,17 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
     assert count(db,submissions)==2 and count(db,reports)==0
     with db.transaction(serialized=True) as c:
         saved=c.execute(select(jobs).where(jobs.c.stage==worker.BUSINESS_REPORT_STAGE)).mappings().one()
-        assert saved['result_id'].endswith(':'+EXPERIMENT_VERSION) and saved['engine_job_id']==calls[0][1]
+        assert saved['result_id'].endswith(':'+ROUTINE_VERSION) and saved['engine_job_id']==calls[0][1]
         untouched=c.execute(select(submissions).where(submissions.c.id==history_before['id'])).mappings().one()
         assert dict(untouched)==history_before
         c.execute(jobs.update().where(jobs.c.id==saved['id']).values(next_attempt_at=None))
     monkeypatch.delenv('OUTREACH_REPORT_TEMPLATE')
-    ready=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,
+    pending=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,
         engine_factory=lambda:pytest.fail('Report retry must use saved research only'),mail_factory=no_mail)
+    assert pending.get('business_report',{}).get('quality_status')=='RENDERING_EDITIONS',pending
+    assert count(db,reports)==1
+    ready=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,
+        engine_factory=lambda:pytest.fail('Edition rendering must use saved research only'),mail_factory=no_mail)
     assert ready.get('business_report',{}).get('quality_status')=='READY_FOR_ADMIN_REVIEW',ready
     assert count(db,deliveries)==0 and count(db,reports)==3 and count(db,jobs)==2
     with db.transaction() as c:
@@ -1580,7 +1584,7 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
         paragraphs='\n'.join(p.text for p in doc.paragraphs)
         assert 'Provider requests and estimated usage' in paragraphs and 'USD 0.0210' in paragraphs
         assert 'Independently captured website' in paragraphs and 'Business facts grounded' in paragraphs
-        assert 'Controlled intervention evaluation' in paragraphs and 'no public-site improvement measured' in paragraphs
+        assert 'Additional matched tests' in paragraphs and 'only the page being edited was supplied' in paragraphs.lower()
         assert 'Untested optimization hypothesis' in paragraphs and 'independently corroborated' in paragraphs
         report_id,digest=report['id'],report['sha256']
     from argon2 import PasswordHasher
@@ -1604,7 +1608,7 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
         file=client.get('/api/report-editions/'+edition['id'])
         assert file.status_code==200 and hashlib.sha256(file.content).hexdigest()==edition['sha256']
     parent_route='/api/reports/'+report_id
-    assert client.post(parent_route+'/review',json={'decision':'APPROVED','document_sha256':digest},headers=headers).status_code==200
+    assert client.post(parent_route+'/review',json={'decision':'APPROVED','document_sha256':digest},headers=headers).status_code==403
     assert client.post(parent_route+'/delivery-authorization',headers=headers,
                        json={'document_sha256':digest,'confirm_delivery_authorization':True}).status_code==403
     review='/api/report-editions/'+brief['id']+'/review'
@@ -1918,6 +1922,66 @@ def _depth_case(original):
                                  for i in (1,2)]}
     evidence["deep_study"]={"new_candidate_ids":[tested["id"]],"evaluations":[evaluation]}
     return result,evaluation
+
+
+def _routine_envelope_fixture(job):
+    """Mock paid outputs only; the actual validators and renderers remain active."""
+    from outreach_agent.report_quality import ROUTINE_VERSION, SOURCE_PROTOCOL
+    result=_experiment_envelope(job,version=ROUTINE_VERSION)
+    evidence=result["report_evidence"]
+    evidence.pop("controlled_intervention")
+    tested=evidence["recommendations"][-1]
+    page=next(row for row in evidence["pages"] if row["id"]==tested["evidence_ids"][0])
+    question=next(row for row in evidence["queries"] if row["id"] in tested["related_query_ids"])
+    actual_before=page["excerpt"]
+    actual_after=tested["proposed_copy"]
+    original_sha=sha(actual_before)
+    pair_plan=sha(dump({"query":question,"source":page["url"],"before":actual_before,"after":actual_after,
+                        "arms":[[1,"original"],[1,"treatment"],[2,"treatment"],[2,"original"]]}))
+    criterion="in Cambridge, Massachusetts"
+    model_output={
+        "original":{"detail_quotes":[{"source":1,"quote":"In-person application workshops"}]},
+        "treatment":{"detail_quotes":[{"source":1,"quote":"application workshop in Cambridge, Massachusetts"}]},
+    }
+    samples=[]
+    arms={}
+    for arm in ("original","treatment"):
+        value=int(arm=="treatment")
+        arms[arm]={"valid_samples":2,"target_source_cited":{"mean":1,"scored_samples":2},
+                   "fact_quote_support":{"mean":1,"scored_samples":2},
+                   "required_fact_coverage":{"mean":value,"scored_samples":2}}
+    for second,(pair,arm) in enumerate(((1,"original"),(1,"treatment"),(2,"treatment"),(2,"original"))):
+        value=int(arm=="treatment")
+        samples.append({"pair_index":pair,"condition":arm,"provider_response_id":f"routine-sample-{pair}-{arm}",
+            "captured_at":f"2026-12-16T14:30:0{second}+00:00","answer":json.dumps(model_output[arm]),
+            "metrics":{"target_source_cited":1,"fact_quote_support":1,"required_fact_coverage":value,
+                       "emitted_fact_quotes":1,"supported_fact_quotes":1,
+                       "required_facts_recovered":["workshop-location"] if value else []}})
+    trial={
+        "status":"COMPLETE","protocol":SOURCE_PROTOCOL,"sampling_protocol":"outreach-controlled-intervention/v1",
+        "mode":"source_only_fact_extraction","environment":"controlled_single_first_party_context",
+        "experiment_id":109,"recommendation_id":tested["id"],"target_url":tested["page_url"],
+        "query_id":question["id"],"query_text":question["text"],"proposed_copy_sha256":sha(actual_after),
+        "original_sha256":original_sha,"treatment_sha256":sha(actual_after),"plan_sha256":pair_plan,
+        "evaluation_record_id":"routine-depth:"+pair_plan,"model":"gpt-6-luna",
+        "settings":{"repetitions_per_condition":2,"web_search":False},"references":[],
+        "target_source":{"evidence_id":page["id"],"url":page["url"],"content_sha256":original_sha,
+                         "snapshot_sha256":page["content_sha256"],"captured_at":"2026-12-16T14:00:00+00:00"},
+        "fact_checks":[{"id":"workshop-location","page_id":page["id"],"quote":page["excerpt"],"criterion":criterion}],
+        "samples":samples,"arms":arms,
+        "paired_deltas":[{"pair_index":i,"target_source_cited":0,"fact_quote_support":0,
+                          "required_fact_coverage":1} for i in (1,2)],
+        "metric_definitions":{"target_source_cited":"Cited destination page",
+                              "fact_quote_support":"Quotes verified against captured text",
+                              "required_fact_coverage":"Predefined location facts recovered"},
+        "limitations":["Controlled supplied page only; not a live ranking."],
+    }
+    evidence["deep_study"]={"new_candidate_ids":[tested["id"]],"evaluations":[trial],"status":"COMPLETE",
+        "expanded_discovery":{"status":"UNAVAILABLE","reason":"No additional intent qualified."}}
+    evidence["final_study"]={
+        "expanded_grounded":{"status":"UNAVAILABLE","observations":[],"reason":"No additional intent qualified."},
+        "competitive_evaluation":{"status":"NOT_RUN","reason":"No eligible matched comparison was available."}}
+    return result
 
 
 def test_experiment_depth_docx_keeps_audit_separate_and_does_not_claim_fake_gains(tmp_path):

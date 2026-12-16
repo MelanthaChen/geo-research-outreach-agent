@@ -14,7 +14,7 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.shared import Inches, Pt, RGBColor
 
 from .report_quality import (
-    DEPTH_PROTOCOL, EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, SEARCH_PLATFORM, SOURCE_PROTOCOL,
+    DEPTH_PROTOCOL, EXPERIMENT_VERSIONS, GROUNDED_PLATFORM, ROUTINE_VERSION, SEARCH_PLATFORM, SOURCE_PROTOCOL,
     _competitor_page_matches, assess_report, controlled_evidence, copy_is_evidence_bound,
     depth_discovery, depth_evaluation, final_competitive_evidence, final_grounded_evidence,
     normalized, observed_competitor, page_copy, page_index, pending_confirmation, public_url,
@@ -577,6 +577,11 @@ def generate_business_brief(result: dict, output: Path) -> Path:
     history=controlled_evidence(evidence,site)
     competitive=final_competitive_evidence(evidence,site)
     verified_trials=[val for row in rows(depth.get("evaluations")) if (val:=depth_evaluation(row,evidence,site))]
+    routine=result.get("report_version")==ROUTINE_VERSION
+    if routine and competitive is None:
+        # A validated fixed-corpus test in the one-job routine study is not
+        # a second trial just because it also supplies the owner chart.
+        competitive=next((trial for trial in verified_trials if trial.get("protocol")==DEPTH_PROTOCOL),None)
     tests={val["recommendation_id"]:val for val in verified_trials}
     edits=_ready_edits(evidence,site)
     priority={"Review first":0,"Untested":1,"Tested; no clear gain":2,"Tested; review evidence":2,

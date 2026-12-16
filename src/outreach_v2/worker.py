@@ -9,19 +9,19 @@ from sqlalchemy import select,or_,and_,exists
 from .db import jobs,invitations,submissions,candidates,reports,deliveries,worker_runs,events,report_reviews,admin_users,email_templates,now
 from .migrate import dump,parse,sha
 from .consent import (BUSINESS_RESEARCH_STAGE,BUSINESS_EXPERIMENT_RESEARCH_STAGE,
-    BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE,BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
+    BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE,BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE,BUSINESS_ROUTINE_RESEARCH_STAGE,BUSINESS_REPORT_STAGE,
     process,_email_domain_matches_business,_declared_authority)
 from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
 from outreach_agent.report_quality import (
-    EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
+    ROUTINE_VERSION, EXPERIMENT_VERSION, EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION, EXPERIMENT_VERSIONS, LEGACY_ISSUE,
     RENDERER as BUSINESS_RENDERER, assess_report, controlled_evidence, report_evidence, same_business_site,
 )
 
 BUSINESS_REPORT_VERSION = EXPERIMENT_VERSION
 BUSINESS_REPORT_VERSIONS = ('business-v2','business-v3',*EXPERIMENT_VERSIONS)
-CONTROLLED_REPORT_VERSIONS = ('business-v3',*EXPERIMENT_VERSIONS)
+CONTROLLED_REPORT_VERSIONS = ('business-v3',*(v for v in EXPERIMENT_VERSIONS if v!=ROUTINE_VERSION))
 EXPERIMENT_FOLLOWUP_PARENTS = {EXPERIMENT_V2:EXPERIMENT_V1,EXPERIMENT_VERSION:EXPERIMENT_V2,
                                EXPERIMENT_REFINEMENT_VERSION:EXPERIMENT_VERSION,
                                EXPERIMENT_DEPTH_VERSION:EXPERIMENT_REFINEMENT_VERSION,
@@ -31,8 +31,10 @@ EXPERIMENT_FOLLOWUP_PARENTS = {EXPERIMENT_V2:EXPERIMENT_V1,EXPERIMENT_VERSION:EX
                                EXPERIMENT_GROUNDED_RETRY_VERSION:EXPERIMENT_FINAL_VERSION}
 BUSINESS_RESEARCH_VERSIONS = {BUSINESS_RESEARCH_STAGE:'business-v3',
     BUSINESS_EXPERIMENT_RESEARCH_STAGE:EXPERIMENT_V1,BUSINESS_EXPERIMENT_V2_RESEARCH_STAGE:EXPERIMENT_V2,
-    BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE:BUSINESS_REPORT_VERSION}
-BUSINESS_STAGES = {*BUSINESS_RESEARCH_VERSIONS,BUSINESS_REPORT_STAGE}
+    BUSINESS_EXPERIMENT_V3_RESEARCH_STAGE:BUSINESS_REPORT_VERSION,
+    BUSINESS_ROUTINE_RESEARCH_STAGE:ROUTINE_VERSION}
+BUSINESS_EDITION_STAGE = "BUSINESS_REPORT_EDITIONS"
+BUSINESS_STAGES = {*BUSINESS_RESEARCH_VERSIONS,BUSINESS_REPORT_STAGE,BUSINESS_EDITION_STAGE}
 BUSINESS_REVIEW_STAGE = 'ADMIN_REVIEW'
 
 def later(seconds):return (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat()
@@ -556,6 +558,8 @@ FINAL_STUDY_PARENTS=(EXPERIMENT_DEPTH_VERSION,EXPERIMENT_SOURCE_VERSION,EXPERIME
 
 
 def next_controlled_report_version(prior_version, prior_status):
+    if prior_version==ROUTINE_VERSION:
+        return None
     if prior_version==EXPERIMENT_GROUNDED_RETRY_VERSION:
         return None
     if prior_status=='COMPLETED':
@@ -727,8 +731,8 @@ def run_exact_business_report(db, job_id, engine_factory=Engine, *, version=None
 def business_report_step(db, job, engine_factory, *, review_only=False, version=BUSINESS_REPORT_VERSION, automatic=False, case_budget_ceiling_usd=None):
     """Read-adopt an existing result, or explicitly start/advance its exact review-only version."""
     inv, candidate, current = _require_research_binding(db, job)
-    if version not in BUSINESS_REPORT_VERSIONS:
-        raise ValueError('Unknown business report version')
+    if version not in BUSINESS_REPORT_VERSIONS or (version==ROUTINE_VERSION and not automatic):
+        raise ValueError('Unknown or ineligible business report version')
     if version in EXPERIMENT_FOLLOWUP_PARENTS and not (review_only or automatic):
         raise ConfigurationBlocked('The experimental follow-up can be adopted only in administrator review')
     stages = ({BUSINESS_REPORT_STAGE} if automatic else
@@ -851,11 +855,12 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
         c.execute(reports.insert().values(id=report_id,job_id=job['id'],recipient=invitation['recipient'],
             result_id=result['record_id'],document=document,sha256=document_sha,is_active=True,
             renderer_version=BUSINESS_RENDERER,regenerated_from=old['id'] if old else None,created_at=now()))
+        durable_pair = automatic and version==ROUTINE_VERSION and not issues
         transition(c,job['id'],result=dump(result),result_id=result['record_id'],
-            stage=BUSINESS_REVIEW_STAGE if review_only else ('REPORT' if issues else 'DELIVERY'),
-            status='DRAFT_INCOMPLETE' if issues else 'COMPLETED',
-            error=' '.join(issues) if issues else None,next_attempt_at=None if issues or review_only else now())
-    if automatic and not issues:
+            stage=BUSINESS_EDITION_STAGE if durable_pair else BUSINESS_REVIEW_STAGE if review_only else ('REPORT' if issues else 'DELIVERY'),
+            status='QUEUED' if durable_pair else 'DRAFT_INCOMPLETE' if issues else 'COMPLETED',
+            error=' '.join(issues) if issues else None,next_attempt_at=now() if durable_pair or not(issues or review_only) else None)
+    if automatic and not issues and version!=ROUTINE_VERSION:
         try:
             render_split_pair(db, report_id, expected_source_sha256=document_sha)
         except Exception:
@@ -863,7 +868,7 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
             # worker/provider after a presentation-only error. An administrator
             # can regenerate the pair from this exact source without research.
             logging.getLogger(__name__).exception('Automatic presentation pair could not be rendered')
-    return {'report_id':report_id,'quality_status':'INCOMPLETE_DRAFT' if issues else 'READY_FOR_ADMIN_REVIEW',
+    return {'report_id':report_id,'quality_status':'INCOMPLETE_DRAFT' if issues else 'RENDERING_EDITIONS' if durable_pair else 'READY_FOR_ADMIN_REVIEW',
             **({'execution_status':'COMPLETED','review_only':True} if review_only else {})}
 
 
@@ -880,6 +885,30 @@ def render_split_pair(db, source_report_id, *, expected_source_sha256=None, engi
     return create_report_editions(db, source_report_id, business_renderer=generate_business_brief,
         technical_renderer=partial(build_technical_docx, template=template),
         expected_source_sha256=expected_source_sha256, engine=engine)
+
+
+def business_editions_step(db, job):
+    """Finish the exact saved report pair without contacting any research provider."""
+    inv, _, current = _require_research_binding(db, job)
+    result = parse(current.get('result'))
+    _business_result_binding(result, inv, current, expected_version=ROUTINE_VERSION)
+    if current['stage'] != BUSINESS_EDITION_STAGE or current['result_id'] != result['record_id']:
+        raise ConfigurationBlocked('The queued presentation source is no longer current')
+    from .report_editions import edition_pair_metadata
+    source_id = _business_report_id(job['id'], result)
+    pair = render_split_pair(db, source_id)
+    _require_research_binding(db, job)
+    with db.transaction(serialized=True) as c:
+        context(c, job)
+        fresh = c.execute(select(jobs.c.submission_id, jobs.c.result, jobs.c.stage)
+                          .where(jobs.c.id==job['id'])).one()
+        if (fresh.submission_id != current['submission_id'] or fresh.result != current['result']
+                or fresh.stage != BUSINESS_EDITION_STAGE
+                or edition_pair_metadata(c, source_id, current_only=True) != pair):
+            raise ConfigurationBlocked('The report pair no longer matches the authorized research checkpoint')
+        transition(c, job['id'], stage=BUSINESS_REVIEW_STAGE, status='COMPLETED', error=None,
+                   next_attempt_at=None, completed_at=now())
+    return {'report_id':source_id,'quality_status':'READY_FOR_ADMIN_REVIEW','review_only':True}
 
 
 def report_admission(c,job_id,report_id):
@@ -1030,7 +1059,7 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
     if response_selector and job_selector:
         raise ValueError('Ingest the selected response separately before the exact-job invocation')
     if report_version is not None and (report_version not in BUSINESS_REPORT_VERSIONS
-            or report_version in EXPERIMENT_FOLLOWUP_PARENTS or not force_report_regeneration):
+            or report_version==ROUTINE_VERSION or report_version in EXPERIMENT_FOLLOWUP_PARENTS or not force_report_regeneration):
         raise ValueError('Business report adoption requires the exact forced REPORT mode; use administrator review for the experiment follow-up')
     if stage=='REPORT' and not job_id:raise ValueError('Report-only tick requires an exact job ID')
     if response_selector and job_selector:raise ValueError('A tick cannot ingest and execute at once')
@@ -1079,6 +1108,8 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
             elif stage==BUSINESS_REPORT_STAGE:
                 version=parse(job.get('result')).get('report_version')
                 adopted_report=business_report_step(db,job,engine_factory,review_only=True,automatic=True,version=version)
+            elif stage==BUSINESS_EDITION_STAGE:
+                adopted_report=business_editions_step(db,job)
             elif stage=='RESEARCH':research_step(db,job,engine_factory)
             elif stage=='REPORT' or (force_report_regeneration and stage=='DELIVERY'):
                 report_step(db,job,renderer,force_regeneration=force_report_regeneration,
@@ -1088,9 +1119,11 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
             else:raise ValueError('Unknown durable job stage')
             processed+=1
         except Exception as e:
-            status='BLOCKED_CONSENT' if isinstance(e,PermissionError) else 'BLOCKED_CONFIGURATION' if isinstance(e,ConfigurationBlocked) else 'FAILED' if isinstance(e,ValueError) else 'RETRY_PENDING'
+            status=('BLOCKED_CONSENT' if isinstance(e,PermissionError) else 'BLOCKED_CONFIGURATION'
+                    if isinstance(e,ConfigurationBlocked) else 'FAILED'
+                    if isinstance(e,ValueError) and stage!=BUSINESS_EDITION_STAGE else 'RETRY_PENDING')
             error=safe_error(e);message=job['id']+': '+error;errors.append(message)
-            subsystem_errors[{'RESEARCH':'research','REPORT':'report','DELIVERY':'delivery',BUSINESS_REPORT_STAGE:'report'}.get(stage,'research')].append(message)
+            subsystem_errors[{'RESEARCH':'research','REPORT':'report','DELIVERY':'delivery',BUSINESS_REPORT_STAGE:'report',BUSINESS_EDITION_STAGE:'report'}.get(stage,'research')].append(message)
             with db.transaction(serialized=True) as c:
                 row=c.execute(select(jobs.c.lease_token).where(jobs.c.id==job['id'])).first()
                 if (report_version is None and (stage in BUSINESS_STAGES or report_evidence(parse(job.get('result'))) is None)

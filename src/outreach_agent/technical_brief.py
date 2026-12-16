@@ -497,6 +497,16 @@ def build_technical_docx(output_path: Path, *, result: dict, template: Path, sup
                 "minimum_ceiling_usd", "within_ceiling", "scope_fits", "authorized_new_grounded_calls",
                 "extra_ceiling_for_one_grounded_query_usd", "extra_ceiling_for_two_grounded_queries_usd",
             )))
+    routine = _dict(evidence.get("routine_study"))
+    if routine:
+        doc.add_heading("Automatic research scope and stopping point", 2)
+        _fields(doc, routine, (("protocol", "Planning protocol"), ("status", "Execution status"),
+                               ("scope", "Authorized scope"), ("tested_count", "Validated tests")))
+        for section in (exa_expanded, live, _dict(depth.get("editorial"))):
+            if section.get("reason"):
+                doc.add_paragraph(str(section["reason"]))
+        for note in depth.get("limitations") or []:
+            doc.add_paragraph(str(note))
     _budget(doc, "Budget at the formal evidence checkpoint", _dict(evidence.get("provider_budget")))
     if retry:
         row, retry_stage, budget = retry

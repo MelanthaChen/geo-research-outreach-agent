@@ -992,6 +992,92 @@ def _completed_engine_result(job):
                 'source_type':'target website','relevance':'Test evidence','evidence_id':'test:source:1','content_sha256':'a'*64}],
             'limitations':['One bounded test result.']}}
 
+def _business_envelope(job, *, measured=True):
+    old = _completed_engine_result(job)['result']
+    site = old['site']
+    pages = [
+        {'id':'home','url':site,'title':'Studio services',
+         'excerpt':'Personalized application support. Visit our downtown studio for application workshops.',
+         'content_sha256':'a'*64},
+        {'id':'workshops','url':site+'/workshops','title':'Application workshops',
+         'excerpt':'In-person application workshops in Cambridge, Massachusetts.',
+         'content_sha256':'b'*64},
+    ]
+    queries = [
+        {'id': 'q1', 'text': 'Where can I find an application workshop in Cambridge?',
+         'category': 'career services', 'intent': 'local discovery', 'evidence_ids':['workshops']},
+        {'id': 'q2', 'text': 'Which in-person career studios in Cambridge explain workshop options?',
+         'category': 'career services', 'intent': 'service comparison', 'evidence_ids':['home','workshops']},
+        {'id': 'q3', 'text': 'What local help is available preparing job application materials?',
+         'category': 'career services', 'intent': 'local discovery', 'evidence_ids':['home']},
+    ]
+    facts = [
+        ('home','Services','The page mentions application support without naming its in-person workshop option.',
+         'Personalized application support.', 'Visit our downtown studio for an in-person application workshop in Cambridge.'),
+        ('workshops','Workshop location','The workshop page identifies the city but does not explain what to bring.',
+         'In-person application workshops in Cambridge, Massachusetts.',
+         'Join an in-person application workshop in Cambridge, Massachusetts. Bring a current draft if you want to discuss it.'),
+    ]
+    return old | {
+        'report_version':'business-v2',
+        'source_profile_version':job['invitation_id']+':business-v2', 'record_id':'result-business-v2',
+        'consent_evidence':{'invitation_id':job['invitation_id'],
+                            'submission_id':job['submission_id'],'scope_website':site},
+        'report_evidence':{
+            'schema_version':'geo-business-report/v2',
+            'identity':{'status':'VERIFIED','business_name':'GeoAIResume','website':site,
+                        'location':'Cambridge, Massachusetts','evidence_ids':['home','workshops']},
+            'pages':pages,'queries':queries,
+            'visibility':{
+                'platforms':[{'id':'exa','label':'Exa','status':'MEASURED' if measured else 'UNAVAILABLE',
+                              'reason':'Bounded public web retrieval' if measured else 'No measure obtained',
+                              'measurement_type':'search_result_placement'}]+[
+                    {'id':platform.lower(),'label':platform,'status':'UNAVAILABLE',
+                     'reason':'No authorized consumer measurement integration',
+                     'measurement_type':'consumer_recommendation'} for platform in ('ChatGPT','Gemini','Google')],
+                'observations':[
+                    {'platform_id':'exa','query_id':query['id'],'status':'MEASURED','measured_at':'2026-12-16T12:00:00+00:00',
+                     'source_id':f"observed:{query['id']}",'top_k':5,'target_appeared':False,'target_position':None,
+                     'mentions':None,'recommendations':None,'citations':None,'cited_urls':[],
+                     'results':[{'rank':1,'title':'Career Center','url':'https://career.example/workshops',
+                                 'source_id':f"retrieved:{query['id']}:1", 'is_target':False}]}
+                    for query in queries
+                ] if measured else [],
+            },
+            'competitors':[{'name':'Career Center','url':'https://career.example/workshops','position':1,'query_id':'q1',
+                          'evidence_ids':['retrieved:q1:1'],'observed':True,
+                          'content_excerpt':'Bring a draft to the in-person application workshop.',
+                          'information_topics':['Preparation'], 'limitation':'One public page, not a causation finding.'}] if measured else [],
+            'findings':[{'id':'finding-'+page,'page_url':next(i['url'] for i in pages if i['id']==page),
+                         'section':section,'observation':gap,'evidence_ids':[page]}
+                        for page,section,gap,_,_ in facts],
+            'recommendations':[{'id':'edit-'+page,'page_url':next(i['url'] for i in pages if i['id']==page),
+                                'section':section,'original_quote':quote,'problem':gap,'proposed_copy':copy,
+                                'evidence_ids':[page],'rationale':'Clarifies the local service for a prospective visitor.',
+                                'priority':'High','effort':'One copy edit','validation':'Repeat the same discovery queries.'}
+                               for page,section,gap,quote,copy in facts],
+            'limitations':['Search placement is a bounded observation, not an AI answer citation.'],
+            'roadmap':['Confirm wording with the studio owner.', 'Publish the services-page clarification.'],
+            'measurement_plan':{'baseline':'Keep the recorded query and top-five cutoff.',
+                                'followup':'Repeat after recrawl.',
+                                'metrics':['Presence','Position'],
+                                'attribution':'Do not infer a causal effect from one pass.'},
+        },
+    }
+
+
+def _adopt_business_report(db, leased, *, measured=True):
+    from outreach_v2.worker import business_report_step
+    envelope = _business_envelope(leased, measured=measured)
+    class VersionedEngine:
+        def reconcile(self, key):
+            assert key=='outreach-v2:'+leased['invitation_id']+':business-v2'
+            return {'status':'COMPLETED','result':envelope}
+        def start(self,*_):pytest.fail('Report-only adoption must not create research')
+        def advance(self,*_):pytest.fail('Report-only adoption must not run research')
+    return business_report_step(db,leased,VersionedEngine)
+
+
 def test_disabled_outreach_reconciles_completed_engine_result_and_creates_docx_without_delivery(db,monkeypatch):
     leased=_authorized_leased_job(db)
     monkeypatch.setenv('GEO_OUTREACH_RESEARCH_JOB_ALLOWLIST',leased['idempotency_key'])
@@ -1032,8 +1118,14 @@ def test_report_delivery_requires_approval_of_exact_docx_version(db,monkeypatch)
         document=Document();document.add_paragraph('Research findings for the verified company website.')
         output=BytesIO();document.save(output);return output.getvalue()
     report_step(db,leased,renderer=genuine_docx)
+    adopted=_adopt_business_report(db,leased)
+    assert adopted['quality_status']=='READY_FOR_ADMIN_REVIEW'
     with db.transaction() as c:
-        report=dict(c.execute(select(reports).where(reports.c.job_id==leased['id'])).mappings().one())
+        report=dict(c.execute(select(reports).where(reports.c.id==adopted['report_id'])).mappings().one())
+        historical=c.execute(select(reports).where(reports.c.job_id==leased['id'],reports.c.is_active.is_(False))).mappings().one()
+        assert historical['document'].startswith(b'PK') and historical['result_id']=='result-existing'
+        archived=c.execute(select(events.c.detail).where(events.c.event=='BUSINESS_REPORT_VERSION_ADOPTED')).scalar_one()
+        assert json.loads(archived)['prior_result']['record_id']=='result-existing'
     class Mail:
         def __init__(self):self.calls=[]
         def configure_message(self,subject,body,sender,**kwargs):self.calls.append(('configure',subject,body,sender,kwargs))
@@ -1097,6 +1189,79 @@ def test_report_delivery_requires_approval_of_exact_docx_version(db,monkeypatch)
             .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().one())
     assert review['document_sha256']==current['sha256']==hashlib.sha256(current['document']).hexdigest()
     assert count(db,deliveries)==1
+
+def test_incomplete_business_report_stays_admin_visible_but_cannot_be_approved_or_sent(db,monkeypatch):
+    from argon2 import PasswordHasher
+    from docx import Document
+    from fastapi.testclient import TestClient
+    from outreach_agent.report_quality import assess_report
+    from outreach_v2.app import create_app
+    from outreach_v2.db import admin_users
+
+    leased=_authorized_leased_job(db)
+    class CompletedEngine:
+        def reconcile(self,key):return _completed_engine_result(leased)
+    research_step(db,leased,CompletedEngine)
+    prior=_business_envelope(leased)
+    assert not assess_report(prior)
+    prior['report_evidence']['visibility']['observations'][0]['citations']=12
+    assert any('dated search observations' in issue for issue in assess_report(prior))
+    wrong_scope=_business_envelope(leased)
+    wrong_scope['consent_evidence']['submission_id']='wrong-consent'
+    class WrongConsentEngine:
+        def reconcile(self,key):return {'status':'COMPLETED','result':wrong_scope}
+    from outreach_v2.worker import business_report_step
+    with pytest.raises(ConfigurationBlocked,match='consent version'):
+        business_report_step(db,leased,WrongConsentEngine)
+    assert count(db,reports)==0
+
+    outcome=_adopt_business_report(db,leased,measured=False)
+    assert outcome['quality_status']=='INCOMPLETE_DRAFT'
+    with db.transaction() as c:
+        report=dict(c.execute(select(reports).where(reports.c.id==outcome['report_id'])).mappings().one())
+        current=dict(c.execute(select(jobs).where(jobs.c.id==leased['id'])).mappings().one())
+    assert current['stage']=='REPORT' and current['status']=='DRAFT_INCOMPLETE'
+    assert claim(db) is None
+    doc=Document(io.BytesIO(report['document']))
+    doc_text='\n'.join(p.text for p in doc.paragraphs)
+    assert 'DO NOT SEND' in doc_text and 'No verified search observations' in doc_text
+    assert 'Publish the services-page clarification.' in doc_text
+    assert 'Repeat after recrawl.' in doc_text
+    assert 'Career Center' not in doc_text
+
+    admin_email='admin@example.org'
+    password='local-test-password-strong'
+    encoded=PasswordHasher().hash(password)
+    monkeypatch.setenv('OUTREACH_ADMIN_EMAIL',admin_email)
+    monkeypatch.setenv('OUTREACH_ADMIN_PASSWORD_HASH',encoded)
+    monkeypatch.setenv('OUTREACH_COOKIE_SECURE','false')
+    client=TestClient(create_app(db))
+    login=client.post('/api/auth/login',json={'email':admin_email,'password':password})
+    headers={'X-CSRF-Token':login.json()['csrf']}
+    resource='/api/reports/'+report['id']
+    assert client.get(resource).status_code==200
+    assert client.get(resource+'/review').json()['status']=='INCOMPLETE_DRAFT'
+    assert client.get('/api/research').json()['rows'][0]['report_quality']=='INCOMPLETE_DRAFT'
+    forbidden=client.post(resource+'/review',headers=headers,
+        json={'decision':'APPROVED','document_sha256':report['sha256']})
+    assert forbidden.status_code==403 and count(db,report_reviews)==0
+
+    with db.transaction() as c:
+        c.execute(admin_users.insert().values(id='operator-id',email='operator@example.org',
+            password_hash=encoded,role='OPERATOR',status='ACTIVE',created_at=now()))
+        # Demonstrate that even a preexisting exact-hash approval cannot bypass quality.
+        c.execute(report_reviews.insert().values(id='obsolete-approval',report_id=report['id'],
+            document_sha256=report['sha256'],decision='APPROVED',reviewer_email=admin_email,reviewed_at=now()))
+    operator=TestClient(create_app(db))
+    assert operator.post('/api/auth/login',json={'email':'operator@example.org','password':password}).status_code==200
+    assert operator.get(resource).status_code==403
+    monkeypatch.setenv('OUTREACH_REPORT_DELIVERY_ENABLED','true')
+    with pytest.raises(ConfigurationBlocked,match='Business report quality gate'):
+        delivery_step(db,leased,lambda:pytest.fail('Provider must not initialize for a draft'))
+    assert count(db,deliveries)==0
+    retry=_adopt_business_report(db,leased,measured=False)
+    assert retry==outcome and count(db,reports)==1
+
 
 def test_admin_invites_are_one_time_and_role_scoped(db,monkeypatch):
     from argon2 import PasswordHasher

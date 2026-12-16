@@ -12,6 +12,11 @@ from .consent import process,_email_domain_matches_business,_declared_authority
 from .integrations import Sheets,Engine,GraphReports,ConfigurationBlocked,OutcomeUncertain,VerifiedFormResponse,UnverifiedFormResponse
 from .template import same_site
 from outreach_agent.google_forms_integration import parse_sheet_row
+from outreach_agent.report_quality import (
+    LEGACY_ISSUE, RENDERER as BUSINESS_RENDERER, assess_report, report_evidence, same_business_site,
+)
+
+BUSINESS_REPORT_VERSION = 'business-v2'
 
 def later(seconds):return (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat()
 def transition(c,job_id,**values):
@@ -38,6 +43,8 @@ def claim(db,*,job_id=None,idempotency_key=None,stage=None,scheduled=False,contr
         eligible=[jobs.c.stage!='DONE',jobs.c.status.not_in(['BLOCKED_CONSENT','FAILED']),
                 or_(jobs.c.next_attempt_at.is_(None),jobs.c.next_attempt_at<=now()),
                 or_(jobs.c.lease_until.is_(None),jobs.c.lease_until<now())]
+        if not force_report_regeneration:
+            eligible.append(jobs.c.status!='DRAFT_INCOMPLETE')
         if scheduled or research_only:
             eligible.append(exists(select(submissions.c.id).select_from(
                 invitations.join(submissions,submissions.c.invitation_id==invitations.c.id)
@@ -262,6 +269,8 @@ def report_step(db,job,renderer=None,*,force_regeneration=False,result_loader=No
     with db.transaction() as c:
         inv,_=context(c,job)
         current=c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one()
+        if report_evidence(parse(current.get('result'))) is not None:
+            raise ConfigurationBlocked('Use the explicit business REPORT version for this checkpoint')
         result=_genuine_job_result(dict(current),inv)
         existing=c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
         version=c.execute(select(reports).where(reports.c.result_id==result['record_id']).order_by(reports.c.created_at.desc())).mappings().first()
@@ -370,6 +379,132 @@ def report_step(db,job,renderer=None,*,force_regeneration=False,result_loader=No
                                  'renderer_version':renderer_version}),created_at=now()))
         transition(c,job['id'],stage='DELIVERY',status='COMPLETED',error=None,next_attempt_at=now())
 
+def _business_report_id(job_id, result):
+    evidence_hash = sha(dump(report_evidence(result)))
+    return 'report-' + sha(f"{job_id}:{result['record_id']}:{BUSINESS_RENDERER}:{evidence_hash}")[:24]
+
+
+def _business_result_binding(result, inv, job):
+    consent = result.get('consent_evidence')
+    if (report_evidence(result) is None or result.get('report_version') != BUSINESS_REPORT_VERSION
+            or result.get('contract_version') not in {'geo-research-integration/v1', 'geo-research-integration/v2'}
+            or _test_only_result(result) or not result.get('record_id')
+            or result.get('source_profile_id') != inv['candidate_id']
+            or result.get('source_profile_version') != inv['id'] + ':' + BUSINESS_REPORT_VERSION
+            or not job.get('property_id') or str(result.get('property_id')) != str(job['property_id'])
+            or not isinstance(consent, dict)
+            or consent.get('invitation_id') != inv['id']
+            or consent.get('submission_id') != job['submission_id']
+            or consent.get('scope_website') != inv['website']
+            or not same_business_site(inv['website'], result.get('site'))):
+        raise ConfigurationBlocked('Business result does not match the existing property, invitation and consent version')
+
+
+def business_approval_issues(report, job, inv):
+    """Validate the saved evidence and its immutable DOCX edition, not a flag on an upstream response."""
+    if report.get('renderer_version') != BUSINESS_RENDERER:
+        return (LEGACY_ISSUE,)
+    result = parse(job.get('result'))
+    try:
+        _business_result_binding(result, inv, job)
+    except ConfigurationBlocked:
+        return ('The saved report no longer matches the invitation, consent and source evidence.',)
+    if (job.get('result_id') != result['record_id']
+            or report.get('id') != _business_report_id(job['id'], result)
+            or report.get('recipient') != inv['recipient']
+            or not _valid_report_artifact(report, result['record_id'])):
+        return ('The saved business report or evidence fingerprint changed.',)
+    if inv.get('consent_status') != 'AUTHORIZED':
+        return ('Consent does not authorize report release.',)
+    return assess_report(result, expected_website=inv['website'], expected_business=inv['company_name'])
+
+
+def business_report_step(db, job, engine_factory):
+    """Adopt one completed, explicitly versioned Engine record. Never start or advance research."""
+    with db.transaction() as c:
+        inv, _ = context(c, job)
+        current = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
+        submission = dict(c.execute(select(submissions).where(
+            submissions.c.id==current['submission_id'])).mappings().one())
+        if (current['stage'] not in {'REPORT', 'DELIVERY'}
+                or current['status'] not in {'COMPLETED', 'BLOCKED_CONFIGURATION', 'RETRY_PENDING', 'DRAFT_INCOMPLETE'}
+                or not current['result_id'] or not current['result']):
+            raise ConfigurationBlocked('An existing completed research checkpoint is required for report-only adoption')
+    if not _verified_research_submission(db, inv, submission):
+        raise PermissionError('An exact, currently authorized invitation and consent record is required')
+    existing_result = parse(current['result'])
+    if report_evidence(existing_result) is not None:
+        _business_result_binding(existing_result, inv, current)
+        result = existing_result
+    else:
+        # Read-only lookup of the independently authorized Engine execution.
+        key = 'outreach-v2:' + inv['id'] + ':' + BUSINESS_REPORT_VERSION
+        completed = engine_factory().reconcile(key)
+        if not isinstance(completed, dict) or completed.get('status') != 'COMPLETED':
+            raise ConfigurationBlocked('The exact versioned Engine research result is not completed')
+        result = completed.get('result')
+        if not isinstance(result, dict):
+            raise ConfigurationBlocked('The Engine did not return the completed business evidence')
+        _business_result_binding(result, inv, current)
+
+    issues = assess_report(result, expected_website=inv['website'], expected_business=inv['company_name'])
+    if public_site := report_evidence(result).get('identity'):
+        # Reject a mismatched named site rather than publishing its analysis in
+        # the draft. Missing details can be described in an incomplete draft.
+        if isinstance(public_site, dict) and public_site.get('website') and not same_business_site(
+                inv['website'], public_site['website']):
+            raise ConfigurationBlocked('Business evidence refers to a different website')
+    report_id = _business_report_id(job['id'], result)
+    with db.transaction() as c:
+        previous = c.execute(select(reports).where(reports.c.id==report_id)).mappings().first()
+        active = c.execute(select(reports.c.id).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).scalar()
+        if active and active != report_id and c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==active)):
+            raise ConfigurationBlocked('Cannot replace a report with an existing delivery record')
+    if previous:
+        if not previous['is_active'] or not _valid_report_artifact(dict(previous), result['record_id']):
+            raise ConfigurationBlocked('The existing versioned artifact is not the active, intact DOCX')
+        return {'report_id':report_id, 'quality_status':'INCOMPLETE_DRAFT' if issues else 'READY_FOR_ADMIN_REVIEW'}
+
+    from outreach_agent.reporting import generate_docx_report
+    template = Path(os.environ.get('OUTREACH_REPORT_TEMPLATE', 'templates/company_geo_analysis_report_template.docx'))
+    if not template.is_file():
+        raise ConfigurationBlocked('Existing report template is unavailable')
+    with tempfile.TemporaryDirectory() as temp:
+        output = Path(temp)/'report.docx'
+        document = generate_docx_report(result, output, template).read_bytes()
+    if _document_has_simulation_marker(document):
+        raise ConfigurationBlocked('Generated DOCX is not a genuine research artifact')
+    document_sha = hashlib.sha256(document).hexdigest()
+    with db.transaction(serialized=True) as c:
+        invitation, _ = context(c, job)
+        fresh = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
+        _business_result_binding(result, invitation, fresh)
+        if fresh['result'] != current['result'] or fresh['result_id'] != current['result_id']:
+            raise ConfigurationBlocked('Research checkpoint changed while the report was rendered')
+        old = c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().first()
+        if old:
+            if c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==old['id'])):
+                raise ConfigurationBlocked('Cannot replace a report with an existing delivery record')
+            if not old['sha256'] or not hmac.compare_digest(hashlib.sha256(old['document'] or b'').hexdigest(), old['sha256']):
+                raise ConfigurationBlocked('Cannot supersede an existing report with invalid integrity')
+            c.execute(reports.update().where(reports.c.id==old['id']).values(
+                is_active=False,superseded_at=now(),superseded_by=report_id))
+        # Preserve the original Outreach research checkpoint, as well as its
+        # original immutable Engine run, DOCX and approval history.
+        c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=job['id'],
+            event='BUSINESS_REPORT_VERSION_ADOPTED',created_at=now(),detail=dump({
+                'prior_result':existing_result,'prior_result_id':current['result_id'],
+                'new_result_id':result['record_id'],'prior_report_id':old['id'] if old else None,
+                'new_report_id':report_id,'review_issues':list(issues)})))
+        c.execute(reports.insert().values(id=report_id,job_id=job['id'],recipient=invitation['recipient'],
+            result_id=result['record_id'],document=document,sha256=document_sha,is_active=True,
+            renderer_version=BUSINESS_RENDERER,regenerated_from=old['id'] if old else None,created_at=now()))
+        transition(c,job['id'],result=dump(result),result_id=result['record_id'],
+            stage='REPORT' if issues else 'DELIVERY',status='DRAFT_INCOMPLETE' if issues else 'COMPLETED',
+            error=' '.join(issues) if issues else None,next_attempt_at=None if issues else now())
+    return {'report_id':report_id, 'quality_status':'INCOMPLETE_DRAFT' if issues else 'READY_FOR_ADMIN_REVIEW'}
+
+
 def report_delivery_enabled():
     return os.environ.get('OUTREACH_REPORT_DELIVERY_ENABLED','false').strip().lower()=='true'
 
@@ -394,6 +529,9 @@ def delivery_step(db,job,mail_factory):
             raise ConfigurationBlocked('DOCX approval is no longer attributable to an active administrator')
         if not report_delivery_enabled():
             raise ConfigurationBlocked('Automatic report delivery is disabled for this controlled research run')
+        current = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
+        if issues := business_approval_issues(report, current, inv):
+            raise ConfigurationBlocked('Business report quality gate: ' + issues[0])
     mail=mail_factory()  # Authorization is required before any provider action.
     if template and hasattr(mail,'configure_message'):
         from .template import render_template
@@ -440,7 +578,7 @@ def delivery_step(db,job,mail_factory):
         transition(c,job['id'],stage='DONE',status='COMPLETED',error=None)
 
 def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,renderer=None,max_jobs=20,
-         response_id=None,response_reference=None,job_id=None,idempotency_key=None,stage=None,force_report_regeneration=False):
+         response_id=None,response_reference=None,job_id=None,idempotency_key=None,stage=None,force_report_regeneration=False,report_version=None):
     response_selector=bool(response_id or response_reference)
     job_selector=bool(job_id or idempotency_key)
     if response_id and response_reference:raise ValueError('Select a Forms response by ID or invitation reference, not both')
@@ -452,9 +590,11 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
         raise ValueError('Forced report regeneration requires an exact job-only REPORT tick')
     if response_selector and job_selector:
         raise ValueError('Ingest the selected response separately before the exact-job invocation')
+    if report_version is not None and (report_version != BUSINESS_REPORT_VERSION or not force_report_regeneration):
+        raise ValueError('Business report adoption requires the exact forced REPORT mode')
     if stage=='REPORT' and not job_id:raise ValueError('Report-only tick requires an exact job ID')
     if response_selector and job_selector:raise ValueError('A tick cannot ingest and execute at once')
-    run_id=uuid.uuid4().hex;errors=[];processed=0
+    run_id=uuid.uuid4().hex;errors=[];processed=0;adopted_report=None
     subsystem_errors={'consent':[],'research':[],'report':[],'delivery':[]}
     with db.transaction() as c:c.execute(worker_runs.insert().values(id=run_id,started_at=now(),status='RUNNING'))
     try:
@@ -486,7 +626,9 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
         if not job:break
         try:
             stage=job['stage']
-            if stage=='RESEARCH':research_step(db,job,engine_factory)
+            if report_version == BUSINESS_REPORT_VERSION:
+                adopted_report=business_report_step(db,job,engine_factory)
+            elif stage=='RESEARCH':research_step(db,job,engine_factory)
             elif stage=='REPORT' or (force_report_regeneration and stage=='DELIVERY'):
                 report_step(db,job,renderer,force_regeneration=force_report_regeneration,
                 result_loader=(lambda result: engine_factory().get_research_result(result['source_profile_id'],result['source_profile_version']))
@@ -500,10 +642,15 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
             subsystem_errors[{'RESEARCH':'research','REPORT':'report','DELIVERY':'delivery'}.get(job['stage'],'research')].append(message)
             with db.transaction(serialized=True) as c:
                 row=c.execute(select(jobs.c.lease_token).where(jobs.c.id==job['id'])).first()
-                if row and row.lease_token==job['lease_token']:
+                if (report_version is None and report_evidence(parse(job.get('result'))) is None
+                        and row and row.lease_token==job['lease_token']):
                     transition(c,job['id'],status=status,error=error,next_attempt_at=later(min(3600,60*2**min(job['attempts'],6))))
         finally:
             with db.transaction() as c:c.execute(jobs.update().where(jobs.c.id==job['id'],jobs.c.lease_token==job['lease_token']).values(lease_until=None,lease_token=None))
+    if report_version == BUSINESS_REPORT_VERSION and not adopted_report and not errors:
+        message = 'No eligible existing job was claimed for exact business report adoption'
+        errors.append(message)
+        subsystem_errors['report'].append(message)
     consent_status='ATTENTION_REQUIRED' if subsystem_errors['consent'] else 'COMPLETED'
     result={'worker_run_id':run_id,'invocation_status':'COMPLETED' if not errors else 'ATTENTION_REQUIRED',
             'status':'COMPLETED' if not errors else 'ATTENTION_REQUIRED','processed_stages':processed,'errors':errors,
@@ -514,6 +661,8 @@ def tick(db,*,sheets=None,engine_factory=Engine,mail_factory=GraphReports,render
                 'delivery':{'status':'ATTENTION_REQUIRED' if subsystem_errors['delivery'] else 'COMPLETED','errors':subsystem_errors['delivery']},
             },
             }
+    if adopted_report:
+        result['business_report'] = adopted_report
     with db.transaction() as c:c.execute(worker_runs.update().where(worker_runs.c.id==run_id).values(finished_at=now(),status=result['status'],detail=dump(result)))
     return result
 

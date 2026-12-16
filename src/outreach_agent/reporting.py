@@ -102,6 +102,11 @@ def generate_docx_report(result: dict[str, Any], output: Path, template: Path) -
     missing = [key for key in required if key not in result]
     if missing:
         raise ValueError(f"missing result envelope fields: {', '.join(missing)}")
+    from .report_quality import report_evidence
+
+    if report_evidence(result) is not None:
+        from .business_reporting import generate_business_report
+        return generate_business_report(result, output, template)
     evidence = result.get("observed_pages") or []
     evidence_complete = bool(evidence)
     legacy_evidence = result.get("website_evidence") or result.get("observed_website_evidence") or []

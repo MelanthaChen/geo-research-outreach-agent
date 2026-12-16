@@ -1,0 +1,254 @@
+"""Business-owner view of structured GEO evidence, using the existing DOCX template."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from docx import Document
+from docx.shared import Inches, Pt
+
+from .report_quality import (
+    assess_report, normalized, page_copy, page_index, pending_confirmation, public_url,
+    report_evidence, rows, supported_observations, text,
+)
+from .reporting import _add_table, _clear_document
+
+
+def _shown(value, default="Not established"):
+    return text(value) or default
+
+
+def _joined(value):
+    values = value if isinstance(value, list) else [value]
+    return "; ".join(text(item) for item in values if text(item))
+
+
+def _detail(doc, label, value):
+    paragraph = doc.add_paragraph()
+    paragraph.add_run(label + ": ").bold = True
+    paragraph.add_run(_shown(value))
+
+
+def generate_business_report(result, output: Path, template: Path) -> Path:
+    evidence = report_evidence(result)
+    identity = evidence.get("identity")
+    identity = identity if isinstance(identity, dict) else {}
+    site = public_url(identity.get("website"))
+    queries = rows(evidence.get("queries"))
+    query_by_id = {text(item.get("id")): item for item in queries if text(item.get("id"))}
+    pages = page_index(evidence, site)
+    visibility = evidence.get("visibility")
+    visibility = visibility if isinstance(visibility, dict) else {}
+    observations = supported_observations(evidence, site, query_by_id.keys())
+    recommendations = rows(evidence.get("recommendations"))
+    findings = rows(evidence.get("findings"))
+    issues = assess_report(result)
+
+    doc = Document(str(template))
+    _clear_document(doc)
+    for section in doc.sections:
+        section.top_margin = Inches(.65)
+        section.bottom_margin = Inches(.55)
+        section.left_margin = Inches(.75)
+        section.right_margin = Inches(.75)
+    normal = doc.styles["Normal"]
+    normal.font.name = "Aptos"
+    normal.font.size = Pt(10)
+    normal.paragraph_format.space_after = Pt(5)
+    name = _shown(identity.get("business_name"), "Business identity not established")
+    doc.add_heading(name + " | GEO website improvement report", 0)
+    doc.add_paragraph(site or "Official site not established")
+    if issues:
+        notice = doc.add_paragraph()
+        notice.add_run("INCOMPLETE DRAFT · ADMINISTRATOR REVIEW ONLY · DO NOT SEND").bold = True
+    else:
+        doc.add_paragraph("Evidence checks passed. Administrator approval of this exact document is still required.")
+
+    doc.add_heading("1. Executive summary", 1)
+    _detail(doc, "Business", name + (f" · {identity['location']}" if text(identity.get("location")) else ""))
+    if text(identity.get("address")):
+        _detail(doc, "Address on record", identity["address"])
+    doc.add_paragraph(f"Evidence in this version: {len({public_url(page['url']) for page in pages.values()})} website pages, "
+                      f"{len(queries)} proposed discovery queries and {len(observations)} usable search observations.")
+    if recommendations:
+        first = sorted(
+            recommendations,
+            key=lambda item: ({"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3),
+                              pending_confirmation(item.get("owner_confirmation"))),
+        )[0]
+        _detail(doc, "First change to review", first.get("problem"))
+    if issues:
+        for issue in issues:
+            doc.add_paragraph(issue, style="List Bullet")
+    doc.add_paragraph("Recommendations are evidence-based proposals. This report does not establish an improvement after editing the site.")
+
+    doc.add_heading("2. Current AI and search visibility", 1)
+    platforms = rows(visibility.get("platforms"))
+    if platforms:
+        _add_table(doc, ["Platform", "What was measured or why unavailable"], [
+            [_shown(platform.get("label"), _shown(platform.get("id"))),
+             _shown(platform.get("status"), "Unavailable") + ": " +
+             _shown(platform.get("reason"), "See the recorded observations for scope.")]
+            for platform in platforms
+        ])
+    if observations:
+        appeared = sum(obs["target_appeared"] for obs in observations)
+        doc.add_paragraph(f"The target's identified website appeared in {appeared} of {len(observations)} recorded search responses. "
+                          "This sample describes search result placement, not consumer AI answer visibility.")
+    else:
+        doc.add_paragraph("No verified search observations are available for this version. Absence of measurement is not zero visibility.")
+    doc.add_paragraph("AI answer mentions, recommendation frequency, positions and answer citations were not measured in these search responses. "
+                      "A retrieved source URL is not a citation in a consumer AI answer.")
+
+    doc.add_heading("3. Consumer discovery queries and measured results", 1)
+    if not queries:
+        doc.add_paragraph("No evidence-based queries were supplied.")
+    for query in queries:
+        doc.add_heading(_shown(query.get("text"), "Query not recorded"), 2)
+        _detail(doc, "Discovery intent", _shown(query.get("category")) + " · " + _shown(query.get("intent")))
+        for obs in (item for item in observations if item["query_id"] == query.get("id")):
+            position = obs["target_position"]
+            result_label = f"Target website at result {position}" if position is not None else "Target website not identified in returned results"
+            doc.add_paragraph(f"{obs['platform_id'].upper()} · {obs['measured_at']} · requested top {obs['top_k']} · {result_label}.")
+            name_mentions = obs.get("target_result_name_mentions")
+            if type(name_mentions) is int and 0 <= name_mentions <= len(obs["results"]):
+                doc.add_paragraph(f"Same-site search results naming the target: {name_mentions}. This is not an AI answer mention.")
+            _detail(doc, "Observation evidence", obs.get("source_id"))
+            for hit in rows(obs.get("results")):
+                title = _shown(hit.get("title"), public_url(hit.get("url")))
+                doc.add_paragraph(f"{hit['rank']}. {title} — {public_url(hit.get('url'))}")
+        if not any(item["query_id"] == query.get("id") for item in observations):
+            doc.add_paragraph("No usable measurement for this query.")
+
+    doc.add_heading("4. Competitor comparison", 1)
+    competitors = rows(evidence.get("competitors"))
+    if not competitors:
+        doc.add_paragraph("No competitor can be verified from this version. No comparison or rank advantage is claimed.")
+    for competitor in competitors:
+        doc.add_heading(_shown(competitor.get("name")), 2)
+        _detail(doc, "Candidate site", public_url(competitor.get("url")))
+        query = query_by_id.get(text(competitor.get("query_id")), {})
+        match = next((hit for obs in observations if obs["query_id"] == competitor.get("query_id")
+                      for hit in rows(obs.get("results"))
+                      if not hit["is_target"] and public_url(hit.get("url")) == public_url(competitor.get("url"))
+                      and hit["rank"] == competitor.get("position")), None)
+        if match and competitor.get("observed") is True:
+            _detail(doc, "Observed search result", f"Position {match['rank']} for {_shown(query.get('text'))}")
+        else:
+            doc.add_paragraph("This competitor was not confirmed in the measured same-query results.")
+        if text(competitor.get("content_excerpt")):
+            _detail(doc, "Public excerpt", competitor["content_excerpt"][:650])
+        if _joined(competitor.get("information_topics")):
+            _detail(doc, "Information communicated", _joined(competitor["information_topics"]))
+        if _joined(competitor.get("evidence_ids")):
+            _detail(doc, "Evidence IDs", _joined(competitor["evidence_ids"]))
+        _detail(doc, "Comparison limit", _shown(competitor.get("limitation"),
+            "This sample does not establish which content caused the observed placement."))
+
+    doc.add_heading("5. Website findings and supporting evidence", 1)
+    if not findings:
+        doc.add_paragraph("No evidenced findings were supplied.")
+    for finding in findings:
+        doc.add_heading(_shown(finding.get("section")), 2)
+        _detail(doc, "Page", public_url(finding.get("page_url")))
+        _detail(doc, "Observed gap", finding.get("observation"))
+        _detail(doc, "Evidence IDs", _joined(finding.get("evidence_ids")))
+        if pending_confirmation(finding.get("owner_confirmation")):
+            _detail(doc, "Owner check", _joined(finding.get("owner_confirmation")) or "Requires confirmation")
+
+    doc.add_heading("6. Prioritized, ready-to-implement website modifications", 1)
+    ordered = sorted(recommendations, key=lambda item: (
+        {"high": 0, "medium": 1, "low": 2}.get(normalized(item.get("priority")), 3),
+        pending_confirmation(item.get("owner_confirmation")),
+    ))
+    if not ordered:
+        doc.add_paragraph("No actionable edits were supplied.")
+    for index, item in enumerate(ordered, 1):
+        doc.add_heading(f"Edit {index} · " + _shown(item.get("section")), 2)
+        _detail(doc, "Location", public_url(item.get("page_url")))
+        if text(item.get("placement")):
+            _detail(doc, "Where to edit", item["placement"])
+        if text(item.get("implementation")):
+            _detail(doc, "What to change", item["implementation"])
+        _detail(doc, "Priority / effort", f"{_shown(item.get('priority'))} / {_shown(item.get('effort'))}")
+        _detail(doc, "Problem", item.get("problem"))
+        if text(item.get("original_quote")):
+            _detail(doc, "Existing wording", item["original_quote"])
+        _detail(doc, "Why this may help", item.get("rationale"))
+        _detail(doc, "Evidence IDs", _joined(item.get("evidence_ids")))
+        _detail(doc, "How to check", item.get("validation"))
+        if pending_confirmation(item.get("owner_confirmation")):
+            _detail(doc, "Confirm before implementation", _joined(item.get("owner_confirmation")) or "Requires owner confirmation")
+
+    doc.add_heading("7. Proposed replacement content organized by URL", 1)
+    by_url = {}
+    for item in ordered:
+        by_url.setdefault(public_url(item.get("page_url")), []).append(item)
+    if not by_url:
+        doc.add_paragraph("No proposed copy was supplied.")
+    for url, edits in by_url.items():
+        doc.add_heading(url or "Page not established", 2)
+        for item in edits:
+            status = "Owner confirmation required" if pending_confirmation(item.get("owner_confirmation")) else (
+                "Proposed copy for review" if issues else "Proposed copy")
+            doc.add_paragraph(status + " · " + _shown(item.get("section")), style="Heading 3")
+            for paragraph in _shown(item.get("proposed_copy"), "No publishable wording supplied.").split("\n\n"):
+                doc.add_paragraph(paragraph)
+
+    doc.add_heading("8. Implementation roadmap", 1)
+    doc.add_paragraph("Before edits: confirm page ownership, save current wording and resolve any owner questions.")
+    if issues:
+        doc.add_paragraph("Resolve the draft issues before authorizing changes or external delivery.")
+    roadmap = evidence.get("roadmap")
+    roadmap_steps = []
+    if isinstance(roadmap, list):
+        for step in roadmap[:10]:
+            if isinstance(step, dict):
+                label = text(step.get("phase")) or text(step.get("title")) or text(step.get("timing"))
+                action = (_joined(step.get("actions")) or text(step.get("action"))
+                          or text(step.get("description")) or text(step.get("detail")))
+                action = f"{label}: {action}" if label and action else action or label
+            else:
+                action = text(step)
+            if action:
+                roadmap_steps.append(action[:500])
+    if roadmap_steps:
+        for step in roadmap_steps:
+            doc.add_paragraph(step, style="List Bullet")
+    else:
+        for index, item in enumerate(ordered, 1):
+            _detail(doc, f"Edit {index}", f"{_shown(item.get('section'))} · {_shown(public_url(item.get('page_url')))}")
+    doc.add_paragraph("After publishing: confirm the edited URL loads and the revised wording is visible. Record the change date.")
+
+    doc.add_heading("9. Post-implementation measurement plan", 1)
+    doc.add_paragraph("Save the exact pre-edit queries, source, settings and ranking cutoff. Repeat those same queries after the updated pages are "
+                      "discoverable. Record dates, the returned pages, target placements and missing runs. Compare only like-for-like results.")
+    doc.add_paragraph("If the pre-edit baseline was unavailable, establish one before any edits you want to evaluate. "
+                      "Use several comparable observations where feasible. A change in visibility is not proof that a specific edit caused it.")
+    plan = evidence.get("measurement_plan")
+    if isinstance(plan, dict):
+        for key, label in (("baseline", "Baseline to save"), ("followup", "Follow-up"),
+                           ("metrics", "Metrics to track"), ("attribution", "Interpretation")):
+            if value := _joined(plan.get(key)):
+                _detail(doc, label, value[:700])
+    for item in ordered:
+        if text(item.get("validation")):
+            _detail(doc, _shown(item.get("section")), item["validation"])
+
+    doc.add_heading("10. Evidence, methodology, and limitations", 1)
+    for key, page in pages.items():
+        doc.add_heading(_shown(page.get("title"), "Website source") + f" [{key}]", 2)
+        _detail(doc, "URL", public_url(page.get("url")))
+        if text(page.get("captured_at")):
+            _detail(doc, "Captured", page["captured_at"])
+        excerpt = text(page.get("excerpt")) or page_copy(page)
+        if excerpt:
+            _detail(doc, "Captured excerpt", excerpt[:650] + ("…" if len(excerpt) > 650 else ""))
+    doc.add_paragraph("Website statements are first-party published information. A detected statement has not necessarily been independently verified. "
+                      "Search observations report only the query, source, cutoff and capture time shown.")
+    limitations = evidence.get("limitations") if isinstance(evidence.get("limitations"), list) else []
+    for limitation in limitations:
+        if text(limitation):
+            doc.add_paragraph(limitation, style="List Bullet")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(output)
+    return output

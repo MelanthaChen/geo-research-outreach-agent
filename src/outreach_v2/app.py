@@ -20,6 +20,7 @@ from . import auth,service
 from .consent import record_owner_identity_binding,approve_manual_respondent_review
 from .migrate import dump,parse
 from outreach_agent.google_forms_integration import FORM_VIEW_URL,INVITATION_REFERENCE_ENTRY
+from outreach_agent.report_quality import LEGACY_ISSUE, RENDERER as BUSINESS_RENDERER
 
 STATIC=Path(__file__).parent/'static'
 COOKIE='outreach_v2_session';CSRF='outreach_v2_csrf'
@@ -835,10 +836,11 @@ def create_app(database=None):
             else:execution={'status':'QUEUED','reason':'Another worker currently holds the durable worker lock'}
         return {**result,'research_execution':execution}
     @app.get('/api/research')
-    def research(page:int=1):
+    def research(request:Request,page:int=1):
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
-                reports.c.id.label('report_id'),reports.c.sha256.label('report_sha256'),deliveries.c.status.label('delivery_status'),
+                reports.c.id.label('report_id'),reports.c.sha256.label('report_sha256'),
+                reports.c.renderer_version,deliveries.c.status.label('delivery_status'),
                 deliveries.c.provider_message_id).join(invitations).outerjoin(reports,
                     (reports.c.job_id==jobs.c.id)&reports.c.is_active.is_(True)).outerjoin(deliveries,deliveries.c.report_id==reports.c.id)
             rows=[dict(r) for r in c.execute(query.order_by(jobs.c.created_at.desc()).limit(50).offset((max(page,1)-1)*50)).mappings()]
@@ -848,24 +850,46 @@ def create_app(database=None):
                     .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first() if row['report_id'] else None
                 row['review_status']=latest['decision'] if latest else ('PENDING_REVIEW' if row['report_id'] else None)
                 row['reviewer_email']=latest['reviewer_email'] if latest else None
+                if row['report_id']:
+                    incomplete = (row['renderer_version'] != BUSINESS_RENDERER or row['stage']=='REPORT')
+                    row['report_quality'] = 'INCOMPLETE_DRAFT' if incomplete else 'READY_FOR_ADMIN_REVIEW'
+                    if incomplete:
+                        row['review_status'] = 'INCOMPLETE_DRAFT'
+                        row['quality_note'] = LEGACY_ISSUE if row['renderer_version'] != BUSINESS_RENDERER else row['error']
+                    row['report_download_allowed'] = not incomplete or request.state.session.get('role')=='ADMIN'
+                    if not row['report_download_allowed']:
+                        row['report_sha256'] = None
             return {'rows':rows}
+    def report_record_quality(connection, report):
+        from .worker import business_approval_issues
+        job = dict(connection.execute(select(jobs).where(jobs.c.id==report['job_id'])).mappings().one())
+        invitation = dict(connection.execute(select(invitations).where(
+            invitations.c.id==job['invitation_id'])).mappings().one())
+        return business_approval_issues(dict(report), job, invitation)
+
     @app.get('/api/reports/{ident}')
-    def report(ident:str):
-        with db.transaction() as c:r=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
-        if not r:raise LookupError('Report not found')
-        return Response(r['document'],media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',headers={'Content-Disposition':f'attachment; filename="{ident}.docx"','X-Report-SHA256':r['sha256'] or ''})
+    def report(ident:str, request:Request):
+        with db.transaction() as c:
+            r=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
+            if not r:raise LookupError('Report not found')
+            if (not r['is_active'] or report_record_quality(c,r)) and request.state.session.get('role')!='ADMIN':
+                raise PermissionError('Incomplete and historical reports are available only to an administrator')
+            return Response(r['document'],media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                headers={'Content-Disposition':f'attachment; filename="{ident}.docx"','X-Report-SHA256':r['sha256'] or ''})
 
     @app.get('/api/reports/{ident}/review')
     def report_review(ident:str):
         with db.transaction() as c:
-            report=c.execute(select(reports.c.id,reports.c.sha256,reports.c.is_active).where(reports.c.id==ident)).mappings().first()
+            report=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
             if not report:raise LookupError('Report not found')
             rows=c.execute(select(report_reviews).where(report_reviews.c.report_id==ident,
                 report_reviews.c.document_sha256==report['sha256']).order_by(report_reviews.c.reviewed_at.desc())).mappings().all()
             latest=dict(rows[0]) if rows else None
-            return {'report_id':ident,'document_sha256':report['sha256'],
-                'status':latest['decision'] if latest else ('PENDING_REVIEW' if report['is_active'] else 'ARCHIVED'),
-                'archived':not report['is_active'],'review':latest}
+            issues = report_record_quality(c,report) if report['is_active'] else ()
+            status = ('ARCHIVED' if not report['is_active'] else 'INCOMPLETE_DRAFT' if issues
+                else latest['decision'] if latest else 'PENDING_REVIEW')
+            return {'report_id':ident,'document_sha256':report['sha256'],'status':status,
+                'quality_issues':list(issues),'archived':not report['is_active'],'review':latest}
 
     @app.post('/api/reports/{ident}/review')
     async def review_report(ident:str,request:Request):
@@ -879,6 +903,8 @@ def create_app(database=None):
             actual=hashlib.sha256(report['document'] or b'').hexdigest()
             if not expected or not hmac.compare_digest(expected,actual) or not hmac.compare_digest(str(report['sha256'] or ''),actual):
                 raise ValueError('The reviewed DOCX version changed; reload the report before reviewing')
+            if decision=='APPROVED' and (issues := report_record_quality(c,report)):
+                raise PermissionError('Incomplete draft cannot be approved: ' + issues[0])
             review_id='review-'+uuid.uuid4().hex
             c.execute(report_reviews.insert().values(id=review_id,report_id=ident,document_sha256=actual,decision=decision,
                 reviewer_email=request.state.session['email'],reviewed_at=now(),note=str(body.get('note') or '')[:1000] or None))
@@ -1226,7 +1252,7 @@ def create_app(database=None):
             body=json.loads(raw or b'{}')
         except json.JSONDecodeError:
             raise HTTPException(status_code=400,detail='Invalid worker request')
-        if not isinstance(body,dict) or set(body)-{'max_jobs','response_id','response_reference','job_id','idempotency_key','stage','force_report_regeneration'}:
+        if not isinstance(body,dict) or set(body)-{'max_jobs','response_id','response_reference','job_id','idempotency_key','stage','force_report_regeneration','report_version'}:
             raise HTTPException(status_code=400,detail='Invalid worker request')
         max_jobs=body.get('max_jobs',1)
         if type(max_jobs) is not int:
@@ -1244,6 +1270,9 @@ def create_app(database=None):
             raise HTTPException(status_code=400,detail='Exact-job mode requires matching ID/key, stage, and max_jobs=1')
         if force_regeneration and (not job_selector or body.get('stage')!='REPORT' or max_jobs!=1):
             raise HTTPException(status_code=400,detail='Forced regeneration requires exact-job REPORT mode')
+        report_version=body.get('report_version')
+        if 'report_version' in body and (report_version!='business-v2' or not force_regeneration):
+            raise HTTPException(status_code=400,detail='Business report adoption requires the exact forced REPORT mode')
         if max_jobs not in {0,1}:
             raise HTTPException(status_code=400,detail='Only one exact response or one exact job is allowed')
         from .worker import tick
@@ -1256,7 +1285,7 @@ def create_app(database=None):
             result=await run_in_threadpool(tick,db,max_jobs=max_jobs,
                 response_id=body.get('response_id'),response_reference=body.get('response_reference'),
                 job_id=body.get('job_id'),idempotency_key=body.get('idempotency_key'),stage=body.get('stage'),
-                force_report_regeneration=force_regeneration)
+                force_report_regeneration=force_regeneration,report_version=report_version)
         return result
     @app.post('/api/internal/invitation-generation-tick')
     async def invitation_generation_tick(request:Request):

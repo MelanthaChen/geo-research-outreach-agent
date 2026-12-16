@@ -839,6 +839,7 @@ def create_app(database=None):
         return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
+        from .report_editions import edition_pair_metadata
         from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
                              EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,EXPERIMENT_GROUNDED_RETRY_VERSION,next_controlled_report_version,
                              report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible,final_parent_eligible,grounded_retry_parent_eligible)
@@ -899,16 +900,40 @@ def create_app(database=None):
                         and row['status']=='COMPLETED' and row['review_status']!='APPROVED'
                         and row['consent_status']=='AUTHORIZED' and not row['fixture'] and not row['suppressed'])
 
+                    role=request.state.session.get('role')
+                    pair=edition_pair_metadata(c,row['report_id'])
+                    if pair and role!='ADMIN':
+                        row['report_download_allowed']=False
+                        row['layout_preview_allowed']=False
                     if not row['report_download_allowed']:
                         row['report_sha256'] = None
-                    if (not incomplete and row['review_status']=='APPROVED' and row['stage']==BUSINESS_REVIEW_STAGE
+                    if (not incomplete and role in {'ADMIN','APPROVER'} and row['consent_status']=='AUTHORIZED'
+                            and not row['fixture'] and not row['suppressed']):
+                        if pair:
+                            row['report_editions']={k:pair[k] for k in ('business','technical') if k=='business' or role=='ADMIN'}
+                            row['report_download_allowed']=role=='ADMIN'
+                            row['layout_preview_allowed']=False
+                            edition=pair['business']
+                            item_review=c.execute(select(report_reviews).where(
+                                report_reviews.c.report_id==edition['id'],report_reviews.c.document_sha256==edition['sha256'])
+                                .order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first()
+                            edition['review_status']=item_review['decision'] if item_review else 'PENDING_REVIEW'
+                            if (item_review and item_review['decision']=='APPROVED' and row['stage']==BUSINESS_REVIEW_STAGE
+                                    and report_admission(c,row['id'],row['report_id']).get('admission_mode')=='ordinary'):
+                                authorized=matching_report_delivery_authority(c,edition,row,{'recipient':row['recipient']},dict(item_review))
+                                row['delivery_status']='AUTHORIZED_NOT_SCHEDULED' if authorized else 'AUTHORIZATION_REQUIRED'
+                                edition['delivery_authority_available']=not authorized and role=='ADMIN'
+                        elif role=='ADMIN' and row['stage']==BUSINESS_REVIEW_STAGE and row['status']=='COMPLETED':
+                            row['report_editions_create_allowed']=True
+
+                    if (not pair and not incomplete and row['review_status']=='APPROVED' and row['stage']==BUSINESS_REVIEW_STAGE
                             and row['consent_status']=='AUTHORIZED' and not row['suppressed']
                             and prior_version in EXPERIMENT_VERSIONS
                             and report_admission(c,row['id'],row['report_id']).get('admission_mode')=='ordinary'):
                         exact={'id':row['report_id'],'sha256':row['report_sha256']}
                         authorized=matching_report_delivery_authority(c,exact,row,{'recipient':row['recipient']},dict(latest))
                         row['delivery_status']='AUTHORIZED_NOT_SCHEDULED' if authorized else 'AUTHORIZATION_REQUIRED'
-                        row['delivery_authority_available']=not authorized and request.state.session.get('role')=='ADMIN'
+                        row['delivery_authority_available']=False
                 for internal_field in ('consent_status','fixture','suppressed'):
                     row.pop(internal_field,None)
             return {'rows':rows}
@@ -938,6 +963,78 @@ def create_app(database=None):
                 return JSONResponse({'error':str(exc)},409)
         return result
 
+    @app.post('/api/admin/research/{job_id}/report-editions')
+    async def create_split_reports(job_id:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN')
+        from .worker import render_split_pair
+        from .integrations import Engine, ConfigurationBlocked
+        body=await request.json()
+        expected=body.get('source_sha256') if isinstance(body,dict) else None
+        if (not isinstance(body,dict) or set(body)!={'source_sha256','confirm_presentation_only'}
+                or body.get('confirm_presentation_only') is not True or not isinstance(expected,str)
+                or not re.fullmatch(r'[0-9a-f]{64}',expected)):
+            raise ValueError('Confirm the exact source DOCX and presentation-only operation')
+        with db.transaction() as c:
+            ident=c.scalar(select(reports.c.id).where(reports.c.job_id==job_id,reports.c.is_active.is_(True),
+                                                      reports.c.sha256==expected))
+        if not ident:
+            raise HTTPException(status_code=409,detail='The exact source report is no longer current')
+        try:
+            return await run_in_threadpool(render_split_pair,db,ident,expected_source_sha256=expected,engine=Engine)
+        except ConfigurationBlocked as exc:
+            raise HTTPException(status_code=409,detail=str(exc)) from exc
+
+    @app.get('/api/report-editions/{ident}')
+    def get_report_edition(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN','APPROVER')
+        from .report_editions import edition_record
+        from .integrations import ConfigurationBlocked
+        role=request.state.session.get('role')
+        with db.transaction() as c:
+            try:
+                edition=edition_record(c,ident,require_current=role!='ADMIN')
+            except ConfigurationBlocked as exc:
+                raise HTTPException(status_code=409,detail=str(exc)) from exc
+            if not edition or (edition['kind']=='technical' and role!='ADMIN'):
+                raise LookupError('Report edition not found')
+            report=edition['report']
+            name='business-geo-report.docx' if edition['kind']=='business' else 'technical-research-report.docx'
+            return Response(report['document'],media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                headers={'Content-Disposition':f'attachment; filename="{name}"','X-Report-SHA256':report['sha256'],
+                         'Cache-Control':'private, no-store'})
+
+    @app.post('/api/report-editions/{ident}/review')
+    async def review_business_edition(ident:str,request:Request):
+        auth.require_role(request.state.session,'ADMIN','APPROVER')
+        from .report_editions import edition_record, edition_approval_issues
+        from .integrations import ConfigurationBlocked
+        body=await request.json()
+        decision=body.get('decision') if isinstance(body,dict) else None
+        expected=body.get('document_sha256') if isinstance(body,dict) else None
+        if (decision not in {'APPROVED','CHANGES_REQUESTED'} or not isinstance(expected,str)
+                or not re.fullmatch(r'[0-9a-f]{64}',expected)):
+            raise ValueError('Supply a decision and the exact business DOCX hash')
+        with db.transaction(serialized=True) as c:
+            try:
+                edition=edition_record(c,ident)
+            except ConfigurationBlocked as exc:
+                raise HTTPException(status_code=409,detail=str(exc)) from exc
+            if not edition or edition['kind']!='business':
+                raise LookupError('Business-facing report edition not found')
+            report=edition['report']
+            if not hmac.compare_digest(expected,report['sha256']):
+                raise ValueError('The reviewed business DOCX does not match this edition')
+            if issues:=edition_approval_issues(c,edition):
+                raise PermissionError('This business edition cannot be reviewed: '+issues[0])
+            review_id='review-'+uuid.uuid4().hex
+            actor=request.state.session['email']
+            c.execute(report_reviews.insert().values(id=review_id,report_id=ident,document_sha256=expected,
+                decision=decision,reviewer_email=actor,reviewed_at=now(),note=str(body.get('note') or '')[:1000] or None))
+            c.execute(events.insert().values(id=uuid.uuid4().hex,entity_id=ident,event='REPORT_'+decision,
+                detail=dump({'sha256':expected,'reviewer':actor,'review_id':review_id,
+                             'source_report_id':edition['source']['id']}),created_at=now()))
+        return {'report_id':ident,'document_sha256':expected,'status':decision,'review_id':review_id}
+
     def report_record_quality(connection, report):
         from .worker import business_approval_issues
         job = dict(connection.execute(select(jobs).where(jobs.c.id==report['job_id'])).mappings().one())
@@ -947,7 +1044,14 @@ def create_app(database=None):
 
     @app.get('/api/reports/{ident}')
     def report(ident:str, request:Request):
+        # Edition bytes are served only via their dedicated permission and
+        # source-integrity path, not this historical combined DOCX endpoint.
+        if ident.startswith('edition-'):
+            raise LookupError('Use the dedicated report edition download')
+        from .report_editions import edition_pair_metadata
         with db.transaction() as c:
+            if edition_pair_metadata(c,ident):
+                auth.require_role(request.state.session,'ADMIN')
             r=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
             if not r:raise LookupError('Report not found')
             if (not r['is_active'] or report_record_quality(c,r)) and request.state.session.get('role')!='ADMIN':
@@ -993,6 +1097,8 @@ def create_app(database=None):
 
     @app.get('/api/reports/{ident}/review')
     def report_review(ident:str):
+        if ident.startswith('edition-'):
+            raise LookupError('Edition review is shown with the exact edition')
         with db.transaction() as c:
             report=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
             if not report:raise LookupError('Report not found')
@@ -1037,15 +1143,31 @@ def create_app(database=None):
             raise ValueError('Explicit separate authorization of the exact DOCX hash is required')
         from .worker import (BUSINESS_REVIEW_STAGE,EXPERIMENT_VERSIONS,business_approval_issues,
             report_admission,report_delivery_authority_id,matching_report_delivery_authority,_verified_research_submission)
+        from .report_editions import edition_pair_metadata, edition_record, edition_approval_issues
+        from .integrations import ConfigurationBlocked
         with db.transaction(serialized=True) as c:
             row=c.execute(select(reports).where(reports.c.id==ident)).mappings().first()
             if not row:raise LookupError('Report not found')
             report=dict(row)
-            if not report['is_active'] or not hmac.compare_digest(expected,str(report['sha256'] or '')):
+            try:
+                edition=edition_record(c,ident)
+            except ConfigurationBlocked as exc:
+                raise HTTPException(status_code=409,detail=str(exc)) from exc
+            if edition:
+                if edition['kind']!='business' or edition_approval_issues(c,edition):
+                    raise PermissionError('Only an eligible business-facing edition can be authorized')
+                source=edition['source']
+            else:
+                if not report['is_active'] or edition_pair_metadata(c,ident):
+                    raise PermissionError('Use the current business-facing edition; technical and historical documents cannot be authorized')
+                source=report
+            if not hmac.compare_digest(expected,str(report['sha256'] or '')):
                 raise PermissionError('Only the current exact DOCX can be authorized')
             job=dict(c.execute(select(jobs).where(jobs.c.id==report['job_id'])).mappings().one())
             invitation=dict(c.execute(select(invitations).where(invitations.c.id==job['invitation_id'])).mappings().one())
-            admission=report_admission(c,job['id'],ident)
+            admission=report_admission(c,job['id'],source['id'])
+            if not edition and admission.get('report_version') in EXPERIMENT_VERSIONS:
+                raise PermissionError('Create and approve the separate business-facing edition before authorizing delivery')
             if (job['stage']!=BUSINESS_REVIEW_STAGE or admission.get('admission_mode')!='ordinary'
                     or admission.get('report_version') not in EXPERIMENT_VERSIONS):
                 raise PermissionError('Controlled and historical reports are not eligible for delivery authorization')
@@ -1055,7 +1177,7 @@ def create_app(database=None):
             if (suppressed or submission['invitation_id']!=invitation['id']
                     or not _verified_research_submission(db,invitation,submission)):
                 raise PermissionError('The business or current research authorization is not eligible')
-            if issues:=business_approval_issues(report,job,invitation):
+            if issues:=business_approval_issues(source,job,invitation):
                 raise PermissionError('Incomplete draft cannot be authorized: '+issues[0])
             row=c.execute(select(report_reviews).where(report_reviews.c.report_id==ident,
                 report_reviews.c.document_sha256==expected).order_by(report_reviews.c.reviewed_at.desc()).limit(1)).mappings().first()

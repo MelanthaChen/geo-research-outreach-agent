@@ -1569,9 +1569,9 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
     ready=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,
         engine_factory=lambda:pytest.fail('Report retry must use saved research only'),mail_factory=no_mail)
     assert ready.get('business_report',{}).get('quality_status')=='READY_FOR_ADMIN_REVIEW',ready
-    assert count(db,deliveries)==0 and count(db,reports)==1 and count(db,jobs)==2
+    assert count(db,deliveries)==0 and count(db,reports)==3 and count(db,jobs)==2
     with db.transaction() as c:
-        report=c.execute(select(reports)).mappings().one()
+        report=c.execute(select(reports).where(reports.c.is_active.is_(True))).mappings().one()
         assert c.scalar(select(jobs.c.stage).where(jobs.c.id==report['job_id']))==worker.BUSINESS_REVIEW_STAGE
         doc=Document(io.BytesIO(report['document']))
         paragraphs='\n'.join(p.text for p in doc.paragraphs)
@@ -1591,17 +1591,38 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
     client=TestClient(create_app(db))
     login=client.post('/api/auth/login',json={'email':admin_email,'password':password})
     headers={'X-CSRF-Token':login.json()['csrf']}
-    resource='/api/reports/'+report_id
-    grant={'document_sha256':digest,'confirm_delivery_authorization':True}
-    assert client.post(resource+'/delivery-authorization',json=grant,headers=headers).status_code==403
-    assert client.post(resource+'/review',json={'decision':'APPROVED','document_sha256':digest},headers=headers).status_code==200
+    row=client.get('/api/research?q=geoairesume').json()['rows'][0]
+    assert row['report_id']==report_id and row['report_sha256']==digest
+    pair=row['report_editions']
+    brief,technical=pair['business'],pair['technical']
+    assert brief['review_status']=='PENDING_REVIEW'
+    assert len({digest,brief['sha256'],technical['sha256']})==3
+    for edition in pair.values():
+        file=client.get('/api/report-editions/'+edition['id'])
+        assert file.status_code==200 and hashlib.sha256(file.content).hexdigest()==edition['sha256']
+    parent_route='/api/reports/'+report_id
+    assert client.post(parent_route+'/review',json={'decision':'APPROVED','document_sha256':digest},headers=headers).status_code==200
+    assert client.post(parent_route+'/delivery-authorization',headers=headers,
+                       json={'document_sha256':digest,'confirm_delivery_authorization':True}).status_code==403
+    review='/api/report-editions/'+brief['id']+'/review'
+    approve={'decision':'APPROVED','document_sha256':brief['sha256']}
+    authority='/api/reports/'+brief['id']+'/delivery-authorization'
+    grant={'document_sha256':brief['sha256'],'confirm_delivery_authorization':True}
+    assert client.post(review,headers=headers,json={**approve,'document_sha256':digest}).status_code==422
+    assert client.post('/api/report-editions/'+technical['id']+'/review',headers=headers,
+        json={**approve,'document_sha256':technical['sha256']}).status_code==404
+    assert client.post(authority,json=grant,headers=headers).status_code==403
+    assert client.post(review,json=approve,headers=headers).status_code==200
     assert client.get('/api/research?q=geoairesume').json()['rows'][0]['delivery_status']=='AUTHORIZATION_REQUIRED'
-    assert client.post(resource+'/delivery-authorization',json={**grant,'confirm_delivery_authorization':False},headers=headers).status_code==422
-    authorized=client.post(resource+'/delivery-authorization',json=grant,headers=headers)
+    assert client.post(authority,json={**grant,'confirm_delivery_authorization':False},headers=headers).status_code==422
+    authorized=client.post(authority,json=grant,headers=headers)
     assert authorized.status_code==200 and authorized.json()['status']=='AUTHORIZED_NOT_SCHEDULED'
-    assert client.post(resource+'/delivery-authorization',json=grant,headers=headers).json()==authorized.json()
+    assert client.post(authority,json=grant,headers=headers).json()==authorized.json()
+    replay=client.post('/api/admin/research/'+row['id']+'/report-editions',headers=headers,
+        json={'confirm_presentation_only':True,'source_sha256':digest})
+    assert replay.status_code==200 and replay.json()['business']['id']==brief['id']
     assert client.get('/api/research?q=geoairesume').json()['rows'][0]['delivery_status']=='AUTHORIZED_NOT_SCHEDULED'
-    assert count(db,deliveries)==0
+    assert count(db,deliveries)==0 and count(db,reports)==3
     idle=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,engine_factory=Engine,mail_factory=no_mail)
     assert idle['processed_stages']==0 and len(calls)==3
 

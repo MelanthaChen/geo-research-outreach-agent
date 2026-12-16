@@ -73,6 +73,15 @@ reports = table('reports', col('id', String, primary_key=True),
     col('superseded_at'), col('superseded_by', String), col('renderer_version'), col('regenerated_from'))
 Index('uq_reports_active_job', reports.c.job_id, unique=True,
     postgresql_where=reports.c.is_active.is_(True), sqlite_where=reports.c.is_active.is_(True))
+report_edition_pairs = table('report_edition_pairs',
+    Column('source_report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), primary_key=True),
+    Column('presentation_version', String, primary_key=True),
+    col('source_sha256', String, nullable=False), col('source_result_sha256', String, nullable=False),
+    Column('business_report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), unique=True, nullable=False),
+    col('business_sha256', String, nullable=False),
+    Column('technical_report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), unique=True, nullable=False),
+    col('technical_sha256', String, nullable=False), col('supplement_result_id', String),
+    col('supplement_sha256', String), col('created_at', nullable=False))
 deliveries = table('deliveries', col('id', String, primary_key=True),
     Column('report_id', String, ForeignKey(f'{SCHEMA}.reports.id'), unique=True, nullable=False),
     col('recipient', nullable=False), col('provider'), col('idempotency_key', String, unique=True),
@@ -200,7 +209,8 @@ MIGRATIONS = [(1, 'verified-respondent-consent-evidence', {
     (26, 'simplified-public-business-invitation-eligibility', {}),
     (27, 'invitation-sending-groups', {'invitations': {'sending_group': 'INTEGER'}}),
     (28, 'universal-invitation-greeting', {}),
-    (29, 'remove-personalization-download-tracking-and-corrections', {})]
+    (29, 'remove-personalization-download-tracking-and-corrections', {}),
+    (30, 'add-immutable-report-edition-pairs', {})]
 
 class Database:
     def __init__(self, url=None):

@@ -1,6 +1,6 @@
 """One durable scheduler tick. No browser timer or web-process background loop."""
 from __future__ import annotations
-import hashlib,hmac,json,os,tempfile,uuid
+import hashlib,hmac,json,logging,os,tempfile,uuid
 import re,zipfile
 from io import BytesIO
 from datetime import datetime,timedelta,timezone
@@ -855,8 +855,31 @@ def business_report_step(db, job, engine_factory, *, review_only=False, version=
             stage=BUSINESS_REVIEW_STAGE if review_only else ('REPORT' if issues else 'DELIVERY'),
             status='DRAFT_INCOMPLETE' if issues else 'COMPLETED',
             error=' '.join(issues) if issues else None,next_attempt_at=None if issues or review_only else now())
+    if automatic and not issues:
+        try:
+            render_split_pair(db, report_id, expected_source_sha256=document_sha)
+        except Exception:
+            # Do not undo the persisted scientific checkpoint or restart the
+            # worker/provider after a presentation-only error. An administrator
+            # can regenerate the pair from this exact source without research.
+            logging.getLogger(__name__).exception('Automatic presentation pair could not be rendered')
     return {'report_id':report_id,'quality_status':'INCOMPLETE_DRAFT' if issues else 'READY_FOR_ADMIN_REVIEW',
             **({'execution_status':'COMPLETED','review_only':True} if review_only else {})}
+
+
+def render_split_pair(db, source_report_id, *, expected_source_sha256=None, engine=None):
+    """Produce presentation-only siblings; never start/advance Engine research."""
+    from functools import partial
+    from outreach_agent.business_brief import generate_business_brief
+    from outreach_agent.technical_brief import build_technical_docx
+    from .report_editions import create_report_editions
+
+    template = Path(os.environ.get('OUTREACH_REPORT_TEMPLATE', 'templates/company_geo_analysis_report_template.docx'))
+    if not template.is_file():
+        raise ConfigurationBlocked('Technical report template is unavailable')
+    return create_report_editions(db, source_report_id, business_renderer=generate_business_brief,
+        technical_renderer=partial(build_technical_docx, template=template),
+        expected_source_sha256=expected_source_sha256, engine=engine)
 
 
 def report_admission(c,job_id,report_id):
@@ -886,11 +909,23 @@ def report_delivery_enabled():
     return os.environ.get('OUTREACH_REPORT_DELIVERY_ENABLED','false').strip().lower()=='true'
 
 def delivery_step(db,job,mail_factory):
+    from .report_editions import edition_pair_metadata, edition_record, edition_approval_issues
     with db.transaction() as c:
         inv,_=context(c,job)
         if c.scalar(select(jobs.c.stage).where(jobs.c.id==job['id']))==BUSINESS_REVIEW_STAGE:
             raise ConfigurationBlocked('Controlled business report is for administrator review only; delivery is not scheduled')
-        report=dict(c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().one())
+        source=dict(c.execute(select(reports).where(reports.c.job_id==job['id'],reports.c.is_active.is_(True))).mappings().one())
+        pair=edition_pair_metadata(c,source['id'])
+        report=source
+        if pair:
+            edition=edition_record(c,pair['business']['id'])
+            if not edition or edition_approval_issues(c,edition):
+                raise ConfigurationBlocked('The current business-edition binding is invalid')
+            if report_admission(c,job['id'],source['id']).get('admission_mode')!='ordinary':
+                raise ConfigurationBlocked('Controlled research remains review-only')
+            if c.scalar(select(deliveries.c.id).where(deliveries.c.report_id==source['id'])):
+                raise ConfigurationBlocked('The earlier report has a delivery record; do not create a second send')
+            report=edition['report']
         template=c.execute(select(email_templates).where(email_templates.c.active.is_(True),
             email_templates.c.template_kind=='REPORT').order_by(email_templates.c.version.desc()).limit(1)).mappings().first()
         if report['recipient']!=inv['recipient']:raise ValueError('Report recipient does not match original invitation')
@@ -910,7 +945,9 @@ def delivery_step(db,job,mail_factory):
         if not report_delivery_enabled():
             raise ConfigurationBlocked('Automatic report delivery is disabled for this controlled research run')
         current = dict(c.execute(select(jobs).where(jobs.c.id==job['id'])).mappings().one())
-        if issues := business_approval_issues(report, current, inv):
+        if not pair and parse(current.get('result')).get('report_version') in EXPERIMENT_VERSIONS:
+            raise ConfigurationBlocked('Create and approve a separate business-facing edition before delivery')
+        if issues := business_approval_issues(source, current, inv):
             raise ConfigurationBlocked('Business report quality gate: ' + issues[0])
         if (parse(current.get('result')).get('report_version') in EXPERIMENT_VERSIONS
                 and not matching_report_delivery_authority(c,report,current,inv,dict(review))):
@@ -930,6 +967,9 @@ def delivery_step(db,job,mail_factory):
     key='outreach-report:'+report['id']
     with db.transaction(serialized=True) as c:
         context(c,job)
+        current_pair=edition_pair_metadata(c,source['id'])
+        if ((current_pair or {}).get('business') or {}).get('id',source['id'])!=report['id']:
+            raise ConfigurationBlocked('The current business edition changed; no delivery was started')
         db.upsert(c,deliveries,[dict(id='delivery-'+sha(key)[:24],report_id=report['id'],recipient=inv['recipient'],provider='MICROSOFT_GRAPH',idempotency_key=key,status='NOT_STARTED',provider_message_id=None,attempted_at=None,accepted_at=None,delivered_at=None,error=None,next_attempt_at=None,attempts=0)],update=False)
         delivery=dict(c.execute(select(deliveries).where(deliveries.c.report_id==report['id'])).mappings().one())
         if delivery['status']=='ACCEPTED':

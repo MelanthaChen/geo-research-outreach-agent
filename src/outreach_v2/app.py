@@ -839,7 +839,7 @@ def create_app(database=None):
         return {**result,'research_execution':execution}
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
-        from .report_editions import edition_pair_metadata
+        from .report_editions import PRESENTATION_VERSION, edition_pair_metadata
         from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
                              EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,EXPERIMENT_GROUNDED_RETRY_VERSION,next_controlled_report_version,
                              report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible,final_parent_eligible,grounded_retry_parent_eligible)
@@ -913,6 +913,9 @@ def create_app(database=None):
                             row['report_editions']={k:pair[k] for k in ('business','technical') if k=='business' or role=='ADMIN'}
                             row['report_download_allowed']=role=='ADMIN'
                             row['layout_preview_allowed']=False
+                            if (role=='ADMIN' and row['stage']==BUSINESS_REVIEW_STAGE and row['status']=='COMPLETED'
+                                    and pair['presentation_version']!=PRESENTATION_VERSION):
+                                row['report_editions_create_allowed']=True
                             edition=pair['business']
                             item_review=c.execute(select(report_reviews).where(
                                 report_reviews.c.report_id==edition['id'],report_reviews.c.document_sha256==edition['sha256'])

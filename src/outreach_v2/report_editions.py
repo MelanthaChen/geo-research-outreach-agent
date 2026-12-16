@@ -15,7 +15,9 @@ from .db import candidates, invitations, jobs, now, report_edition_pairs, report
 from .integrations import ConfigurationBlocked
 from .migrate import dump, parse
 
-PRESENTATION_VERSION = "paired-editions-v2"
+PRESENTATION_VERSION = "paired-editions-v3"
+# These presentation generations share an unchanged technical renderer.
+TECHNICAL_COMPATIBLE_REVISIONS = ("paired-editions-v2", "paired-editions-v1")
 BUSINESS_EDITION = "business"
 TECHNICAL_EDITION = "technical"
 
@@ -97,9 +99,14 @@ def _public_pair(pair):
     }
 
 
-def edition_pair_metadata(c, source_report_id):
-    """Lightweight lookup for list views; validate exact bytes before serving or approving."""
+def edition_pair_metadata(c, source_report_id, *, current_only=False):
+    """Keep the case's prior edition usable until a new edition actually exists."""
     pair = _manifest(c, source_report_id)
+    if pair is None and not current_only:
+        pair = c.execute(select(report_edition_pairs).where(
+            report_edition_pairs.c.source_report_id == source_report_id).order_by(
+            report_edition_pairs.c.created_at.desc(), report_edition_pairs.c.presentation_version.desc()).limit(1)
+            ).mappings().first()
     return _public_pair(pair) if pair is not None else None
 
 
@@ -141,7 +148,8 @@ def edition_approval_issues(c, record):
 
     if record["kind"] != BUSINESS_EDITION:
         return ("The technical edition is restricted to internal documentation.",)
-    if record["manifest"]["presentation_version"] != PRESENTATION_VERSION:
+    current = edition_pair_metadata(c, record["source"]["id"])
+    if not current or current["business"]["id"] != record["report"]["id"]:
         return ("This presentation version is archived and cannot be approved.",)
     try:
         checked = edition_record(c, record["report"]["id"])
@@ -245,13 +253,30 @@ def read_retry_supplement(engine, source_result):
     return _validated_retry_supplement(source_result, client.reconcile(key))
 
 
+def _reusable_technical(c, source, result):
+    """Business-only typography/content releases keep the existing technical bytes."""
+    for version in TECHNICAL_COMPATIBLE_REVISIONS:
+        prior = c.execute(select(report_edition_pairs).where(
+            report_edition_pairs.c.source_report_id == source["id"],
+            report_edition_pairs.c.presentation_version == version)).mappings().first()
+        if prior is None:
+            continue
+        if (prior["source_sha256"] != source["sha256"] or prior["source_result_sha256"] != _digest(result)):
+            raise ConfigurationBlocked("The existing technical report does not match this source")
+        technical = edition_record(c, prior["technical_report_id"], require_current=False)
+        if not technical or technical["kind"] != TECHNICAL_EDITION:
+            raise ConfigurationBlocked("The existing technical report failed its integrity check")
+        return technical["report"]["document"], prior["supplement_result_id"], prior["supplement_sha256"]
+    return None
+
+
 def create_report_editions(db, source_report_id, *, business_renderer, technical_renderer,
                            expected_source_sha256=None, engine=None, supplement=None):
     """Persist two editions in one transaction. Idempotent for this source and renderer revision."""
     from .worker import _document_has_simulation_marker
 
     def existing_pair(c, result):
-        existing = edition_pair_metadata(c, source_report_id)
+        existing = edition_pair_metadata(c, source_report_id, current_only=True)
         if existing:
             if _manifest(c, source_report_id)["source_result_sha256"] != _digest(result):
                 raise ConfigurationBlocked("The saved pair belongs to a different result")
@@ -263,18 +288,24 @@ def create_report_editions(db, source_report_id, *, business_renderer, technical
         source, job, _, result = _checked_source(c, source_report_id, expected_sha256=expected_source_sha256)
         if existing := existing_pair(c, result):
             return existing
-    # Optional supplied material is revalidated as an Engine reconciliation envelope.
-    retry = (read_retry_supplement(engine, result) if supplement is None else
-             _validated_retry_supplement(result, supplement))
+        reused = _reusable_technical(c, source, result) if supplement is None else None
+    # Explicit supplements still require validation before rendering.
+    retry = None if reused else (read_retry_supplement(engine, result) if supplement is None else
+                                 _validated_retry_supplement(result, supplement))
     if supplement is not None and retry is None:
         raise ConfigurationBlocked("The supplemental retry is not an exact saved failed successor")
     children = {}
     with TemporaryDirectory() as folder:
         business_path, technical_path = (Path(folder) / name for name in ("business.docx", "technical.docx"))
         business_renderer(deepcopy(result), business_path)
-        technical_renderer(technical_path, result=deepcopy(result), supplement=deepcopy(retry))
-        for kind, path in ((BUSINESS_EDITION, business_path), (TECHNICAL_EDITION, technical_path)):
-            doc = path.read_bytes()
+        if reused:
+            technical_bytes, supplement_id, supplement_digest = reused
+        else:
+            technical_renderer(technical_path, result=deepcopy(result), supplement=deepcopy(retry))
+            technical_bytes = technical_path.read_bytes()
+            supplement_id = retry["record_id"] if retry else None
+            supplement_digest = _digest(retry) if retry else None
+        for kind, doc in ((BUSINESS_EDITION, business_path.read_bytes()), (TECHNICAL_EDITION, technical_bytes)):
             if _document_has_simulation_marker(doc):
                 raise ConfigurationBlocked("Edition rendering did not produce a genuine DOCX")
             children[kind] = (_edition_id(source, PRESENTATION_VERSION, kind), sha256(doc).hexdigest(), doc)
@@ -292,8 +323,8 @@ def create_report_editions(db, source_report_id, *, business_renderer, technical
         stamp = now()
         manifest = {"source_report_id": source_report_id, "source_sha256": source["sha256"],
                     "source_result_sha256": digest, "presentation_version": PRESENTATION_VERSION,
-                    "supplement_result_id": retry["record_id"] if retry else None,
-                    "supplement_sha256": _digest(retry) if retry else None, "created_at": stamp}
+                    "supplement_result_id": supplement_id,
+                    "supplement_sha256": supplement_digest, "created_at": stamp}
         for kind, (ident, hashvalue, raw) in children.items():
             c.execute(reports.insert().values(
                 id=ident, job_id=job["id"], recipient=source["recipient"], result_id=source["result_id"],

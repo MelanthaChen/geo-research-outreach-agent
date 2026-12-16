@@ -305,10 +305,14 @@ function renderReportEditions(row,target){
   if(brief.delivery_authority_available)renderDeliveryAuthorityAction({...row,
     delivery_authority_available:true,report_id:brief.id,report_sha256:brief.sha256},panel);
   target.append(panel);
- }else if(row.report_editions_create_allowed){
-  const create=el('button','Create business and technical reports','quiet');
+ }
+ if(row.report_editions_create_allowed){
+  const create=el('button',pair?.business?'Create updated business report':'Create business and technical reports','quiet');
   create.onclick=async()=>{
-   if(!confirm('Create two DOCX editions from the current saved research? This will not run research, approve the documents, or send email.'))return;
+   const notice=pair?.business
+    ?'Create a new business draft from saved research? The technical file and prior review history will be kept. This does not approve or send either document.'
+    :'Create two DOCX editions from the current saved research? This will not run research, approve the documents, or send email.';
+   if(!confirm(notice))return;
    create.disabled=true;
    try{
     await api('admin/research/'+encodeURIComponent(row.id)+'/report-editions',{method:'POST',

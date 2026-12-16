@@ -1508,6 +1508,9 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
     from outreach_v2 import worker
     from outreach_v2.integrations import SheetRead
     from outreach_agent.report_quality import EXPERIMENT_VERSION
+    from outreach_v2 import report_editions
+    newest_presentation=report_editions.PRESENTATION_VERSION
+    monkeypatch.setattr(report_editions,'PRESENTATION_VERSION','paired-editions-v2')
 
     candidate(db)
     candidate(db,'history',email='editor@historical.org',website='https://historical.org',name='Historical')
@@ -1625,6 +1628,22 @@ def test_future_form_to_automatic_v3_report_resumes_render_without_second_engine
     assert count(db,deliveries)==0 and count(db,reports)==3
     idle=worker.tick(db,ingest_forms=False,business_queue=True,max_jobs=1,engine_factory=Engine,mail_factory=no_mail)
     assert idle['processed_stages']==0 and len(calls)==3
+
+    # A later business presentation keeps the technical bytes and never
+    # inherits an approval tied to the old business document's exact ID.
+    monkeypatch.setattr(report_editions,'PRESENTATION_VERSION',newest_presentation)
+    from outreach_agent import technical_brief
+    monkeypatch.setattr(technical_brief,'build_technical_docx',
+        lambda *args,**kw:pytest.fail('Re-rendering the established technical packet is unnecessary'))
+    revised=client.post('/api/admin/research/'+row['id']+'/report-editions',headers=headers,
+        json={'confirm_presentation_only':True,'source_sha256':digest})
+    assert revised.status_code==200,revised.text
+    new_pair=revised.json()
+    assert new_pair['business']['id']!=brief['id']
+    assert new_pair['technical']['sha256']==technical['sha256']
+    assert client.get('/api/research?q=geoairesume').json()['rows'][0]['report_editions']['business']['review_status']=='PENDING_REVIEW'
+    assert client.post(review,json=approve,headers=headers).status_code==403
+    assert count(db,deliveries)==0 and count(db,reports)==5 and len(calls)==3
 
 
 def test_v3_controlled_run_archives_v2_admin_review_without_automatic_claim(db):

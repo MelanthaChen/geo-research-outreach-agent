@@ -97,17 +97,21 @@ def test_business_brief_shows_five_sections_without_merging_evidence(tmp_path):
     doc=Document(path)
     root=ElementTree.fromstring(ZipFile(path).read("word/document.xml"))
     all_text="\n".join(e.text or "" for e in root.findall(".//{*}t"))
-    for phrase in ("Review first","Untested","Defer","3/3","1/2","4/5","Excluded from original cohort",
-                   "No usable response","Cites official site","Target citation count and score were unchanged in both pairs.",
-                   "No validated matched result.","Exact wording before","Proposed wording",
-                   "provider, model, settings","position when stated"):
-        assert phrase in all_text, phrase
-    assert "case budget" not in all_text and "Response record" not in all_text
+    lower=" ".join(all_text.casefold().split())
+    for phrase in ("start here","consider next","keep as is","no usable response","cites official site",
+                   "what the wording tests found","website copy and placement","for the business owner",
+                   "for the research team","position when stated"):
+        assert phrase in lower, phrase
+    assert any(coverage in lower for coverage in ("4/5","4 of 5","4 out of 5"))
+    assert "recommended in usable ai answers 4 of 4" in lower
+    assert "website pages analyzed 2" in lower
+    assert "completed experiments 2" in lower
+    assert "case budget" not in lower and "response record" not in lower
     # Four paragraph-level boundaries, without blank break paragraphs that
     # can spill onto an otherwise empty page when a preceding table is full.
     breaks=[node for node in root.findall(".//{*}pageBreakBefore") if "0" not in node.attrib.values()]
     assert len(breaks)==4
-    assert "Website decisions" in doc.core_properties.title or "Website improvement brief" in doc.core_properties.title
+    assert "Website" in doc.core_properties.title
 
 
 def test_business_brief_does_not_call_unvalidated_pair_tested(tmp_path):
@@ -115,7 +119,7 @@ def test_business_brief_does_not_call_unvalidated_pair_tested(tmp_path):
     result["report_evidence"]["deep_study"]["evaluations"][0]["samples"][-1]["provider_response_id"]="depth-1-original"
     path=generate_business_brief(result,tmp_path/"rejected.docx")
     root=ElementTree.fromstring(ZipFile(path).read("word/document.xml"))
-    strings=[e.text for e in root.findall(".//{*}t")]
-    assert "Review first" not in strings
-    assert "Single-page test  " not in strings
-    assert "Untested" in strings
+    strings=" ".join((e.text or "").casefold() for e in root.findall(".//{*}t"))
+    assert "start here" not in strings
+    assert "single-page test" not in strings
+    assert "consider next" in strings

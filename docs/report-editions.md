@@ -27,3 +27,8 @@ The reporting feature does not change scientific phase admission, research budge
 consent matching, or site-publishing permissions. A separately recorded failed
 recovery may be attached to the technical report as a diagnostic only; it does
 not enter the historical measured coverage or become a new result.
+
+A business-only presentation update leaves an existing technical file byte-for-byte
+unchanged. The prior business approval remains attached to its own edition; it is
+not inherited by a new draft. A new release does not change the current edition
+of a specific case until that case's new pair is saved.

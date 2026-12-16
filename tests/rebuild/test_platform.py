@@ -1908,14 +1908,15 @@ def test_experiment_depth_docx_keeps_audit_separate_and_does_not_claim_fake_gain
     assert 'Review first for clearer answers' not in '\n'.join(p.text for p in Document(path).paragraphs)
 
 
-def test_experiment_source_only_reports_facts_without_rank(tmp_path):
+@pytest.mark.parametrize('version_number',[6,7])
+def test_experiment_source_only_reports_facts_without_rank(tmp_path,version_number):
     from docx import Document
     from outreach_agent.business_reporting import generate_business_report
     from outreach_agent.report_quality import (
         EXPERIMENT_SOURCE_VERSION, SOURCE_PROTOCOL, SOURCE_METRICS, assess_report, depth_evaluation
     )
     result,data=_depth_case({'invitation_id':'inv-test','submission_id':'submission-test'})
-    result['report_version']=EXPERIMENT_SOURCE_VERSION
+    result['report_version']=f'business-v3-experiment-v{version_number}'
     evidence=result['report_evidence']
     candidate=evidence['recommendations'][-1]
     gold=candidate['original_quote']
@@ -1953,8 +1954,8 @@ def test_experiment_source_only_reports_facts_without_rank(tmp_path):
 
 def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candidate():
     from copy import deepcopy
-    from outreach_v2.worker import source_only_parent_eligible,next_controlled_report_version
-    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION
+    from outreach_v2.worker import source_only_parent_eligible,source_locked_parent_eligible,next_controlled_report_version
+    from outreach_agent.report_quality import EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION
     result,_=_depth_case({'invitation_id':'inv-test','submission_id':'submission-test'})
     evidence=result['report_evidence']
     old=next(row for row in evidence['visibility']['observations'] if row['platform_id']=='exa')
@@ -1969,6 +1970,12 @@ def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candid
     assert source_only_parent_eligible(result)
     assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'COMPLETED')==EXPERIMENT_SOURCE_VERSION
     assert next_controlled_report_version(EXPERIMENT_DEPTH_VERSION,'DRAFT_INCOMPLETE') is None
+    assert not source_locked_parent_eligible(result)
+    depth.update(status="PARTIAL",editorial={"diagnostics":[{"code":"NUMBERS_OR_POLICIES_REQUIRE_VERBATIM_SOURCE"}]})
+    assert source_locked_parent_eligible(result)
+    assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'COMPLETED')==EXPERIMENT_LOCKED_VERSION
+    assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'DRAFT_INCOMPLETE') is None
+    assert next_controlled_report_version(EXPERIMENT_LOCKED_VERSION,'COMPLETED') is None
     new['measured_at']=None
     assert not source_only_parent_eligible(result)
 

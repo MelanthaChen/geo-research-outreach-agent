@@ -234,7 +234,8 @@ function renderBusinessReportAction(row,target){
  const finalize=['business-v3-experiment-v3','business-v3-experiment-v4'].includes(row.next_business_report_version);
  const expand=row.next_business_report_version==='business-v3-experiment-v5';
  const sourceOnly=row.next_business_report_version==='business-v3-experiment-v6';
- const button=el('button',sourceOnly?'Test a focused content edit':expand?'Expand research for review':finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
+ const sourceLocked=row.next_business_report_version==='business-v3-experiment-v7';
+ const button=el('button',sourceLocked?'Test source-quoted wording':sourceOnly?'Test a focused content edit':expand?'Expand research for review':finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
  button.onclick=async()=>{
   const scope=`${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'})`;
   const action=finalize?`Complete the remaining analysis for ${scope}? This preserves the saved comparison without running its samples again.`:`Generate the controlled report for ${scope} using this existing authorized job?`;

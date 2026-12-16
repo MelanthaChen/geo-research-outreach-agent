@@ -21,8 +21,9 @@ EXPERIMENT_VERSION = "business-v3-experiment-v3"
 EXPERIMENT_REFINEMENT_VERSION = "business-v3-experiment-v4"
 EXPERIMENT_DEPTH_VERSION = "business-v3-experiment-v5"
 EXPERIMENT_SOURCE_VERSION = "business-v3-experiment-v6"
+EXPERIMENT_LOCKED_VERSION = "business-v3-experiment-v7"
 EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION,
-                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION)
+                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -663,7 +664,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION)
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -764,7 +765,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
     eligible_edit_ids=set()
-    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION) else ()
+    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION) else ()
     observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in [*observations,*additional]}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
@@ -773,7 +774,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION):
+        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):
@@ -803,7 +804,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         certificate=controlled_evidence(evidence,site)
         if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
             issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
-    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION):
+    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION):
         depth=evidence.get("deep_study")
         if not isinstance(depth,dict):
             issues.append("Document the additional research and disclose which proposed edits were not tested.")

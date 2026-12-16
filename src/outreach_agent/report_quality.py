@@ -23,8 +23,9 @@ EXPERIMENT_DEPTH_VERSION = "business-v3-experiment-v5"
 EXPERIMENT_SOURCE_VERSION = "business-v3-experiment-v6"
 EXPERIMENT_LOCKED_VERSION = "business-v3-experiment-v7"
 EXPERIMENT_FINAL_VERSION = "business-v3-experiment-v8"
+EXPERIMENT_GROUNDED_RETRY_VERSION = "business-v3-experiment-v9"
 EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION,
-                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION)
+                       EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -678,6 +679,53 @@ def final_grounded_evidence(evidence, site):
     return list(requested.values()),[row for row in validated if row["platform_id"]==GROUNDED_PLATFORM]
 
 
+def single_settled_grounded_failure(evidence, site):
+    """Select only a persisted failed capture, never an absent or unresolved business."""
+    if not isinstance(evidence,dict) or (evidence.get("provider_budget") or {}).get("unresolved_provider_usage"):
+        return None
+    expanded=((evidence.get("final_study") or {}).get("expanded_grounded") or {})
+    if expanded.get("status")!="PARTIAL" or expanded.get("attempt_history"):
+        return None
+    queries,usable=final_grounded_evidence(evidence,site)
+    usable_ids={row["query_id"] for row in usable}
+    active=rows(expanded.get("observations"))
+    failed=[row for row in active if row.get("target_resolution")=="FAILED"
+            and row.get("status") in ("UNAVAILABLE","FAILED") and row.get("platform_id")==GROUNDED_PLATFORM
+            and text(row.get("source_id")) and row.get("record_id")==row.get("source_id")
+            and text(row.get("provider_response_id"))]
+    if (not usable or len(failed)!=1 or len(active)!=len(queries) or len(usable)+1!=len(queries)
+            or failed[0].get("query_id") not in {row["id"] for row in queries}
+            or failed[0].get("query_id") in usable_ids
+            or failed[0]["provider_response_id"] in {row["provider_response_id"] for row in usable}
+            or failed[0]["source_id"] in {row["source_id"] for row in usable}):
+        return None
+    return failed[0]
+
+
+def exact_grounded_recovery(before, after, site):
+    """One fresh usable answer; all prior attempts and unrelated evidence stay intact."""
+    prior=single_settled_grounded_failure(before,site)
+    if prior is None:
+        return False
+    initial=before["final_study"]
+    latest=after.get("final_study") or {}
+    old=initial["expanded_grounded"]
+    new=latest.get("expanded_grounded") or {}
+    if (new.get("status")!="COMPLETE" or new.get("queries")!=old.get("queries")
+            or new.get("attempt_history")!=[prior]
+            or any(latest.get(key)!=value for key,value in initial.items() if key not in ("status","expanded_grounded"))):
+        return False
+    queries,active=final_grounded_evidence(after,site)
+    ident=prior["query_id"]
+    if (len(queries)!=len(active) or len(rows(new.get("observations")))!=len(queries)
+            or [row for row in active if row["query_id"]!=ident]!=[row for row in old["observations"] if row["query_id"]!=ident]):
+        return False
+    replacement=next((row for row in active if row["query_id"]==ident),{})
+    return bool(replacement and text(replacement.get("record_id"))
+                and replacement.get("source_id")!=prior["source_id"]
+                and replacement.get("provider_response_id")!=prior["provider_response_id"])
+
+
 def final_competitive_evidence(evidence,site):
     final=evidence.get("final_study")
     cert=final.get("competitive_evaluation") if isinstance(final,dict) else None
@@ -727,7 +775,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION)
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -828,7 +876,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         issues.append("Ground at least one substantive finding in independently verified competitor page evidence.")
     edits = set()
     eligible_edit_ids=set()
-    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION) else ()
+    additional=depth_discovery(evidence,site)[1] if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION) else ()
     observed_by_id={text(obs.get("source_id")):obs["query_id"] for obs in [*observations,*additional]}
     for item in rows(evidence.get("recommendations")):
         page_url = public_url(item.get("page_url"))
@@ -837,7 +885,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION):
+        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION, EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):
@@ -867,7 +915,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         certificate=controlled_evidence(evidence,site)
         if not certificate or certificate["recommendation_id"] not in eligible_edit_ids:
             issues.append("Complete a traceable paired controlled experiment tied to one exact eligible edit. Untested ideas remain hypotheses.")
-    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION):
+    if result.get("report_version") in (EXPERIMENT_DEPTH_VERSION, EXPERIMENT_SOURCE_VERSION, EXPERIMENT_LOCKED_VERSION, EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
         depth=evidence.get("deep_study")
         if not isinstance(depth,dict):
             issues.append("Document the additional research and disclose which proposed edits were not tested.")
@@ -878,7 +926,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
             if any(row.get("status")=="COMPLETE" and depth_evaluation(row,evidence,site) is None
                    for row in rows(depth.get("evaluations"))):
                 issues.append("An additional claimed test lacks valid responses or a verified exact-edit binding.")
-    if result.get("report_version")==EXPERIMENT_FINAL_VERSION:
+    if result.get("report_version") in (EXPERIMENT_FINAL_VERSION, EXPERIMENT_GROUNDED_RETRY_VERSION):
         final=evidence.get("final_study")
         if not isinstance(final,dict):
             issues.append("The final study must document expanded answer coverage and any competitive comparison separately.")
@@ -890,6 +938,15 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
                 requested,verified=final_grounded_evidence(evidence,site)
                 if not requested or len(verified)!=len(requested):
                     issues.append("A complete expanded answer cohort must contain the exact verified provider responses.")
+            if result.get("report_version")==EXPERIMENT_GROUNDED_RETRY_VERSION and isinstance(grounded,dict):
+                history=rows(grounded.get("attempt_history"))
+                if (len(history)!=1 or history[0].get("target_resolution")!="FAILED"
+                        or not text(history[0].get("source_id")) or not text(history[0].get("provider_response_id"))
+                        or not any(row.get("query_id")==history[0].get("query_id")
+                                   and row.get("source_id")!=history[0].get("source_id")
+                                   and row.get("provider_response_id")!=history[0].get("provider_response_id")
+                                   for row in final_grounded_evidence(evidence,site)[1])):
+                    issues.append("The recovered baseline requires a fresh answer and its separate archived failed attempt.")
             cert=final.get("competitive_evaluation")
             if not isinstance(cert,dict):
                 issues.append("The final study must record whether the separate competitive comparison ran.")

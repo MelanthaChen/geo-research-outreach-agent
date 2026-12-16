@@ -2042,7 +2042,9 @@ def test_experiment_source_parent_requires_genuine_expanded_search_and_no_candid
     assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'COMPLETED')==EXPERIMENT_FINAL_VERSION
     assert next_controlled_report_version(EXPERIMENT_SOURCE_VERSION,'DRAFT_INCOMPLETE') is None
     assert next_controlled_report_version(EXPERIMENT_LOCKED_VERSION,'COMPLETED')==EXPERIMENT_FINAL_VERSION
-    assert next_controlled_report_version(EXPERIMENT_FINAL_VERSION,'COMPLETED') is None
+    from outreach_agent.report_quality import EXPERIMENT_GROUNDED_RETRY_VERSION
+    assert next_controlled_report_version(EXPERIMENT_FINAL_VERSION,'COMPLETED')==EXPERIMENT_GROUNDED_RETRY_VERSION
+    assert next_controlled_report_version(EXPERIMENT_GROUNDED_RETRY_VERSION,'COMPLETED') is None
     new['measured_at']=None
     assert not source_only_parent_eligible(result)
 
@@ -2099,6 +2101,32 @@ def test_experiment_final_separates_exa_and_openai_intent_cohorts(tmp_path):
     assert "ADMINISTRATOR LAYOUT PREVIEW" not in body
     assert "OpenAI API · follow-up on originally excluded intents: 2 captured." in body
     assert "No validated competitive comparison is available" in body
+    from outreach_agent.report_quality import EXPERIMENT_GROUNDED_RETRY_VERSION,exact_grounded_recovery
+    from outreach_v2.worker import grounded_retry_parent_eligible
+    assert "Exa website appearances: 3/3 original, 1/2 expanded, 4/5 combined." in body
+    prior=deepcopy(result)
+    first=prior["report_evidence"]["final_study"]["expanded_grounded"]
+    first["status"]="PARTIAL"
+    original_failed=first["observations"][1]
+    original_failed.update(status="UNAVAILABLE",target_resolution="FAILED",target_appeared=None,
+                           record_id=original_failed["source_id"])
+    assert grounded_retry_parent_eligible(prior)
+    retry=deepcopy(result)
+    retry["report_version"]=EXPERIMENT_GROUNDED_RETRY_VERSION
+    recovered=retry["report_evidence"]["final_study"]["expanded_grounded"]
+    recovered["attempt_history"]=[deepcopy(original_failed)]
+    active=recovered["observations"][1]
+    active.update(source_id="fresh-grounded-v9",record_id="fresh-grounded-v9",provider_response_id="fresh-paid-answer-v9")
+    assert exact_grounded_recovery(prior["report_evidence"],retry["report_evidence"],site)
+    assert not assess_report(retry)
+    generate_business_report(retry,file,Path('templates/company_geo_analysis_report_template.docx'))
+    rendered="\n".join(p.text for p in Document(file).paragraphs)
+    assert "One earlier response was unusable and excluded from the answer counts." in rendered
+    assert "Earlier failed attempt retained for audit" in rendered and "fresh-paid-answer-v9" in rendered
+    active["provider_response_id"]=original_failed["provider_response_id"]
+    assert not exact_grounded_recovery(prior["report_evidence"],retry["report_evidence"],site)
+    first["observations"][0]["target_resolution"]="FAILED"
+    assert not grounded_retry_parent_eligible(prior)
     ai_rows[0]["provider_response_id"]=ai["provider_response_id"]
     assert any("expanded answer cohort" in item for item in assess_report(result))
 
@@ -2136,6 +2164,16 @@ def test_experiment_final_cap_is_only_passed_on_initial_exact_case_start(monkeyp
         {"result":dump({"report_version":EXPERIMENT_LOCKED_VERSION}),"submission_id":"response"},engine,EXPERIMENT_FINAL_VERSION,
         case_budget_ceiling_usd='3.00')
     assert len(receipt)==1
+    from outreach_agent.report_quality import EXPERIMENT_GROUNDED_RETRY_VERSION
+    engine.state=None
+    worker._exact_versioned_execution(None,{},{"id":"invite-test","candidate_id":"profile","website":"https://example.org"},
+        {"result":dump({"report_version":EXPERIMENT_FINAL_VERSION}),"submission_id":"response"},engine,EXPERIMENT_GROUNDED_RETRY_VERSION)
+    assert len(receipt)==2
+    assert receipt[-1][1]=={"invitation_id":"invite-test","profile_id":"profile","website":"https://example.org",
+                            "submission_id":"response","report_version":EXPERIMENT_GROUNDED_RETRY_VERSION}
+    with pytest.raises(ValueError):
+        worker.validated_case_ceiling(EXPERIMENT_GROUNDED_RETRY_VERSION,'3.00')
+
 
 
 def test_experiment_v3_neutral_docx_and_exact_quote_requirement(tmp_path):

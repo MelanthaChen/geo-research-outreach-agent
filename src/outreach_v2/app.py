@@ -840,8 +840,8 @@ def create_app(database=None):
     @app.get('/api/research')
     def research(request:Request,page:int=1,q:str=''):
         from .worker import (BUSINESS_REVIEW_STAGE, CONTROLLED_REPORT_VERSIONS, EXPERIMENT_VERSIONS,
-                             EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,next_controlled_report_version,
-                             report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible,final_parent_eligible)
+                             EXPERIMENT_FOLLOWUP_PARENTS,EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,EXPERIMENT_GROUNDED_RETRY_VERSION,next_controlled_report_version,
+                             report_admission,matching_report_delivery_authority,source_only_parent_eligible,source_locked_parent_eligible,final_parent_eligible,grounded_retry_parent_eligible)
         with db.transaction() as c:
             query=select(*[x for x in jobs.c if x.name!='result'],invitations.c.company_name,invitations.c.recipient,
                 invitations.c.website.label('business_website'),invitations.c.reference.label('invitation_reference'),
@@ -865,10 +865,11 @@ def create_app(database=None):
                 prior_version=next((version for version in CONTROLLED_REPORT_VERSIONS
                                     if (row['result_id'] or '').endswith(':'+version)),None)
                 next_version=next_controlled_report_version(prior_version,row['status'])
-                if next_version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION) and request.state.session.get('role')=='ADMIN':
+                if next_version in (EXPERIMENT_SOURCE_VERSION,EXPERIMENT_LOCKED_VERSION,EXPERIMENT_FINAL_VERSION,EXPERIMENT_GROUNDED_RETRY_VERSION) and request.state.session.get('role')=='ADMIN':
                     saved=c.scalar(select(jobs.c.result).where(jobs.c.id==row['id']))
                     check={EXPERIMENT_SOURCE_VERSION:source_only_parent_eligible,
-                           EXPERIMENT_LOCKED_VERSION:source_locked_parent_eligible,EXPERIMENT_FINAL_VERSION:final_parent_eligible}[next_version]
+                           EXPERIMENT_LOCKED_VERSION:source_locked_parent_eligible,EXPERIMENT_FINAL_VERSION:final_parent_eligible,
+                           EXPERIMENT_GROUNDED_RETRY_VERSION:grounded_retry_parent_eligible}[next_version]
                     if not check(parse(saved)):
                         next_version=None
 

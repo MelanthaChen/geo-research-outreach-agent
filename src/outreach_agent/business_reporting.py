@@ -144,6 +144,9 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     competitive = final_competitive_evidence(evidence,site)
     competitive_scope = final.get("competitive_evaluation") if isinstance(final.get("competitive_evaluation"),dict) else {}
     followup_outcomes = {row.get("query_id"):row for row in rows(expanded_answers.get("observations"))}
+    earlier_failed = [row for row in rows(expanded_answers.get("attempt_history"))
+                      if row.get("target_resolution")=="FAILED" and row.get("query_id") in query_by_id]
+
     original_search = [row for row in observations if row["platform_id"]==SEARCH_PLATFORM]
     original_ai = [row for row in observations if row["platform_id"]==GROUNDED_PLATFORM]
 
@@ -321,13 +324,20 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
     _detail(doc, "Business", name + (f" · {identity['location']}" if text(identity.get("location")) else ""))
     if text(identity.get("address")):
         _detail(doc, "Address on record", identity["address"])
-    original_search_count=sum(item['platform_id']==SEARCH_PLATFORM for item in observations)
-    expanded_note=f", plus {len(depth_observations)} additional Exa result lists" if depth_observations else ""
-    doc.add_paragraph(f"Evidence in this version: {len({public_url(page['url']) for page in pages.values()})} website pages, "
-                      f"{len(queries)} discovery queries, {original_search_count} original Exa result lists"
-                      f"{expanded_note}, and "
-                      f"{len(original_ai)} original web-enabled API answers"
-                      + (f", plus {len(followup_answers)} follow-up answers." if final else "."))
+    page_count=len({public_url(page['url']) for page in pages.values()})
+    if final:
+        _detail(doc, "Exa website appearances", f"{exa_count(original_search)} original, "
+                f"{exa_count(depth_observations)} expanded, {exa_count([*original_search,*depth_observations])} combined.")
+        followup_word="answer" if len(followup_answers)==1 else "answers"
+        original_word="answer" if len(original_ai)==1 else "answers"
+        _detail(doc,"Web-enabled OpenAI answers",f"{len(original_ai)} original {original_word}, "
+                f"plus {len(followup_answers)} follow-up {followup_word} across the previously excluded questions.")
+        doc.add_paragraph(f"The study reviewed {page_count} website pages and {len(queries)} discovery questions.")
+    else:
+        expanded_note=f", plus {len(depth_observations)} additional Exa result lists" if depth_observations else ""
+        doc.add_paragraph(f"Evidence in this version: {page_count} website pages, {len(queries)} discovery queries, "
+                          f"{len(original_search)} original Exa result lists{expanded_note}, and "
+                          f"{len(original_ai)} original web-enabled API answers.")
     if neutral:
         _detail(doc, "Controlled test", f"Keep the current wording on {certificate['target_url']} for now. "
                 "In two matched comparisons the proposed edit did not change target citations or citation visibility. "
@@ -427,6 +437,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                           "They are not AI recommendation rates.")
         _detail(doc,"OpenAI API · original frozen intents",answer_summary(original_ai))
         _detail(doc,"OpenAI API · follow-up on originally excluded intents",answer_summary(followup_answers))
+        if earlier_failed:
+            doc.add_paragraph("One earlier response was unusable and excluded from the answer counts. "
+                              "Only that question was retried; the first attempt remains in the appendix.")
+
         doc.add_paragraph("The follow-up measured questions left out of the original OpenAI sample. "
                           "These are separate groups of questions, not a before/after change and not consumer ChatGPT rankings.")
     else:
@@ -800,6 +814,16 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                 _detail(doc,f"Answer position {entry['position']}",entry["name"]+" · "+_joined(entry.get("citation_urls")))
             if row.get("cited_urls"):
                 _detail(doc,"Answer citations",_joined(row["cited_urls"]))
+        if earlier_failed:
+            doc.add_heading("Earlier failed attempt retained for audit",2)
+            for row in earlier_failed:
+                _detail(doc,"Question",query_by_id[row["query_id"]]["text"])
+                _detail(doc,"Outcome","Unusable provider response. Not a measured absence and excluded from all answer counts.")
+                if text(row.get("reason")):
+                    _detail(doc,"Recorded limitation",text(row["reason"]))
+                _detail(doc,"Attempt / response record",text(row.get("source_id"))+" · "+text(row.get("provider_response_id")))
+                if text(row.get("measured_at")):
+                    _detail(doc,"Attempt timestamp",text(row["measured_at"]))
         if competitive:
             doc.add_heading("Separate competitive matched-test provenance",2)
             _detail(doc,"Plan / evaluation",competitive["plan_sha256"]+" · "+competitive["evaluation_record_id"])

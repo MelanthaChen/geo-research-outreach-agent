@@ -236,10 +236,11 @@ function renderBusinessReportAction(row,target){
  const sourceOnly=row.next_business_report_version==='business-v3-experiment-v6';
  const sourceLocked=row.next_business_report_version==='business-v3-experiment-v7';
  const finalStudy=row.next_business_report_version==='business-v3-experiment-v8';
- const button=el('button',finalStudy?'Generate final research report':sourceLocked?'Test source-quoted wording':sourceOnly?'Test a focused content edit':expand?'Expand research for review':finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
+ const retryGrounded=row.next_business_report_version==='business-v3-experiment-v9';
+ const button=el('button',retryGrounded?'Recover failed baseline answer':finalStudy?'Generate final research report':sourceLocked?'Test source-quoted wording':sourceOnly?'Test a focused content edit':expand?'Expand research for review':finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
  button.onclick=async()=>{
   const scope=`${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'})`;
-  const action=finalize?`Complete the remaining analysis for ${scope}? This preserves the saved comparison without running its samples again.`:`Generate the controlled report for ${scope} using this existing authorized job?`;
+  const action=retryGrounded?`Retry only the saved failed baseline question for ${scope}? The approved case budget is unchanged. Successful answers and previous experiments are preserved.`:finalize?`Complete the remaining analysis for ${scope}? This preserves the saved comparison without running its samples again.`:`Generate the controlled report for ${scope} using this existing authorized job?`;
   let ceiling;
   if(finalStudy){
    const supplied=prompt(`For ${scope}: enter the authorized cumulative budget ceiling in USD (up to $5.00), or leave blank to use the existing limit. This applies to this case only. Cancel stops the run.`,'');

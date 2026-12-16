@@ -231,7 +231,7 @@ function renderDeliveryAuthorityAction(row,target){
 function renderBusinessReportAction(row,target){
  if(currentRole!=='ADMIN'||!row.business_report_action_allowed)return;
  const experimental=row.next_business_report_version?.startsWith('business-v3-experiment-');
- const finalize=row.next_business_report_version==='business-v3-experiment-v3';
+ const finalize=['business-v3-experiment-v3','business-v3-experiment-v4'].includes(row.next_business_report_version);
  const button=el('button',finalize?'Complete evidence analysis':experimental?'Run controlled experiment':'Run versioned report','secondary');
  button.onclick=async()=>{
   const scope=`${row.company_name} (${row.business_website||'website unavailable'}, invitation ${row.invitation_reference||'reference unavailable'})`;

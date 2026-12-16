@@ -18,7 +18,8 @@ SCHEMA = "geo-business-report/v2"
 EXPERIMENT_V1 = "business-v3-experiment-v1"
 EXPERIMENT_V2 = "business-v3-experiment-v2"
 EXPERIMENT_VERSION = "business-v3-experiment-v3"
-EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION)
+EXPERIMENT_REFINEMENT_VERSION = "business-v3-experiment-v4"
+EXPERIMENT_VERSIONS = (EXPERIMENT_V1, EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION)
 RENDERER = "geo-business-report-v2"
 GROUNDED_PLATFORM = "openai_web_recommendations"
 SEARCH_PLATFORM = "exa"
@@ -197,12 +198,12 @@ def _citation_locator(value):
     return public_url(value).split("?",1)[0].rstrip("/")
 
 
-def _exa_listing_identity(item, obs, links, identity, search):
+def _exa_listing_identity(item, obs, links, identity, search, *, cached=False):
     """Only re-use a verified same-query placement row and its exact listing excerpt."""
     if (not search or search.get("query_id") != obs.get("query_id")
             or not search.get("provider_request_id") or search["provider_request_id"] != item.get("exa_request_id")
             or search["source_id"] != item.get("exa_observation_id")
-            or search["measured_at"] != item.get("captured_at")
+            or (not cached and search["measured_at"] != item.get("captured_at"))
             or item.get("official_website") is not None):
         return False
     listing = _citation_locator(item.get("url"))
@@ -213,7 +214,17 @@ def _exa_listing_identity(item, obs, links, identity, search):
     if len(candidates) != 1:
         return False
     matched = candidates[0]
-    excerpt = text(matched.get("snippet"))
+    if cached:
+        # A dated cache capture corroborates identity, not a new recommendation.
+        snapshot = text(item.get("snapshot_record_id"))
+        if (item.get("content_scope") != "EXA_CONTENTS_CACHE_ONLY"
+                or not re.fullmatch(r"outreach-entity-snapshot:[0-9a-f]{32}",snapshot)
+                or item.get("id") != snapshot.replace("entity-snapshot", "entity-proof")
+                or not text(item.get("contents_request_id"))
+                or item["contents_request_id"] == search["provider_request_id"]
+                or not _entity_heading(matched.get("title"), identity.get("business_name"))):
+            return False
+    excerpt = text(item.get("excerpt") if cached else matched.get("snippet"))
     witness = text(item.get("address_evidence"))
     locality = normalized(str(identity.get("location") or "").split(",")[0])
     address = _location_key(identity.get("address"))
@@ -224,9 +235,9 @@ def _exa_listing_identity(item, obs, links, identity, search):
                 and locality == normalized(item.get("observed_locality"))
                 and locality and f" {locality} " in f" {normalized(witness)} "
                 and not matched["is_target"] and matched.get("source_id") == item.get("exa_result_id")
-                and matched.get("title") == item.get("name_evidence")
+                and (cached or matched.get("title") == item.get("name_evidence"))
                 and _entity_heading(item.get("name_evidence"), identity.get("business_name"))
-                and sha256(excerpt.encode()).hexdigest() == item.get("content_sha256"))
+                and sha256(excerpt.encode()).hexdigest() == item.get("excerpt_sha256" if cached else "content_sha256"))
 
 
 def _corroborated_target(obs, entry, links, identity, site, search=None):
@@ -253,7 +264,10 @@ def _corroborated_target(obs, entry, links, identity, site, search=None):
                 or normalized(item.get("observed_name")).removeprefix("the ")!=business
                 or not fingerprint(item.get("content_sha256")) or not parsed_time(item.get("captured_at"))):
             continue
-        if item.get("verification")=="ARCHIVED_EXA_EXACT_LISTING_NAME_FULL_ADDRESS_LOCALITY":
+        if item.get("verification")=="CACHED_EXA_EXACT_LISTING_NAME_FULL_ADDRESS_LOCALITY":
+            if _exa_listing_identity(item, obs, links, identity, search, cached=True):
+                return True
+        elif item.get("verification")=="ARCHIVED_EXA_EXACT_LISTING_NAME_FULL_ADDRESS_LOCALITY":
             if _exa_listing_identity(item, obs, links, identity, search):
                 return True
         elif (item.get("verification")=="INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK"
@@ -502,7 +516,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
     issues = []
     experiment=result.get("report_version") in EXPERIMENT_VERSIONS
     v3=experiment or result.get("report_version")=="business-v3"
-    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION)
+    guard_narrative=result.get("report_version") in (EXPERIMENT_V2, EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION)
     identity = evidence.get("identity")
     identity = identity if isinstance(identity, dict) else {}
     site, name = text(identity.get("website")), text(identity.get("business_name"))
@@ -611,7 +625,7 @@ def assess_report(result, *, expected_website=None, expected_business=None, requ
         if ((page_url, normalized(item.get("section"))) not in findings or any(not text(item.get(key)) for key in needed)
                 or not support or not support <= checked_pages.keys() or pending_confirmation(item.get("owner_confirmation"))):
             continue
-        if result.get("report_version")==EXPERIMENT_VERSION:
+        if result.get("report_version") in (EXPERIMENT_VERSION, EXPERIMENT_REFINEMENT_VERSION):
             quote=normalized(item.get("original_quote"))
             if not quote or not any(public_url(checked_pages[key]["url"])==page_url
                                     and quote in normalized(page_copy(checked_pages[key])) for key in support):

@@ -28,6 +28,33 @@ def _detail(doc, label, value):
     paragraph.add_run(_shown(value))
 
 
+def _draft_diagnostics(evidence):
+    """Return only approved descriptions, not raw model output or provider traces."""
+    labels = {
+        "ROBOTS_POLICY_UNAVAILABLE_OR_RESTRICTED":
+            "The original cited listing did not permit an automated verification fetch.",
+        "INVALID_SOURCE_SELECTION":
+            "A proposed edit did not establish both the target passage and its factual sources.",
+        "ORIGINAL_QUOTE_NOT_VERIFIED_IN_SECTION":
+            "A proposed edit could not be located in the captured page section.",
+        "COPY_NOT_FACT_BOUND_OR_SUBSTANTIAL":
+            "Proposed wording was not sufficiently supported by the captured passages.",
+        "REPLACEMENT_REMOVES_VERIFIED_CONDITION_OR_NUMBER":
+            "Proposed wording omitted a verified condition or number.",
+        "INCOMPLETE_IMPLEMENTATION_OR_MEASUREMENT_PLAN":
+            "A proposed edit did not include a usable implementation or measurement plan.",
+    }
+    analysis = evidence.get("completion_analysis")
+    diagnostics = list(rows(analysis.get("diagnostics"))) if isinstance(analysis, dict) else []
+    visibility = evidence.get("visibility")
+    if isinstance(visibility, dict):
+        for obs in rows(visibility.get("observations")):
+            if obs.get("target_resolution") == "UNRESOLVED":
+                diagnostics.extend(rows(obs.get("identity_diagnostics")))
+    return list(dict.fromkeys(labels[code] for item in diagnostics
+                              if isinstance(code := item.get("code"), str) and code in labels))
+
+
 def generate_business_report(result, output: Path, template: Path) -> Path:
     evidence = report_evidence(result)
     identity = evidence.get("identity")
@@ -206,7 +233,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
                                 public_url(corroboration["url"])+" · "+_shown(corroboration.get("observed_name"))+
                                 " · "+_shown(corroboration.get("observed_address"))+
                                 (" · matched to an archived Exa listing excerpt"
-                                 if corroboration.get("content_scope")=="ARCHIVED_EXA_RESULT_SNIPPET" else ""))
+                                 if corroboration.get("content_scope")=="ARCHIVED_EXA_RESULT_SNIPPET" else
+                                 " · matched name and full postal address in the same listing's cached Exa text, retrieved "
+                                 + _shown(corroboration.get("captured_at")) + " for identity only, not a new recommendation"
+                                 if corroboration.get("content_scope")=="EXA_CONTENTS_CACHE_ONLY" else ""))
                 if obs["cited_urls"]:
                     _detail(doc,"Annotated answer URLs",_joined(obs["cited_urls"]))
                 continue
@@ -452,6 +482,10 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
             doc.add_heading("Research stage evidence", 2)
             for label,status in list(stages.items())[:12]:
                 _detail(doc,label,status)
+    if issues and review_only and (diagnostics := _draft_diagnostics(evidence)):
+        doc.add_heading("Why evidence was withheld", 2)
+        for description in diagnostics:
+            doc.add_paragraph(description, style="List Bullet")
     budget = evidence.get("provider_budget")
     if isinstance(budget,dict) and budget.get("currency")=="USD" and budget.get("is_invoice") is False:
         from math import isfinite
@@ -462,7 +496,7 @@ def generate_business_report(result, output: Path, template: Path) -> Path:
         _detail(doc,"Reserved or accounted budget",money(budget.get("reserved_or_accounted_usd")))
         _detail(doc,"Configured ceiling",money(budget.get("configured_ceiling_usd")))
         surfaces=budget.get("surfaces")
-        labels={"exa_search":"Exa search","openai_semantic":"OpenAI evidence analysis",
+        labels={"exa_search":"Exa search", "exa_contents":"Exa cached listing verification","openai_semantic":"OpenAI evidence analysis",
                 "openai_web_recommendations":"OpenAI web-grounded recommendations",
                 "openai_controlled_experiment":"OpenAI controlled comparison"}
         if isinstance(surfaces,dict):

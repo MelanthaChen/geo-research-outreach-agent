@@ -1450,6 +1450,7 @@ def _experiment_envelope(job, *, version=None):
     # One provider-ranked target cites a tourism directory rather than the
     # business website; the archived page independently verifies its identity.
     row=answers[0]
+    evidence["identity"]["address"]="18 Cambridge Avenue, Cambridge, MA 02139"
     citation_url='https://directory.example/geoairesume'
     row['citation_evidence'][0]['url']=citation_url
     row['cited_urls']=[citation_url]
@@ -1458,7 +1459,7 @@ def _experiment_envelope(job, *, version=None):
     row['source_observation_id']=row['source_id']
     row['web_tool_calls']=2
     row['identity_evidence']=[{'id':'public-directory-identity','url':citation_url,'observed_name':'GeoAIResume',
-        'official_website':evidence['identity']['website'],'observed_address':'18 Cambridge Avenue',
+        'official_website':evidence['identity']['website'],'observed_address':'18 Cambridge Avenue, Cambridge, MA 02139',
         'observed_locality':'Cambridge','citation_id':row['citation_evidence'][0]['id'],
         'verification':'INDEPENDENT_NAME_FULL_ADDRESS_LOCALITY_OFFICIAL_LINK','name_evidence':'GeoAIResume',
         'captured_at':'2026-12-16T13:00:00+00:00','content_sha256':'e'*64,
@@ -1686,7 +1687,7 @@ def test_experiment_upgrade_reuses_v3_checkpoint_but_protects_approved_report(db
 
 
 
-@pytest.mark.parametrize('analysis_pending',[False,True])
+@pytest.mark.parametrize('analysis_pending',[False,True,'refine'])
 def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_engine(db,analysis_pending):
     from outreach_agent.report_quality import EXPERIMENT_V1,EXPERIMENT_V2,EXPERIMENT_VERSION
     from outreach_v2 import worker
@@ -1775,13 +1776,42 @@ def test_experiment_v2_uses_only_exact_unapproved_v1_draft_and_replays_without_e
     with pytest.raises(ConfigurationBlocked,match='preserve the saved intervention'):
         worker.run_exact_business_report(db,original['id'],Analysis,version=EXPERIMENT_VERSION)
     experiment['samples'][0]['provider_response_id']=saved
+    if analysis_pending=='refine':
+        completed['report_evidence']['semantic_analysis']['status']='INCOMPLETE'
     followup=worker.run_exact_business_report(db,original['id'],Analysis,version=EXPERIMENT_VERSION)
-    assert followup['quality_status']=='READY_FOR_ADMIN_REVIEW'
+    assert followup['quality_status']==('INCOMPLETE_DRAFT' if analysis_pending=='refine' else 'READY_FOR_ADMIN_REVIEW')
     assert worker.run_exact_business_report(db,original['id'],no_engine,version=EXPERIMENT_VERSION)==followup
     assert count(db,jobs)==1 and count(db,reports)==4 and count(db,deliveries)==0
     with db.transaction() as c:
         assert dict(c.execute(select(submissions)).mappings().one())==consent_before
         assert worker.report_admission(c,original['id'],followup['report_id'])['admission_mode']=='controlled'
+
+
+    from outreach_agent.report_quality import EXPERIMENT_REFINEMENT_VERSION as V4
+    if analysis_pending!='refine':
+        with pytest.raises(ConfigurationBlocked, match="not bound"):
+            worker.run_exact_business_report(db, original['id'], no_engine, version=V4)
+        return
+    with pytest.raises(ConfigurationBlocked,match='Explicitly confirm'):
+        worker.run_exact_business_report(db, original['id'], no_engine)
+    recovered=_experiment_envelope(original,version=V4)
+    class Refined:
+        def reconcile(self,key):
+            assert key.endswith(':'+V4)
+            return {'job_id':key,'status':'COMPLETED','result':recovered}
+    paid=recovered['report_evidence']['controlled_intervention']['samples'][0]
+    paid['provider_response_id']='different'
+    with pytest.raises(ConfigurationBlocked,match='preserve the saved intervention'):
+        worker.run_exact_business_report(db,original['id'],Refined,version=V4)
+    paid['provider_response_id']=saved
+    latest=worker.run_exact_business_report(db,original['id'],Refined,version=V4)
+    assert latest['quality_status']=='READY_FOR_ADMIN_REVIEW'
+    assert worker.run_exact_business_report(db,original['id'],no_engine,version=V4)==latest
+    assert count(db,jobs)==1 and count(db,reports)==5 and count(db,deliveries)==0
+    with db.transaction() as c:
+        assert dict(c.execute(select(submissions)).mappings().one())==consent_before
+        assert worker.report_admission(c,original['id'],latest['report_id'])['admission_mode']=='controlled'
+        assert not c.scalar(select(reports.c.is_active).where(reports.c.id==followup['report_id']))
 
 
 def test_experiment_v3_neutral_docx_and_exact_quote_requirement(tmp_path):
